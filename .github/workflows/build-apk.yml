@@ -172,6 +172,54 @@ jobs:
           }
           ''')
           with Path('app/build.gradle.kts').open('a') as out: out.write('\ndependencies { testImplementation("junit:junit:4.13.2") }\n')
+          # Active Hardware Edition: target-bound USB authorization.
+          (Path(base)/'WriteGate.kt').write_text('''package com.tabletdiag
+          object WriteGate {
+            @Volatile private var target:String?=null
+            @Synchronized fun arm(id:String){require(id.isNotBlank());target=id}
+            @Synchronized fun disarm(){target=null}
+            @Synchronized fun allowed(id:String,connected:Boolean):Boolean {if(!connected){target=null;return false};return target==id}
+            fun identity(d:android.hardware.usb.UsbDevice)= "${d.deviceName}:${d.deviceId}:${d.vendorId}:${d.productId}"
+            fun checkDevice(context:android.content.Context,d:android.hardware.usb.UsbDevice){
+              val usb=context.getSystemService(android.hardware.usb.UsbManager::class.java)
+              check(allowed(identity(d),usb.hasPermission(d) && usb.deviceList.values.any{identity(it)==identity(d)})){"Write mode not armed for connected target"}
+            }
+          }
+          ''')
+          edit(base+'UsbHardwareManager.kt','{ changed() }','{ if(i.action==UsbManager.ACTION_USB_DEVICE_DETACHED) WriteGate.disarm(); changed() }')
+          edit(base+'MainActivity.kt','override fun onDestroy(){','override fun onDestroy(){ WriteGate.disarm();')
+          edit(base+'SerialConsoleManager.kt','private var port: UsbSerialPort? = null','private var port: UsbSerialPort? = null; private var serialDevice: UsbDevice? = null')
+          edit(base+'SerialConsoleManager.kt','port=p; io=','port=p; serialDevice=d; io=')
+          edit(base+'SerialConsoleManager.kt','check(false){"Raw transmission locked pending hardware verification"};','WriteGate.checkDevice(context,serialDevice ?: error("USB serial target required"));')
+          edit(base+'SerialConsoleManager.kt','override fun close() {','override fun close() { serialDevice=null; WriteGate.disarm();')
+          edit(base+'NativeBinaryRunner.kt','check(false) { "Physical operations locked pending hardware verification" }','WriteGate.checkDevice(context,device); check(!root){"Use USB host for active operations"}')
+          edit(base+'UsbBulkTransport.kt','device: UsbDevice, protocol: Int','private val device: UsbDevice, protocol: Int')
+          edit(base+'UsbBulkTransport.kt','require(SecurityPolicy.fastbootAllowed(command) && image==null && size==0L){"Fastboot write blocked"}','require(command.matches(Regex("(getvar|flash|erase):[A-Za-z0-9_.:-]+|reboot|reboot-bootloader"))); if(!SecurityPolicy.fastbootAllowed(command)) WriteGate.checkDevice(context,device)')
+          edit(base+'UsbBulkTransport.kt','write(buf.copyOf(n));left-=n','WriteGate.checkDevice(context,device);write(buf.copyOf(n));left-=n')
+          edit(base+'UsbBulkTransport.kt','write(command.toByteArray());response()','if(!SecurityPolicy.fastbootAllowed(command)) WriteGate.checkDevice(context,device);write(command.toByteArray());response()')
+          edit(base+'DashboardScreen.kt','var pending by remember{mutableStateOf<Pending?>(null)}','''var pending by remember{mutableStateOf<Pending?>(null)}
+           var armed by remember{mutableStateOf(false)}
+           var armDialog by remember{mutableStateOf(false)}
+           LaunchedEffect(selected,revision){WriteGate.disarm();armed=false;pending=null}
+           LaunchedEffect(armed){while(armed){kotlinx.coroutines.delay(250);val d=device;if(d==null || !WriteGate.allowed(WriteGate.identity(d),hw.devices().any{WriteGate.identity(it)==WriteGate.identity(d)} && hw.usb.hasPermission(d))){armed=false;pending=null}}}
+           if(armDialog) AlertDialog(onDismissRequest={armDialog=false},title={Text("Arm USB writes?")},text={Text(device?.let{ "Target: "+WriteGate.identity(it)+" • "+runCatching{it.serialNumber}.getOrNull() } ?: "No target")},confirmButton={Button(onClick={device?.let{if(hw.usb.hasPermission(it)){WriteGate.arm(WriteGate.identity(it));armed=true}};armDialog=false}){Text("Arm")}},dismissButton={TextButton(onClick={armDialog=false}){Text("Cancel")}})
+          ''')
+          edit(base+'DashboardScreen.kt','Text("Physical writes: LOCKED")','Text(if(armed) "Physical writes: ARMED" else "Physical writes: LOCKED"); Button(enabled=device!=null,onClick={if(armed){WriteGate.disarm();armed=false}else armDialog=true}){Text(if(armed) "Disarm" else "Arm selected USB target")}')
+          edit(base+'DashboardScreen.kt','enabled=false && !busy && device!=null','enabled=armed && !busy && device!=null')
+          edit(base+'DashboardScreen.kt','Button(enabled=false,onClick={val value=input;','Button(enabled=armed && page=="USB",onClick={val value=input;')
+          edit(base+'DashboardScreen.kt','Device: ${request.device.deviceName}','Device: ${WriteGate.identity(request.device)}')
+          edit(base+'DashboardScreen.kt','partition,imageUri,rootEnabled && rooted==true)','partition,imageUri,false)')
+          edit(base+'DashboardScreen.kt','Physical writes locked — hardware verification required','USB writes require armed target and confirmation')
+          edit(base+'DashboardScreen.kt','Text("Physical writes locked")','Text(if(armed) "USB writes armed" else "Physical writes locked")')
+          edit('app/build.gradle.kts','versionCode = 10; versionName = "2.0"','versionCode = 11; versionName = "2.1"')
+          (t/'WriteGateTest.kt').write_text('''package com.tabletdiag
+          import org.junit.Test
+          import org.junit.Assert.*
+          class WriteGateTest {
+            @Test fun armedTarget(){WriteGate.arm("A");try{assertTrue(WriteGate.allowed("A",true));assertFalse(WriteGate.allowed("B",true))}finally{WriteGate.disarm()}}
+            @Test fun disconnect(){WriteGate.arm("A");assertFalse(WriteGate.allowed("A",false));assertFalse(WriteGate.allowed("A",true))}
+          }
+          ''')
           PY
       - uses: actions/setup-java@v4
         with:
@@ -232,11 +280,11 @@ jobs:
       - run: gradle assembleDebug --stacktrace
       - name: Verify APK
         run: '"$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose app/build/outputs/apk/debug/app-debug.apk'
-      - run: cp app/build/outputs/apk/debug/app-debug.apk StudioBox-Android-2.0.apk
+      - run: cp app/build/outputs/apk/debug/app-debug.apk StudioBox-Android-2.1.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: StudioBox-Android-2.0
-          path: StudioBox-Android-2.0.apk
+          name: StudioBox-Android-2.1
+          path: StudioBox-Android-2.1.apk
           if-no-files-found: error
       - name: Remove temporary signing key
         if: always()
