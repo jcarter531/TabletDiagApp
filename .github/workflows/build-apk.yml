@@ -71,6 +71,41 @@ jobs:
           edit(base+'DashboardScreen.kt', 'Column(Modifier.weight(2f).fillMaxHeight(),verticalArrangement', 'if(page=="BLE" || (page=="USB" && device!=null && com.hoho.android.usbserial.driver.UsbSerialProber.getDefaultProber().probeDevice(device)!=null)) Column(Modifier.weight(2f).fillMaxHeight(),verticalArrangement')
           edit(base+'DashboardScreen.kt', 'if(Build.VERSION.SDK_INT>=31) permission.launch', 'if(!android.bluetooth.BluetoothAdapter.checkBluetoothAddress(address.uppercase())) setStatus("Enter a valid Bluetooth MAC address") else if(Build.VERSION.SDK_INT>=31) permission.launch')
           edit('app/build.gradle.kts', 'versionCode = 7; versionName = "1.7"', 'versionCode = 8; versionName = "1.8"')
+          p=Path(base+'DashboardScreen.kt')
+          s=p.read_text()
+          s=s.replace('mutableStateOf("USB")','mutableStateOf("Dashboard")',1)
+          anchor=' fun task(block:()->Unit)'
+          assert anchor in s
+          s=s.replace(anchor,''' val back=remember{mutableStateListOf<String>()}; val forward=remember{mutableStateListOf<String>()}
+           fun navigate(target:String){if(target!=page){back.add(page);forward.clear();page=target}}
+           fun goBack(){if(back.isNotEmpty()){forward.add(page);page=back.removeAt(back.lastIndex)}}
+           fun goForward(){if(forward.isNotEmpty()){back.add(page);page=forward.removeAt(forward.lastIndex)}}
+           androidx.activity.compose.BackHandler(enabled=back.isNotEmpty()){goBack()}
+           val scrolls=remember{mutableMapOf<String,ScrollState>()}
+          '''+anchor)
+          s=s.replace('Text("StudioBox • Hardware workspace");','Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){OutlinedButton(enabled=back.isNotEmpty(),onClick={goBack()}){Text("‹ Back")};OutlinedButton(enabled=forward.isNotEmpty(),onClick={goForward()}){Text("Forward ›")};OutlinedButton(onClick={navigate("Dashboard")}){Text("Home")}};')
+          s=s.replace('Modifier.width(110.dp)','Modifier.width(156.dp).verticalScroll(rememberScrollState())')
+          s=s.replace('listOf("USB","BLE","Tools","Root")','listOf("Dashboard","USB","BLE","Files","Tools","Root","Export","Reports","Workspace","Settings")')
+          s=s.replace('onClick={page=name}','onClick={navigate(name)}')
+          s=s.replace('Button(onClick={export.launch("terminal.txt")}){Text("Export")};','')
+          s=s.replace('verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(8.dp)) { Text(if(page', 'verticalScroll(scrolls.getOrPut(page){ScrollState(0)}),verticalArrangement=Arrangement.spacedBy(8.dp)) { Text(if(page',1)
+          anchor='when(page){ "USB"'
+          assert anchor in s
+          s=s.replace(anchor,'''when(page){
+            "Dashboard" -> {
+              Text("Dashboard",style=MaterialTheme.typography.headlineLarge)
+              OutlinedCard(Modifier.fillMaxWidth()){Column(Modifier.padding(16.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){Text("Connected USB devices: "+devices.size); Button(onClick={refresh++}){Text("Scan devices")}; devices.forEach{d->OutlinedButton(onClick={selected=d.deviceName;navigate("USB")}){Text(deviceKind(d)+" • "+ "%04X:%04X".format(d.vendorId,d.productId))}}}}
+              OutlinedCard(Modifier.fillMaxWidth()){Column(Modifier.padding(16.dp)){Text("System status");Text("Root: "+(rooted?.toString() ?: "Checking"));Text("ADB bundled: "+runner.available("adb"));Text("Fastboot bundled: "+runner.available("fastboot"));Text("Physical writes: LOCKED")}}
+              Text("Quick actions"); Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){Button(onClick={navigate("USB")}){Text("USB")};Button(onClick={navigate("Tools")}){Text("Tools")};Button(onClick={navigate("Export")}){Text("Export")}}
+            }
+            "Files" -> {Text("Device file explorer",style=MaterialTheme.typography.headlineMedium);Text("Protocol-specific file browsing is not implemented in this revision.")}
+            "Export","Reports" -> {Text("Diagnostic export");Button(onClick={export.launch("terminal.txt")}){Text("Save terminal report")};Text(log.takeLast(12000),fontFamily=FontFamily.Monospace)}
+            "Workspace" -> {Text("Local workspace");Text(context.filesDir.absolutePath);Text("Available bytes: "+context.filesDir.usableSpace)}
+            "Settings" -> {Text("Safety settings");Text("Physical writes locked");Text("StudioBox 1.9 • Android Edition")}
+            "USB"''')
+          s=s.replace('}; else -> { Text("Native tools");','}; "Tools" -> { Text("Native tools");')
+          p.write_text(s)
+          edit('app/build.gradle.kts','versionCode = 8; versionName = "1.8"','versionCode = 9; versionName = "1.9"')
           PY
       - uses: actions/setup-java@v4
         with:
@@ -94,9 +129,9 @@ jobs:
       - run: gradle assembleDebug --stacktrace
       - name: Verify APK
         run: '"$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose app/build/outputs/apk/debug/app-debug.apk'
-      - run: cp app/build/outputs/apk/debug/app-debug.apk StudioBox-Android-1.8.apk
+      - run: cp app/build/outputs/apk/debug/app-debug.apk StudioBox-Android-1.9.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: StudioBox-Android-1.8
-          path: StudioBox-Android-1.8.apk
+          name: StudioBox-Android-1.9
+          path: StudioBox-Android-1.9.apk
           if-no-files-found: error
