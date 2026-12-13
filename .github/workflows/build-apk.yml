@@ -285,6 +285,18 @@ jobs:
             @Test(expected=IllegalArgumentException::class) fun injection(){FastbootFrame.command("oem unlock;id")}
           }
           ''')
+          edit(base+'DashboardScreen.kt','if(armDialog) AlertDialog','''var controlSpec by remember{mutableStateOf("40 01 0000 0000")}
+           var controlData by remember{mutableStateOf("")}
+           var controlConfirm by remember{mutableStateOf(false)}
+           if(controlConfirm) AlertDialog(onDismissRequest={controlConfirm=false},title={Text("Confirm outbound USB control")},text={Text("Target: "+device?.let{WriteGate.identity(it)}+"\\nSetup: "+controlSpec+"\\nPayload: "+controlData)},dismissButton={TextButton(onClick={controlConfirm=false}){Text("Cancel")}},confirmButton={Button(onClick={controlConfirm=false;val d=device;val spec=controlSpec;val data=controlData;task{check(d!=null);val a=spec.trim().split(Regex(" +")).map{it.toInt(16)};require(a.size==4);val b=data.trim().split(Regex(" +")).filter{it.isNotEmpty()}.map{require(it.length==2);it.toInt(16).toByte()}.toByteArray();val writer=UsbControlWriter(context);val token=Confirmation.issue(WriteGate.identity(d),writer.action(a[0],a[1],a[2],a[3],b));writer.write(hw,d,a[0],a[1],a[2],a[3],b,token);setStatus("Control transfer completed")}}){Text("Send")}})
+           if(armDialog) AlertDialog''')
+          edit(base+'DashboardScreen.kt','Text(if(armed) "USB writes armed" else "Physical writes locked")','''Text(if(armed) "USB writes armed" else "Physical writes locked")
+           OutlinedTextField(controlSpec,{controlSpec=it},label={Text("USB control: type request value index (hex)")})
+           OutlinedTextField(controlData,{controlData=it},label={Text("Outbound payload (hex bytes)")})
+           Button(enabled=armed && device!=null,onClick={controlConfirm=true}){Text("Confirm USB control transfer")}''')
+          edit(base+'UsbControlWriter.kt','fun write(hw:UsbHardwareManager','''fun action(type:Int,request:Int,value:Int,index:Int,payload:ByteArray)="control:$type:$request:$value:$index:"+java.security.MessageDigest.getInstance("SHA-256").digest(payload).joinToString(""){"%02x".format(it)}
+            fun write(hw:UsbHardwareManager''')
+          edit(base+'UsbControlWriter.kt','val action="control:$type:$request:$value:$index:"+java.security.MessageDigest.getInstance("SHA-256").digest(payload).joinToString(""){"%02x".format(it)}','val action=action(type,request,value,index,payload)')
           PY
       - uses: actions/setup-java@v4
         with:
@@ -341,7 +353,21 @@ jobs:
           }
           GRADLE
       - name: Android unit and lint audit
-        run: gradle testDebugUnitTest lintDebug --stacktrace
+        run: |
+          gradle testDebugUnitTest lintDebug --stacktrace
+          python3 - <<'PY'
+          import glob, xml.etree.ElementTree as ET
+          roots=[ET.parse(p).getroot() for p in glob.glob('app/build/test-results/testDebugUnitTest/TEST-*.xml')]
+          assert roots, 'No JUnit XML results'
+          counts={k:sum(int(r.get(k,0)) for r in roots) for k in ('tests','failures','errors','skipped')}
+          print('JUNIT:',counts,'passed=',counts['tests']-counts['failures']-counts['errors']-counts['skipped'])
+          PY
+      - name: Upload JUnit XML
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-results
+          path: app/build/test-results/testDebugUnitTest/TEST-*.xml
       - run: gradle assembleDebug --stacktrace
       - name: Verify APK
         run: '"$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose app/build/outputs/apk/debug/app-debug.apk'
