@@ -135,6 +135,43 @@ jobs:
           (d/'studiobox_mark.xml').write_text('''<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="96dp" android:height="96dp" android:viewportWidth="96" android:viewportHeight="96"><path android:fillColor="#10251B" android:strokeColor="#39FF70" android:strokeWidth="3" android:pathData="M48,5 L85,20 L80,60 Q72,79 48,91 Q24,79 16,60 L11,20 Z"/><path android:fillColor="#164D40" android:strokeColor="#B6F8E3" android:strokeWidth="3" android:pathData="M48,22 L70,34 L70,59 L48,73 L26,59 L26,34 Z M26,34 L48,47 L70,34 M48,47 L48,73"/></vector>''')
           p=Path(base+'MainActivity.kt');s=p.read_text().replace('0xFF72E6C1','0xFF39FF70').replace('0xFF10181B','0xFF080F0D').replace('0xFF172326','0xFF10251B');p.write_text(s)
           edit('app/build.gradle.kts','versionCode = 9; versionName = "1.9"','versionCode = 10; versionName = "2.0"')
+          # Finding 13: enforce read-only policy at each transport boundary.
+          (Path(base)/'SecurityPolicy.kt').write_text('''package com.tabletdiag
+          object SecurityPolicy {
+            fun nativeAllowed(tool:String,args:List<String>):Boolean {
+              if(tool !in listOf("adb","fastboot")) return false
+              if(args==listOf("version")) return true
+              if(args.size!=4 || args[0]!="-s" || !args[1].matches(Regex("[A-Za-z0-9_.:-]{1,128}"))) return false
+              return if(tool=="adb") args.drop(2)==listOf("shell","getprop") else args.drop(2)==listOf("getvar","product")
+            }
+            fun adbAllowed(command:String)=command=="getprop"
+            fun fastbootAllowed(command:String)=command=="getvar:product"
+            fun displayName(name:String)=name.take(255).map{if(it.isISOControl() || it=='/' || it.code==92) '_' else it}.joinToString("").let{if(it=="." || it=="..") "_" else it}
+          }
+          ''')
+          edit(base+'NativeBinaryRunner.kt','check(available(tool));','require(SecurityPolicy.nativeAllowed(tool,args)){"Native command blocked by read-only policy"}; check(available(tool));')
+          edit(base+'UsbBulkTransport.kt','require(command.matches(Regex("(getvar|flash|erase):[A-Za-z0-9_.:-]+|reboot|reboot-bootloader")))','require(SecurityPolicy.fastbootAllowed(command) && image==null && size==0L){"Fastboot write blocked"}')
+          edit(base+'UsbBulkTransport.kt','val key=loadKey(context);','require(SecurityPolicy.adbAllowed(command)){"ADB command blocked"}; val key=loadKey(context);')
+          edit(base+'SerialConsoleManager.kt','fun send(bytes:ByteArray) {','fun send(bytes:ByteArray) { check(false){"Raw transmission locked pending hardware verification"};')
+          edit(base+'SerialConsoleManager.kt','fun connectBle(address: String) { close();','fun connectBle(address: String) { require(BluetoothAdapter.checkBluetoothAddress(address.uppercase(java.util.Locale.ROOT))); if(android.os.Build.VERSION.SDK_INT>=31) check(context.checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT)==android.content.pm.PackageManager.PERMISSION_GRANTED); close();')
+          edit(base+'UsbHardwareManager.kt','fun open(d: UsbDevice): UsbDeviceConnection = usb.openDevice(d) ?: error("USB permission or connection unavailable")','fun open(d: UsbDevice): UsbDeviceConnection { check(usb.hasPermission(d)); check(devices().any{it.deviceName==d.deviceName && it.deviceId==d.deviceId}); return usb.openDevice(d) ?: error("USB permission or connection unavailable") }')
+          edit(base+'DashboardScreen.kt','rows.add(c.getString(0)+" • "+c.getString(1)+" • "+c.getLong(2)+" bytes")','rows.add(SecurityPolicy.displayName(c.getString(0) ?: "")+" • "+(c.getString(1) ?: "").take(128)+" • "+(if(c.isNull(2)) "Unknown size" else c.getLong(2).coerceAtLeast(0).toString()+" bytes"))')
+          edit(base+'DashboardScreen.kt','if(uri!=null) scope.launch {','if(uri!=null && uri.scheme=="content" && android.provider.DocumentsContract.isTreeUri(uri)) scope.launch {')
+          edit(base+'DashboardScreen.kt','Button(onClick={val value=input;','Button(enabled=false,onClick={val value=input;')
+          t=Path('app/src/test/java/com/tabletdiag');t.mkdir(parents=True,exist_ok=True)
+          (t/'SecurityPolicyTest.kt').write_text('''package com.tabletdiag
+          import org.junit.Test
+          import org.junit.Assert.*
+          class SecurityPolicyTest {
+            @Test fun versions(){assertTrue(SecurityPolicy.nativeAllowed("adb",listOf("version")))}
+            @Test fun flashBlocked(){assertFalse(SecurityPolicy.nativeAllowed("fastboot",listOf("-s","abc","flash","boot")));assertFalse(SecurityPolicy.fastbootAllowed("flash:boot"))}
+            @Test fun shellInjection(){assertFalse(SecurityPolicy.nativeAllowed("adb",listOf("-s","a;id","shell","getprop")));assertFalse(SecurityPolicy.adbAllowed("getprop;id"))}
+            @Test fun rawBlockBlocked(){assertFalse(SecurityPolicy.adbAllowed("dd if=/dev/zero of=/dev/block/x"))}
+            @Test fun diagnostics(){assertTrue(SecurityPolicy.adbAllowed("getprop"));assertTrue(SecurityPolicy.fastbootAllowed("getvar:product"))}
+            @Test fun traversal(){assertEquals(".._secret",SecurityPolicy.displayName("../secret"));assertEquals("_",SecurityPolicy.displayName(".."))}
+          }
+          ''')
+          with Path('app/build.gradle.kts').open('a') as out: out.write('\ndependencies { testImplementation("junit:junit:4.13.2") }\n')
           PY
       - uses: actions/setup-java@v4
         with:
