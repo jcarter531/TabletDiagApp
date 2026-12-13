@@ -66,6 +66,11 @@ jobs:
           '''
           p.write_text(s)
           edit('app/build.gradle.kts', 'versionCode = 6; versionName = "1.6"', 'versionCode = 7; versionName = "1.7"')
+          edit(base+'DashboardScreen.kt', 'Text(status,color=MaterialTheme.colorScheme.primary); when(page)', 'Text(if(page=="USB") (if(device==null) "Select a USB device" else deviceKind(device)) else status,color=MaterialTheme.colorScheme.primary); when(page)')
+          edit(base+'DashboardScreen.kt', 'Text(hw.inspect(d));', 'var expanded by remember(d.deviceName){mutableStateOf(false)}; Text("VID %04X  PID %04X".format(d.vendorId,d.productId)); Text(listOfNotNull(d.manufacturerName,d.productName).joinToString(" ")); TextButton(onClick={expanded=!expanded}){Text(if(expanded) "Hide USB details" else "Show USB details")}; if(expanded) Text(hw.inspect(d));')
+          edit(base+'DashboardScreen.kt', 'Column(Modifier.weight(2f).fillMaxHeight(),verticalArrangement', 'if(page=="BLE" || (page=="USB" && device!=null && com.hoho.android.usbserial.driver.UsbSerialProber.getDefaultProber().probeDevice(device)!=null)) Column(Modifier.weight(2f).fillMaxHeight(),verticalArrangement')
+          edit(base+'DashboardScreen.kt', 'if(Build.VERSION.SDK_INT>=31) permission.launch', 'if(!android.bluetooth.BluetoothAdapter.checkBluetoothAddress(address.uppercase())) setStatus("Enter a valid Bluetooth MAC address") else if(Build.VERSION.SDK_INT>=31) permission.launch')
+          edit('app/build.gradle.kts', 'versionCode = 7; versionName = "1.7"', 'versionCode = 8; versionName = "1.8"')
           PY
       - uses: actions/setup-java@v4
         with:
@@ -89,9 +94,9 @@ jobs:
       - run: gradle assembleDebug --stacktrace
       - name: Verify APK
         run: '"$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose app/build/outputs/apk/debug/app-debug.apk'
-      - run: cp app/build/outputs/apk/debug/app-debug.apk StudioBox-Android-1.7.apk
+      - run: cp app/build/outputs/apk/debug/app-debug.apk StudioBox-Android-1.8.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: StudioBox-Android-1.7
-          path: StudioBox-Android-1.7.apk
+          name: StudioBox-Android-1.8
+          path: StudioBox-Android-1.8.apk
           if-no-files-found: error
