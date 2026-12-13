@@ -220,6 +220,71 @@ jobs:
             @Test fun disconnect(){WriteGate.arm("A");assertFalse(WriteGate.allowed("A",false));assertFalse(WriteGate.allowed("A",true))}
           }
           ''')
+          (Path(base)/'Confirmation.kt').write_text('''package com.tabletdiag
+          object Confirmation {
+            private data class Grant(val target:String,val action:String,val expires:Long)
+            private val grants=mutableMapOf<String,Grant>()
+            @Synchronized fun issue(target:String,action:String):String {
+              check(WriteGate.allowed(target,true)); grants.clear()
+              return java.util.UUID.randomUUID().toString().also{grants[it]=Grant(target,action,System.nanoTime()+60_000_000_000L)}
+            }
+            @Synchronized fun consume(token:String,target:String,action:String):Boolean {
+              val g=grants.remove(token) ?: return false
+              return g.target==target && g.action==action && System.nanoTime()<g.expires && WriteGate.allowed(target,true)
+            }
+            @Synchronized fun clear(){grants.clear()}
+          }
+          object FastbootFrame {
+            fun command(s:String):ByteArray {
+              require(s.matches(Regex("(getvar|flash|erase):[A-Za-z0-9_.:-]+|reboot|reboot-bootloader|boot|oem [A-Za-z0-9_-]+|flashing (unlock|lock)")))
+              return s.toByteArray(Charsets.US_ASCII).also{require(it.size<=64)}
+            }
+            fun parse(b:ByteArray):Pair<String,String>{
+              require(b.size in 4..64);val s=b.toString(Charsets.US_ASCII);val tag=s.take(4);val body=s.drop(4)
+              require(tag in listOf("DATA","OKAY","FAIL","INFO"));if(tag=="DATA")require(body.matches(Regex("[0-9a-fA-F]{8}")))
+              return tag to body
+            }
+            fun control(type:Int,request:Int,value:Int,index:Int,size:Int):Boolean =
+              type in 0..127 && request in 0..255 && value in 0..65535 && index in 0..65535 && size in 0..16384
+          }
+          ''')
+          edit(base+'WriteGate.kt','fun disarm(){target=null}','fun disarm(){target=null}')
+          # Clear tokens outside the gate monitor to avoid lock inversion; every re-arm invalidates old grants.
+          edit(base+'WriteGate.kt','@Synchronized fun arm(id:String){require(id.isNotBlank());target=id}','fun arm(id:String){Confirmation.clear();synchronized(this){require(id.isNotBlank());target=id}}')
+          edit(base+'NativeBinaryRunner.kt','root:Boolean,output:(String)->Unit){\n  WriteGate.checkDevice','root:Boolean,token:String,output:(String)->Unit){\n  WriteGate.checkDevice')
+          edit(base+'NativeBinaryRunner.kt','require(action in listOf("flash","erase","reboot"))','require(action in listOf("flash","erase","reboot","boot","oem unlock","flashing unlock","flashing lock")); check(Confirmation.consume(token,WriteGate.identity(device),action+":"+partition)){"Confirmation missing or consumed"}')
+          edit(base+'NativeBinaryRunner.kt','if(action!="reboot") require','if(action in listOf("flash","erase")) require')
+          edit(base+'NativeBinaryRunner.kt','if(action=="flash") require','if(action in listOf("flash","boot")) require')
+          edit(base+'NativeBinaryRunner.kt','else->transport.fastboot("reboot",log=output)','"boot"->image!!.inputStream().use{transport.fastboot("boot",it,image.length(),output)};else->transport.fastboot(action,log=output)')
+          edit(base+'UsbBulkTransport.kt','require(command.matches(Regex("(getvar|flash|erase):[A-Za-z0-9_.:-]+|reboot|reboot-bootloader")))','FastbootFrame.command(command)')
+          edit(base+'UsbBulkTransport.kt','if(command.startsWith("flash:"))','if(command.startsWith("flash:") || command=="boot")')
+          edit(base+'UsbBulkTransport.kt','val r=read(64).toString(Charsets.US_ASCII);check(r.length>=4);val body=r.substring(4);when(r.take(4))','val (tag,body)=FastbootFrame.parse(read(64));when(tag)')
+          edit(base+'DashboardScreen.kt','pending=null;busy=true;scope.launch','val token=Confirmation.issue(WriteGate.identity(request.device),request.action+":"+request.partition);pending=null;busy=true;scope.launch')
+          edit(base+'DashboardScreen.kt','if(request.action=="flash")','if(request.action in listOf("flash","boot"))')
+          edit(base+'DashboardScreen.kt','temp,request.root){line','temp,request.root,token){line')
+          edit(base+'DashboardScreen.kt','listOf("flash","erase","reboot").forEach','listOf("flash","erase","reboot","boot","oem unlock","flashing unlock","flashing lock").forEach')
+          edit(base+'DashboardScreen.kt','(action=="reboot" || partition.isNotBlank()) && (action!="flash" || imageUri!=null)','(action !in listOf("flash","erase") || partition.isNotBlank()) && (action !in listOf("flash","boot") || imageUri!=null)')
+          (Path(base)/'UsbControlWriter.kt').write_text('''package com.tabletdiag
+          class UsbControlWriter(private val context:android.content.Context){
+            fun write(hw:UsbHardwareManager,d:android.hardware.usb.UsbDevice,type:Int,request:Int,value:Int,index:Int,payload:ByteArray,token:String):Int{
+              require(FastbootFrame.control(type,request,value,index,payload.size))
+              WriteGate.checkDevice(context,d)
+              val action="control:$type:$request:$value:$index:"+java.security.MessageDigest.getInstance("SHA-256").digest(payload).joinToString(""){"%02x".format(it)}
+              check(Confirmation.consume(token,WriteGate.identity(d),action))
+              val c=hw.open(d);try{WriteGate.checkDevice(context,d);return c.controlTransfer(type,request,value,index,payload,payload.size,5000).also{check(it==payload.size)}}finally{c.close()}
+            }
+          }
+          ''')
+          (t/'ConfirmationTest.kt').write_text('''package com.tabletdiag
+          import org.junit.Test
+          import org.junit.Assert.*
+          class ConfirmationTest {
+            @Test fun replay(){WriteGate.arm("A");try{val token=Confirmation.issue("A","boot");assertTrue(Confirmation.consume(token,"A","boot"));assertFalse(Confirmation.consume(token,"A","boot"))}finally{WriteGate.disarm()}}
+            @Test fun frames(){assertArrayEquals("boot".toByteArray(),FastbootFrame.command("boot"));assertArrayEquals("oem unlock".toByteArray(),FastbootFrame.command("oem unlock"));assertEquals("DATA" to "00000010",FastbootFrame.parse("DATA00000010".toByteArray()));assertEquals("OKAY" to "",FastbootFrame.parse("OKAY".toByteArray()));assertEquals("FAIL" to "locked",FastbootFrame.parse("FAILlocked".toByteArray()))}
+            @Test fun control(){assertTrue(FastbootFrame.control(64,1,0,0,16));assertFalse(FastbootFrame.control(128,1,0,0,16));assertFalse(FastbootFrame.control(64,256,0,0,16))}
+            @Test(expected=IllegalArgumentException::class) fun injection(){FastbootFrame.command("oem unlock;id")}
+          }
+          ''')
           PY
       - uses: actions/setup-java@v4
         with:
