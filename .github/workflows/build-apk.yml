@@ -22,6 +22,27 @@ jobs:
             cp -a "$(dirname "$project")/." .
           fi
           test -f app/build.gradle.kts
+      - name: Apply StudioBox branding and recovery safety lock
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          def edit(path, old, new):
+              p = Path(path)
+              s = p.read_text()
+              assert old in s, (path, old)
+              p.write_text(s.replace(old, new))
+          base = 'app/src/main/java/com/tabletdiag/'
+          edit('app/src/main/AndroidManifest.xml', 'android:label="TabletDiag"', 'android:label="StudioBox"')
+          edit('app/build.gradle.kts', 'versionCode = 5; versionName = "1.4"', 'versionCode = 6; versionName = "1.6"')
+          edit(base+'DashboardScreen.kt', 'TabletDiag • Hardware dashboard', 'StudioBox • Hardware workspace')
+          edit(base+'DashboardScreen.kt', 'Text("TabletDiag",', 'Text("StudioBox",')
+          edit(base+'DashboardScreen.kt', 'OutlinedButton(onClick={page=name})', 'FilledTonalButton(onClick={page=name}, modifier=Modifier.fillMaxWidth(), colors=ButtonDefaults.filledTonalButtonColors(containerColor=if(page==name) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant))')
+          edit(base+'DashboardScreen.kt', 'Text("Native tools");', 'Text("Native tools"); Text("Physical writes locked — hardware verification required", color=MaterialTheme.colorScheme.tertiary);')
+          edit(base+'DashboardScreen.kt', 'enabled=!busy && device!=null && (action=="reboot"', 'enabled=false && !busy && device!=null && (action=="reboot"')
+          edit(base+'NativeBinaryRunner.kt', 'require(action in listOf("flash","erase","reboot"))', 'check(false) { "Physical operations locked pending hardware verification" }\n  require(action in listOf("flash","erase","reboot"))')
+          edit(base+'MainActivity.kt', 'darkColorScheme()', 'darkColorScheme(primary=androidx.compose.ui.graphics.Color(0xFF72E6C1), onPrimary=androidx.compose.ui.graphics.Color(0xFF00382B), background=androidx.compose.ui.graphics.Color(0xFF10181B), surface=androidx.compose.ui.graphics.Color(0xFF172326), primaryContainer=androidx.compose.ui.graphics.Color(0xFF164D40), onPrimaryContainer=androidx.compose.ui.graphics.Color(0xFFB6F8E3))')
+          PY
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -44,8 +65,9 @@ jobs:
       - run: gradle assembleDebug --stacktrace
       - name: Verify APK
         run: '"$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose app/build/outputs/apk/debug/app-debug.apk'
+      - run: cp app/build/outputs/apk/debug/app-debug.apk StudioBox-Android-1.6.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: android-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: StudioBox-Android-1.6
+          path: StudioBox-Android-1.6.apk
           if-no-files-found: error
