@@ -106,6 +106,35 @@ jobs:
           s=s.replace('}; else -> { Text("Native tools");','}; "Tools" -> { Text("Native tools");')
           p.write_text(s)
           edit('app/build.gradle.kts','versionCode = 8; versionName = "1.8"','versionCode = 9; versionName = "1.9"')
+          p=Path(base+'DashboardScreen.kt')
+          s=p.read_text()
+          old='Text("StudioBox",color=MaterialTheme.colorScheme.primary)'
+          assert old in s
+          s=s.replace(old,'''androidx.compose.foundation.Image(painter=androidx.compose.ui.res.painterResource(com.tabletdiag.R.drawable.studiobox_mark),contentDescription="StudioBox shield and cube",modifier=Modifier.fillMaxWidth().height(80.dp)); Text("StudioBox",color=MaterialTheme.colorScheme.primary,style=MaterialTheme.typography.titleLarge)''')
+          old='Text("Protocol-specific file browsing is not implemented in this revision.")'
+          assert old in s
+          s=s.replace(old,'''Text("Read-only • Android document provider"); Button(onClick={fileTree.launch(null)}){Text("Choose accessible device folder")}; Text(fileLocation); fileEntries.forEach{entry->Text(entry)}''')
+          anchor=' val runner=remember{NativeBinaryRunner(context)}'
+          assert anchor in s
+          s=s.replace(anchor,''' var fileLocation by remember{mutableStateOf("No folder selected")}
+           var fileEntries by remember{mutableStateOf(listOf<String>())}
+           val fileTree=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()){uri->
+             if(uri!=null) scope.launch {
+               fileLocation=uri.toString()
+               fileEntries=withContext(Dispatchers.IO){runCatching{
+                 val children=android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(uri,android.provider.DocumentsContract.getTreeDocumentId(uri))
+                 val rows=mutableListOf<String>()
+                 context.contentResolver.query(children,arrayOf(android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME,android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE,android.provider.DocumentsContract.Document.COLUMN_SIZE),null,null,null)?.use{c->while(c.moveToNext() && rows.size<5000){rows.add(c.getString(0)+" • "+c.getString(1)+" • "+c.getLong(2)+" bytes")}} ?: error("Provider unavailable")
+                 rows.toList()
+               }.getOrElse{listOf("Cannot read folder: "+it.message)}}
+             }
+           }
+          '''+anchor)
+          p.write_text(s)
+          d=Path('app/src/main/res/drawable');d.mkdir(parents=True,exist_ok=True)
+          (d/'studiobox_mark.xml').write_text('''<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="96dp" android:height="96dp" android:viewportWidth="96" android:viewportHeight="96"><path android:fillColor="#10251B" android:strokeColor="#39FF70" android:strokeWidth="3" android:pathData="M48,5 L85,20 L80,60 Q72,79 48,91 Q24,79 16,60 L11,20 Z"/><path android:fillColor="#164D40" android:strokeColor="#B6F8E3" android:strokeWidth="3" android:pathData="M48,22 L70,34 L70,59 L48,73 L26,59 L26,34 Z M26,34 L48,47 L70,34 M48,47 L48,73"/></vector>''')
+          p=Path(base+'MainActivity.kt');s=p.read_text().replace('0xFF72E6C1','0xFF39FF70').replace('0xFF10181B','0xFF080F0D').replace('0xFF172326','0xFF10251B');p.write_text(s)
+          edit('app/build.gradle.kts','versionCode = 9; versionName = "1.9"','versionCode = 10; versionName = "2.0"')
           PY
       - uses: actions/setup-java@v4
         with:
@@ -129,9 +158,9 @@ jobs:
       - run: gradle assembleDebug --stacktrace
       - name: Verify APK
         run: '"$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose app/build/outputs/apk/debug/app-debug.apk'
-      - run: cp app/build/outputs/apk/debug/app-debug.apk StudioBox-Android-1.9.apk
+      - run: cp app/build/outputs/apk/debug/app-debug.apk StudioBox-Android-2.0.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: StudioBox-Android-1.9
-          path: StudioBox-Android-1.9.apk
+          name: StudioBox-Android-2.0
+          path: StudioBox-Android-2.0.apk
           if-no-files-found: error
