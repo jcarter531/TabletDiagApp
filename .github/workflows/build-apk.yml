@@ -155,6 +155,43 @@ jobs:
           gradle-version: '8.7'
       - run: sudo apt-get update && sudo apt-get install -y patchelf binutils
       - run: python3 scripts/bundle.py
+      - name: Configure persistent APK signing
+        env:
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "$SIGNING_KEYSTORE_BASE64" && -n "$SIGNING_STORE_PASSWORD" && -n "$SIGNING_KEY_ALIAS" && -n "$SIGNING_KEY_PASSWORD" ]]; then
+            umask 077
+            printf '%s' "$SIGNING_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/studiobox.jks"
+            echo "STUDIOBOX_KEYSTORE=$RUNNER_TEMP/studiobox.jks" >> "$GITHUB_ENV"
+            echo "SIGNING_STORE_PASSWORD=$SIGNING_STORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "SIGNING_KEY_ALIAS=$SIGNING_KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "SIGNING_KEY_PASSWORD=$SIGNING_KEY_PASSWORD" >> "$GITHUB_ENV"
+          else
+            echo "::warning::Signing secrets incomplete; using debug signing"
+          fi
+          cat >> app/build.gradle.kts <<'GRADLE'
+          android {
+              val persistentKey = System.getenv("STUDIOBOX_KEYSTORE")
+              if (!persistentKey.isNullOrBlank()) {
+                  signingConfigs {
+                      create("persistent") {
+                          storeFile = file(persistentKey)
+                          storePassword = System.getenv("SIGNING_STORE_PASSWORD")
+                          keyAlias = System.getenv("SIGNING_KEY_ALIAS")
+                          keyPassword = System.getenv("SIGNING_KEY_PASSWORD")
+                      }
+                  }
+                  buildTypes.getByName("debug").signingConfig = signingConfigs.getByName("persistent")
+              }
+          }
+          GRADLE
+      - name: Android unit and lint audit
+        run: gradle testDebugUnitTest lintDebug --stacktrace
       - run: gradle assembleDebug --stacktrace
       - name: Verify APK
         run: '"$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose app/build/outputs/apk/debug/app-debug.apk'
@@ -164,3 +201,6 @@ jobs:
           name: StudioBox-Android-2.0
           path: StudioBox-Android-2.0.apk
           if-no-files-found: error
+      - name: Remove temporary signing key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/studiobox.jks"
