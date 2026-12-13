@@ -11,8 +11,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ -f StudioBox-Android-1.6-CI-Fix.zip ]]; then
-            unzip -o StudioBox-Android-1.6-CI-Fix.zip
+          if [[ -f StudioBox-Android-1.7-CI-Fix.zip ]]; then
+            unzip -o StudioBox-Android-1.7-CI-Fix.zip
           elif [[ -f TabletDiagApp-1.4-ci.zip ]]; then
             unzip -o TabletDiagApp-1.4-ci.zip
           fi
@@ -42,6 +42,30 @@ jobs:
           edit(base+'DashboardScreen.kt', 'enabled=!busy && device!=null && (action=="reboot"', 'enabled=false && !busy && device!=null && (action=="reboot"')
           edit(base+'NativeBinaryRunner.kt', 'require(action in listOf("flash","erase","reboot"))', 'check(false) { "Physical operations locked pending hardware verification" }\n  require(action in listOf("flash","erase","reboot"))')
           edit(base+'MainActivity.kt', 'darkColorScheme()', 'darkColorScheme(primary=androidx.compose.ui.graphics.Color(0xFF72E6C1), onPrimary=androidx.compose.ui.graphics.Color(0xFF00382B), background=androidx.compose.ui.graphics.Color(0xFF10181B), surface=androidx.compose.ui.graphics.Color(0xFF172326), primaryContainer=androidx.compose.ui.graphics.Color(0xFF164D40), onPrimaryContainer=androidx.compose.ui.graphics.Color(0xFFB6F8E3))')
+          p = Path(base+'DashboardScreen.kt')
+          s = p.read_text()
+          s = s.replace('Column(Modifier.fillMaxSize()) {','Surface(Modifier.fillMaxSize(), color=MaterialTheme.colorScheme.background, contentColor=MaterialTheme.colorScheme.onBackground) { Column(Modifier.fillMaxSize()) {',1)
+          s = s.rstrip() + '\n}\n'
+          s = s.replace('Text("%04X:%04X".format(d.vendorId,d.productId))','Text(deviceKind(d)+" • "+"%04X:%04X".format(d.vendorId,d.productId))')
+          s = s.replace('Text(hw.inspect(d));','Text(deviceKind(d), color=MaterialTheme.colorScheme.primary); Text(hw.inspect(d));')
+          s = s.replace('OutlinedTextField(baud,{baud=it},label={Text("Baud rate")}); Button(onClick={task{serial.connect(d,baud.toInt())}}){Text("Connect serial")}', 'if(com.hoho.android.usbserial.driver.UsbSerialProber.getDefaultProber().probeDevice(d)!=null){ OutlinedTextField(baud,{baud=it},label={Text("Baud rate")}); Button(onClick={task{serial.connect(d,baud.toInt())}}){Text("Connect serial")} } else { Text("Serial not supported by this device. Use its compatible protocol.") }')
+          s = s.replace('Button(enabled=!busy,onClick={task{runner.diagnostic', 'Button(enabled=!busy && (0 until d.interfaceCount).any { i -> d.getInterface(i).let { it.interfaceClass==255 && it.interfaceSubclass==66 && it.interfaceProtocol==(if(tool=="adb") 1 else 3) } },onClick={task{runner.diagnostic')
+          s += '''
+          private fun deviceKind(d:android.hardware.usb.UsbDevice):String {
+            val interfaces=(0 until d.interfaceCount).map{d.getInterface(it)}
+            return when {
+              d.vendorId==0x05ac -> "Apple USB device"
+              interfaces.any{it.interfaceClass==255 && it.interfaceSubclass==66 && it.interfaceProtocol==1} -> "Android ADB"
+              interfaces.any{it.interfaceClass==255 && it.interfaceSubclass==66 && it.interfaceProtocol==3} -> "Fastboot"
+              interfaces.any{it.interfaceClass==8} -> "USB storage"
+              com.hoho.android.usbserial.driver.UsbSerialProber.getDefaultProber().probeDevice(d)!=null -> "USB serial"
+              interfaces.any{it.interfaceClass==6} -> "PTP/MTP device"
+              else -> "Generic USB device"
+            }
+          }
+          '''
+          p.write_text(s)
+          edit('app/build.gradle.kts', 'versionCode = 6; versionName = "1.6"', 'versionCode = 7; versionName = "1.7"')
           PY
       - uses: actions/setup-java@v4
         with:
@@ -65,9 +89,9 @@ jobs:
       - run: gradle assembleDebug --stacktrace
       - name: Verify APK
         run: '"$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose app/build/outputs/apk/debug/app-debug.apk'
-      - run: cp app/build/outputs/apk/debug/app-debug.apk StudioBox-Android-1.6.apk
+      - run: cp app/build/outputs/apk/debug/app-debug.apk StudioBox-Android-1.7.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: StudioBox-Android-1.6
-          path: StudioBox-Android-1.6.apk
+          name: StudioBox-Android-1.7
+          path: StudioBox-Android-1.7.apk
           if-no-files-found: error
