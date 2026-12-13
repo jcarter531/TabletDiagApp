@@ -297,6 +297,41 @@ jobs:
           edit(base+'UsbControlWriter.kt','fun write(hw:UsbHardwareManager','''fun action(type:Int,request:Int,value:Int,index:Int,payload:ByteArray)="control:$type:$request:$value:$index:"+java.security.MessageDigest.getInstance("SHA-256").digest(payload).joinToString(""){"%02x".format(it)}
             fun write(hw:UsbHardwareManager''')
           edit(base+'UsbControlWriter.kt','val action="control:$type:$request:$value:$index:"+java.security.MessageDigest.getInstance("SHA-256").digest(payload).joinToString(""){"%02x".format(it)}','val action=action(type,request,value,index,payload)')
+          # Bind serial confirmation to the exact bytes and connected adapter.
+          edit(base+'SerialConsoleManager.kt','fun send(bytes:ByteArray) {','fun send(bytes:ByteArray,token:String) {')
+          edit(base+'SerialConsoleManager.kt','val p=port; if(p!=null)','check(Confirmation.consume(token,WriteGate.identity(serialDevice ?: error("No USB serial target")),PayloadAction.serial(bytes))){"Confirmation missing or consumed"}; val p=port; if(p!=null)')
+          (Path(base)/'PayloadAction.kt').write_text('''package com.tabletdiag
+          object PayloadAction {
+            fun serial(bytes:ByteArray)="serial:"+java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString(""){"%02x".format(it)}
+          }
+          ''')
+          edit(base+'DashboardScreen.kt','Button(enabled=armed && page=="USB",onClick={val value=input;','Button(enabled=armed && page=="USB",onClick={serialConfirm=true}){Text("Confirm serial TX")}; if(serialConfirm) AlertDialog(onDismissRequest={serialConfirm=false},title={Text("Confirm serial transmission")},text={Text("Target: "+device?.let{WriteGate.identity(it)}+"\\n"+input)},dismissButton={TextButton(onClick={serialConfirm=false}){Text("Cancel")}},confirmButton={Button(onClick={serialConfirm=false;val target=device;val value=input;')
+          edit(base+'DashboardScreen.kt','serial.send(bytes) }}){Text("Send bytes")}','check(target!=null);val token=Confirmation.issue(WriteGate.identity(target),PayloadAction.serial(bytes));serial.send(bytes,token) }}){Text("Send bytes")}})')
+          edit(base+'DashboardScreen.kt','var controlSpec by remember','var serialConfirm by remember{mutableStateOf(false)}; var controlSpec by remember')
+          edit(base+'WriteGate.kt','@Synchronized fun disarm(){target=null}','fun disarm(){synchronized(this){target=null};Confirmation.clear()}')
+          edit(base+'WriteGate.kt','if(!connected){target=null;return false};return target==id','if(!connected || target!=id){target=null;return false};return true')
+          # SAF writes use explicit provider destination rather than guessing USB block mappings.
+          edit(base+'DashboardScreen.kt','var fileLocation by remember','var fileWriteText by remember{mutableStateOf("")}; var fileWriteUri by remember{mutableStateOf<android.net.Uri?>(null)}; var fileWriteConfirm by remember{mutableStateOf(false)}; var fileLocation by remember')
+          edit(base+'DashboardScreen.kt','val fileTree=rememberLauncherForActivityResult','val fileDestination=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()){fileWriteUri=it}; val fileTree=rememberLauncherForActivityResult')
+          edit(base+'DashboardScreen.kt','Text("Read-only • Android document provider");','''Text("Android document provider • explicit destination")
+           Button(enabled=armed,onClick={fileDestination.launch(arrayOf("*/*"))}){Text("Choose existing file to edit")}
+           Text(fileWriteUri?.toString() ?: "No destination selected")
+           OutlinedTextField(fileWriteText,{fileWriteText=it},label={Text("Replacement UTF-8 content")})
+           Button(enabled=armed && device!=null && fileWriteUri!=null,onClick={fileWriteConfirm=true}){Text("Confirm file replacement")}
+           if(fileWriteConfirm) AlertDialog(onDismissRequest={fileWriteConfirm=false},title={Text("Replace document contents?")},text={Text("Armed USB: "+device?.let{WriteGate.identity(it)}+"\\nDestination: "+fileWriteUri+"\\nExisting content will be replaced. Provider destination is independently selected.")},dismissButton={TextButton(onClick={fileWriteConfirm=false}){Text("Cancel")}},confirmButton={Button(onClick={fileWriteConfirm=false;val d=device;val uri=fileWriteUri;val bytes=fileWriteText.toByteArray();task{check(d!=null && uri!=null);val writer=DocumentWriter(context);val token=Confirmation.issue(WriteGate.identity(d),writer.action(uri,bytes));writer.replace(d,uri,bytes,token);setStatus("Document written")}}){Text("Replace")}})
+           ;''')
+          (Path(base)/'DocumentWriter.kt').write_text('''package com.tabletdiag
+          class DocumentWriter(private val context:android.content.Context){
+            fun action(uri:android.net.Uri,bytes:ByteArray)="document:"+uri+":"+PayloadAction.serial(bytes)
+            fun replace(d:android.hardware.usb.UsbDevice,uri:android.net.Uri,bytes:ByteArray,token:String){
+              require(uri.scheme=="content" && bytes.size<=1048576)
+              WriteGate.checkDevice(context,d)
+              check(Confirmation.consume(token,WriteGate.identity(d),action(uri,bytes)))
+              WriteGate.checkDevice(context,d)
+              context.contentResolver.openOutputStream(uri,"wt")?.use{out->WriteGate.checkDevice(context,d);out.write(bytes)} ?: error("Provider refused write")
+            }
+          }
+          ''')
           PY
       - uses: actions/setup-java@v4
         with:
