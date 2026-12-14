@@ -36,16 +36,54 @@ class UsbBulkTransport(private val context: Context, private val connection: Usb
  private fun send(c:String,a:Int,b:Int,data:ByteArray=byteArrayOf()){val cmd=code(c);val h=ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN);h.putInt(cmd).putInt(a).putInt(b).putInt(data.size).putInt(data.sumOf{it.toInt() and 255}).putInt(cmd.inv());write(h.array());write(data)}
  private data class Packet(val cmd:Int,val a:Int,val b:Int,val data:ByteArray)
  private fun packet():Packet {val h=ByteBuffer.wrap(exact(24)).order(ByteOrder.LITTLE_ENDIAN);val c=h.int;val a=h.int;val b=h.int;val n=h.int;val sum=h.int;check(h.int==c.inv() && n in 0..4096);val data=exact(n);check(sum==data.sumOf{it.toInt() and 255} || sum==0);return Packet(c,a,b,data)}
- fun adbShell(command:String,log:(String)->Unit){
-  require(SecurityPolicy.adbAllowed(command)){"ADB command blocked"}; val key=loadKey(context);var signed=false;var offered=false
+ fun adbShell(command:String,log:(String)->Unit)=adbShell(command,null,log)
+ fun adbShell(command:String,confirmationToken:String?,log:(String)->Unit){
+  require(command.length in 1..1024 && command.matches(Regex("[A-Za-z0-9_./: =,-]+"))){"Invalid ADB command"}
+  val active=!SecurityPolicy.adbAllowed(command)
+  if(active){
+   WriteGate.checkDevice(context,device)
+   check(Confirmation.consume(confirmationToken ?: "",WriteGate.identity(device),"adb:shell:"+command)){"ADB confirmation required"}
+  }
+   val key=loadKey(context);var signed=false;var offered=false
   send("CNXN",0x01000000,4096,"host::\u0000".toByteArray())
   while(true){val p=packet();if(p.cmd==code("CNXN"))break;check(p.cmd==code("AUTH") && p.a==1 && p.data.size==20)
    if(!signed){val prefix=byteArrayOf(0x30,0x21,0x30,0x09,0x06,0x05,0x2b,0x0e,0x03,0x02,0x1a,0x05,0x00,0x04,0x14);val cipher=Cipher.getInstance("RSA/ECB/PKCS1Padding");cipher.init(Cipher.ENCRYPT_MODE,key.private);send("AUTH",2,0,cipher.doFinal(prefix+p.data));signed=true}
    else {check(!offered){"ADB authorization rejected"};send("AUTH",3,0,(publicLine(key)+"\u0000").toByteArray());offered=true}
   }
+  if(active) WriteGate.checkDevice(context,device)
   send("OPEN",1,0,("shell:"+command+"\u0000").toByteArray());while(true){val p=packet();check(p.b==1);when(p.cmd){code("OKAY")->Unit;code("WRTE")->{log(p.data.toString(Charsets.UTF_8));send("OKAY",1,p.a)};code("CLSE")->{send("CLSE",1,p.a);return};else->error("Unexpected ADB packet")}}
  }
  companion object {
+  fun performAuthorizedBulkTransfer(context:Context,device:UsbDevice,interfaceIndex:Int,endpointAddress:Int,isInbound:Boolean,byteCount:Int,hex:String,confirmationToken:String):ByteArray {
+   require(byteCount in 1..16384)
+   require(interfaceIndex in 0 until device.interfaceCount && endpointAddress in 0..255)
+   require(hex.length<=65536)
+   val clean=hex.filterNot{it.isWhitespace()}
+   require(clean.length<=32768 && clean.length%2==0 && clean.all{it in "0123456789abcdefABCDEF"})
+   val payload=if(isInbound){require(clean.isEmpty());byteArrayOf()}else{
+    require(clean.length==byteCount*2)
+    ByteArray(byteCount){clean.substring(it*2,it*2+2).toInt(16).toByte()}
+   }
+   val iface=device.getInterface(interfaceIndex)
+   val endpoint=(0 until iface.endpointCount).map{iface.getEndpoint(it)}.singleOrNull{it.address==endpointAddress && it.type==UsbConstants.USB_ENDPOINT_XFER_BULK && it.direction==(if(isInbound) UsbConstants.USB_DIR_IN else UsbConstants.USB_DIR_OUT)} ?: error("Invalid bulk endpoint")
+   val usb=context.getSystemService(UsbManager::class.java)
+   WriteGate.checkDevice(context,device)
+   check(Confirmation.consume(confirmationToken,WriteGate.identity(device),PayloadAction.bulk(interfaceIndex,endpointAddress,isInbound,byteCount,payload))){"Bulk confirmation required"}
+   val conn=usb.openDevice(device) ?: error("Cannot open USB device")
+   try {
+    check(conn.claimInterface(iface,false)){"Cannot claim USB interface"}
+    try {
+     WriteGate.checkDevice(context,device)
+     val buffer=if(isInbound) ByteArray(byteCount) else payload
+     val n=conn.bulkTransfer(endpoint,buffer,byteCount,5000)
+     WriteGate.checkDevice(context,device)
+     check(n in 0..byteCount){"Bulk transfer failed"}
+     if(!isInbound) check(n==byteCount){"Partial bulk write: $n bytes"}
+     return buffer.copyOf(n)
+    } finally {conn.releaseInterface(iface)}
+   } finally {conn.close()}
+  }
+
   private fun publicLine(key:KeyPair):String {
    val pub=key.public as RSAPublicKey; val n=pub.modulus; val base=BigInteger.ONE.shiftLeft(32)
    val buf=ByteBuffer.allocate(524).order(ByteOrder.LITTLE_ENDIAN)
