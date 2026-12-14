@@ -16,5 +16,8 @@ class UsbHardwareManager(private val context: Context, private val changed: () -
  appendLine(runCatching { "${d.manufacturerName} ${d.productName}" }.getOrDefault("Strings unavailable")); appendLine("Permission: ${usb.hasPermission(d)}")
  for(i in 0 until d.interfaceCount) { val a=d.getInterface(i); appendLine("Interface ${a.id}: class ${a.interfaceClass}, subclass ${a.interfaceSubclass}, protocol ${a.interfaceProtocol}"); for(j in 0 until a.endpointCount) { val e=a.getEndpoint(j); appendLine("  EP %02X type %d packet %d".format(e.address,e.type,e.maxPacketSize)) } }
  }
+ fun inspectWithStatus(d:UsbDevice):String = UsbInspection.describe(inspect(d)) {
+   if(!usb.hasPermission(d)) -1 else open(d).use { c -> c.controlTransfer(0x80,0,0,0,ByteArray(2),2,750) }
+ }
  override fun close() { context.unregisterReceiver(receiver) }
 }
