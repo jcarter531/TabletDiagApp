@@ -1,0 +1,14 @@
+{
+  "--background": "#070908",
+  "--surface": "#0D1210",
+  "--accent": "#00FF66",
+  "--text": "#F2F5F3",
+  "--muted": "#A3B0A8",
+  "--border": "#20352A",
+  "--warning": "#FFCC00",
+  "--error": "#FF4545",
+  "--info": "#38BDF8",
+  "--radius": "12px",
+  "color-scheme": "dark",
+  "font-family": "\"Segoe UI Variable\",\"Segoe UI\",sans-serif"
+}
