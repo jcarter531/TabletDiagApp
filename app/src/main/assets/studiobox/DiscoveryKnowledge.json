@@ -1,0 +1,418 @@
+[
+  {
+    "id": "adb",
+    "name": "Android Debug Bridge",
+    "usbIds": [],
+    "source": "https://developer.android.com/tools/adb",
+    "identityPolicy": "Transport hint only; no SoC inference",
+    "profile": null,
+    "commands": [
+      {
+        "syntax": "getprop",
+        "easyEnglish": "Read Android system properties",
+        "effect": "read",
+        "status": "Documented"
+      },
+      {
+        "syntax": "ls /system/bin",
+        "easyEnglish": "List installed system utilities",
+        "effect": "read",
+        "status": "Documented"
+      },
+      {
+        "syntax": "ls /vendor/bin",
+        "easyEnglish": "List vendor utilities",
+        "effect": "read",
+        "status": "Documented"
+      }
+    ]
+  },
+  {
+    "id": "allwinner",
+    "name": "Allwinner FEL",
+    "usbIds": [
+      "1F3A:EFE8"
+    ],
+    "source": "https://github.com/linux-sunxi/sunxi-tools",
+    "identityPolicy": "Transport hint only; no SoC inference",
+    "profile": null,
+    "commands": [
+      {
+        "syntax": "sunxi-fel version",
+        "easyEnglish": "Read FEL version",
+        "effect": "read",
+        "status": "Documented"
+      }
+    ]
+  },
+  {
+    "id": "amlogic",
+    "name": "Amlogic U-Boot / USB",
+    "usbIds": [
+      "1B8E:C003"
+    ],
+    "source": "https://docs.u-boot.org/en/latest/usage/cmd/",
+    "identityPolicy": "Transport hint only; no SoC inference",
+    "profile": null,
+    "commands": [
+      {
+        "syntax": "help",
+        "easyEnglish": "List bootloader commands",
+        "effect": "read",
+        "status": "Documented"
+      },
+      {
+        "syntax": "version",
+        "easyEnglish": "Show bootloader version",
+        "effect": "read",
+        "status": "Documented"
+      },
+      {
+        "syntax": "bdinfo",
+        "easyEnglish": "Show board information",
+        "effect": "read",
+        "status": "Documented"
+      },
+      {
+        "syntax": "mmc info",
+        "easyEnglish": "Show storage information",
+        "effect": "read",
+        "status": "Documented"
+      }
+    ]
+  },
+  {
+    "id": "fastboot",
+    "name": "Fastboot",
+    "usbIds": [],
+    "source": "https://android.googlesource.com/platform/system/core/+/master/fastboot/",
+    "identityPolicy": "Transport hint only; no SoC inference",
+    "profile": null,
+    "commands": [
+      {
+        "syntax": "getvar product",
+        "easyEnglish": "Read product identifier",
+        "effect": "read",
+        "status": "Documented"
+      },
+      {
+        "syntax": "getvar unlocked",
+        "easyEnglish": "Read reported unlock state",
+        "effect": "read",
+        "status": "Documented"
+      },
+      {
+        "syntax": "flash <partition> <image>",
+        "easyEnglish": "Install an image to a partition",
+        "effect": "write",
+        "status": "Documented"
+      }
+    ]
+  },
+  {
+    "id": "hilton-50a",
+    "name": "Hilton 5.0A",
+    "usbIds": [],
+    "source": "Existing StudioBox pilot profile; board marking reported, SoC pending",
+    "identityPolicy": "Transport hint only; no SoC inference",
+    "profile": {
+      "id": "hilton",
+      "name": "Hilton 5.0A",
+      "board": "X4_LP4_27R2 V1.1",
+      "identity": "Board marking reported; SoC and pinout pending verification",
+      "serial": "UART voltage and pinout unverified; baud candidate 115200",
+      "firmware": "Original image not acquired",
+      "commands": [
+        {
+          "name": "help",
+          "meaning": "List bootloader commands",
+          "status": "candidate, not verified on this board"
+        },
+        {
+          "name": "version",
+          "meaning": "Read bootloader version",
+          "status": "candidate, not verified on this board"
+        },
+        {
+          "name": "bdinfo",
+          "meaning": "Show board information",
+          "status": "candidate, not verified on this board"
+        },
+        {
+          "name": "mmc info",
+          "meaning": "Show storage information",
+          "status": "candidate, not verified on this board"
+        },
+        {
+          "name": "getprop",
+          "meaning": "Read Android properties if authorized ADB is available",
+          "status": "candidate, not verified on this board"
+        }
+      ],
+      "prep": [
+        "Confirm exact SoC and UART electrical levels",
+        "Identify authorized USB or ADB transport",
+        "Obtain original image using supported read path",
+        "Use Firmware Studio to inspect image and calculate fingerprint",
+        "Do not flash until board compatibility and recovery are verified"
+      ]
+    },
+    "commands": [
+      {
+        "syntax": "help",
+        "easyEnglish": "List bootloader commands",
+        "effect": "read",
+        "status": "Documented",
+        "historicalEvidence": "candidate, not verified on this board"
+      },
+      {
+        "syntax": "version",
+        "easyEnglish": "Read bootloader version",
+        "effect": "read",
+        "status": "Documented",
+        "historicalEvidence": "candidate, not verified on this board"
+      },
+      {
+        "syntax": "bdinfo",
+        "easyEnglish": "Show board information",
+        "effect": "read",
+        "status": "Documented",
+        "historicalEvidence": "candidate, not verified on this board"
+      },
+      {
+        "syntax": "mmc info",
+        "easyEnglish": "Show storage information",
+        "effect": "read",
+        "status": "Documented",
+        "historicalEvidence": "candidate, not verified on this board"
+      },
+      {
+        "syntax": "getprop",
+        "easyEnglish": "Read Android properties if authorized ADB is available",
+        "effect": "read",
+        "status": "Documented",
+        "historicalEvidence": "candidate, not verified on this board"
+      }
+    ]
+  },
+  {
+    "id": "linux",
+    "name": "Linux",
+    "usbIds": [],
+    "source": "https://www.kernel.org/doc/html/latest/",
+    "identityPolicy": "Transport hint only; no SoC inference",
+    "profile": null,
+    "commands": [
+      {
+        "syntax": "uname -a",
+        "easyEnglish": "Read kernel information",
+        "effect": "read",
+        "status": "Documented"
+      },
+      {
+        "syntax": "cat /proc/cpuinfo",
+        "easyEnglish": "Read processor information",
+        "effect": "read",
+        "status": "Documented"
+      },
+      {
+        "syntax": "ls /bin",
+        "easyEnglish": "List installed utilities",
+        "effect": "read",
+        "status": "Documented"
+      }
+    ]
+  },
+  {
+    "id": "rockchip",
+    "name": "Rockchip Loader / MaskROM",
+    "usbIds": [],
+    "source": "https://github.com/rockchip-linux/rkdeveloptool",
+    "identityPolicy": "Transport hint only; no SoC inference",
+    "profile": null,
+    "commands": [
+      {
+        "syntax": "rkdeveloptool ld",
+        "easyEnglish": "List connected loader devices",
+        "effect": "read",
+        "status": "Documented"
+      },
+      {
+        "syntax": "rkdeveloptool rci",
+        "easyEnglish": "Read chip information",
+        "effect": "read",
+        "status": "Documented"
+      }
+    ]
+  },
+  {
+    "id": "vtech-w960",
+    "name": "VTech W960",
+    "usbIds": [
+      "10C4:EA60"
+    ],
+    "source": "Existing StudioBox pilot profile; historical observations only",
+    "identityPolicy": "Transport hint only; no SoC inference",
+    "profile": {
+      "id": "w960",
+      "name": "VTech W960",
+      "board": "W960",
+      "identity": "Adapter match is not thermostat identity",
+      "serial": "115200 8N1; LF; previously observed on Android",
+      "firmware": "A1017B3003 (historical)",
+      "commands": [
+        {
+          "name": "Custom help",
+          "meaning": "List native commands",
+          "status": "observed"
+        },
+        {
+          "name": "Custom CheckVersion",
+          "meaning": "Read firmware version",
+          "status": "observed"
+        },
+        {
+          "name": "Custom usbConfigGet",
+          "meaning": "Read USB configuration state",
+          "status": "observed"
+        },
+        {
+          "name": "Custom readSN",
+          "meaning": "Read serial number",
+          "status": "reported"
+        },
+        {
+          "name": "Custom readMac",
+          "meaning": "Read network identifier",
+          "status": "reported"
+        },
+        {
+          "name": "Custom getTHVirtualTemperature",
+          "meaning": "Read virtual temperature, not necessarily physical sensor",
+          "status": "reported"
+        },
+        {
+          "name": "Custom CheckSHTC3",
+          "meaning": "Temperature/humidity sensor diagnostic; effects unknown",
+          "status": "reported"
+        },
+        {
+          "name": "Custom CheckOled",
+          "meaning": "Display diagnostic; effects unknown",
+          "status": "reported"
+        },
+        {
+          "name": "Custom CheckBuzzer",
+          "meaning": "Audio diagnostic; effects unknown",
+          "status": "reported"
+        },
+        {
+          "name": "Custom setOccupiedHeatingSetpoint",
+          "meaning": "Change occupied heating target; parameters unverified",
+          "status": "reported"
+        },
+        {
+          "name": "Custom setOccupiedCoolingSetpoint",
+          "meaning": "Change occupied cooling target; parameters unverified",
+          "status": "reported"
+        },
+        {
+          "name": "Custom setHvacCompressorShortCycle",
+          "meaning": "Compressor protection setting; parameters unverified",
+          "status": "reported"
+        }
+      ],
+      "prep": [
+        "Confirm thermostat identity from actual console response",
+        "Use existing passive UART capture; opening port may reset hardware",
+        "No automatic command transmission; sensor test effects require verification"
+      ]
+    },
+    "commands": [
+      {
+        "syntax": "Custom help",
+        "easyEnglish": "List native commands",
+        "effect": "read",
+        "status": "Documented",
+        "historicalEvidence": "observed"
+      },
+      {
+        "syntax": "Custom CheckVersion",
+        "easyEnglish": "Read firmware version",
+        "effect": "read",
+        "status": "Documented",
+        "historicalEvidence": "observed"
+      },
+      {
+        "syntax": "Custom usbConfigGet",
+        "easyEnglish": "Read USB configuration state",
+        "effect": "read",
+        "status": "Documented",
+        "historicalEvidence": "observed"
+      },
+      {
+        "syntax": "Custom readSN",
+        "easyEnglish": "Read serial number",
+        "effect": "read",
+        "status": "Documented",
+        "historicalEvidence": "reported"
+      },
+      {
+        "syntax": "Custom readMac",
+        "easyEnglish": "Read network identifier",
+        "effect": "read",
+        "status": "Documented",
+        "historicalEvidence": "reported"
+      },
+      {
+        "syntax": "Custom getTHVirtualTemperature",
+        "easyEnglish": "Read virtual temperature, not necessarily physical sensor",
+        "effect": "read",
+        "status": "Documented",
+        "historicalEvidence": "reported"
+      },
+      {
+        "syntax": "Custom CheckSHTC3",
+        "easyEnglish": "Temperature/humidity sensor diagnostic; effects unknown",
+        "effect": "unknown",
+        "status": "Documented",
+        "historicalEvidence": "reported"
+      },
+      {
+        "syntax": "Custom CheckOled",
+        "easyEnglish": "Display diagnostic; effects unknown",
+        "effect": "unknown",
+        "status": "Documented",
+        "historicalEvidence": "reported"
+      },
+      {
+        "syntax": "Custom CheckBuzzer",
+        "easyEnglish": "Audio diagnostic; effects unknown",
+        "effect": "unknown",
+        "status": "Documented",
+        "historicalEvidence": "reported"
+      },
+      {
+        "syntax": "Custom setOccupiedHeatingSetpoint",
+        "easyEnglish": "Change occupied heating target; parameters unverified",
+        "effect": "write",
+        "status": "Documented",
+        "historicalEvidence": "reported"
+      },
+      {
+        "syntax": "Custom setOccupiedCoolingSetpoint",
+        "easyEnglish": "Change occupied cooling target; parameters unverified",
+        "effect": "write",
+        "status": "Documented",
+        "historicalEvidence": "reported"
+      },
+      {
+        "syntax": "Custom setHvacCompressorShortCycle",
+        "easyEnglish": "Compressor protection setting; parameters unverified",
+        "effect": "write",
+        "status": "Documented",
+        "historicalEvidence": "reported"
+      }
+    ]
+  }
+]
