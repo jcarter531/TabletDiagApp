@@ -36,7 +36,7 @@ import kotlinx.coroutines.withContext
  val scrolls=remember{mutableMapOf<String,ScrollState>()}
  fun task(block:()->Unit){scope.launch { try { withContext(Dispatchers.IO){block()} } catch(e:Exception){setStatus(e.message ?: "Operation failed")} }}
  val permission=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()){ if(it) task{serial.connectBle(address)} else setStatus("Bluetooth permission denied") }
- val export=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")){ uri -> if(uri!=null) task { context.contentResolver.openOutputStream(uri)?.use { it.write((log+"\nHEX\n"+hex).toByteArray()) } ?: error("Cannot open export") } }
+
  var fileWriteText by remember{mutableStateOf("")}; var fileWriteUri by remember{mutableStateOf<android.net.Uri?>(null)}; var fileWriteConfirm by remember{mutableStateOf(false)}; var fileLocation by remember{mutableStateOf("No folder selected")}
  var fileEntries by remember{mutableStateOf(listOf<String>())}
  val fileDestination=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()){fileWriteUri=it}; val fileTree=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()){uri->
@@ -60,6 +60,12 @@ import kotlinx.coroutines.withContext
  var armDialog by remember{mutableStateOf(false)}
  LaunchedEffect(selected,revision){WriteGate.disarm();armed=false;pending=null}
  LaunchedEffect(armed){while(armed){kotlinx.coroutines.delay(250);val d=device;if(d==null || !WriteGate.allowed(WriteGate.identity(d),hw.devices().any{WriteGate.identity(it)==WriteGate.identity(d)} && hw.usb.hasPermission(d))){armed=false;pending=null}}}
+ val export=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")){ uri ->
+ if(uri!=null) {
+ val snapshot=DiagnosticReport.collect(context,hw,serial,device,armed,address,rooted,rootEnabled,status,log,hex,rootOutput)
+ task { context.contentResolver.openOutputStream(uri)?.use { it.write(snapshot.toByteArray(Charsets.UTF_8)) } ?: error("Cannot open export"); setStatus("Diagnostic report saved") }
+ }
+ }
  var serialConfirm by remember{mutableStateOf(false)}; var controlSpec by remember{mutableStateOf("40 01 0000 0000")}
  var controlData by remember{mutableStateOf("")}
  var controlConfirm by remember{mutableStateOf(false)}
@@ -89,7 +95,7 @@ import kotlinx.coroutines.withContext
  Button(enabled=armed && device!=null && fileWriteUri!=null,onClick={fileWriteConfirm=true}){Text("Confirm file replacement")}
  if(fileWriteConfirm) AlertDialog(onDismissRequest={fileWriteConfirm=false},title={Text("Replace document contents?")},text={Text("Armed USB: "+device?.let{WriteGate.identity(it)}+"\nDestination: "+fileWriteUri+"\nExisting content will be replaced. Provider destination is independently selected.")},dismissButton={TextButton(onClick={fileWriteConfirm=false}){Text("Cancel")}},confirmButton={Button(onClick={fileWriteConfirm=false;val d=device;val uri=fileWriteUri;val bytes=fileWriteText.toByteArray();task{check(d!=null && uri!=null);val writer=DocumentWriter(context);val token=Confirmation.issue(WriteGate.identity(d),writer.action(uri,bytes));writer.replace(d,uri,bytes,token);setStatus("Document written")}}){Text("Replace")}})
  ; Button(onClick={fileTree.launch(null)}){Text("Choose accessible device folder")}; Text(fileLocation); fileEntries.forEach{entry->Text(entry)}}
-  "Export","Reports" -> {Text("Diagnostic export");Button(onClick={export.launch("terminal.txt")}){Text("Save terminal report")};Text(log.takeLast(12000),fontFamily=FontFamily.Monospace)}
+  "Export","Reports" -> {Text("Diagnostic export");Button(onClick={export.launch("StudioBox-diagnostics.txt")}){Text("Save diagnostic report")};Text(log.takeLast(12000),fontFamily=FontFamily.Monospace)}
   "Workspace" -> {Text("Local workspace");Text(context.filesDir.absolutePath);Text("Available bytes: "+context.filesDir.usableSpace)}
   "Settings" -> {Text("Safety settings");Text(if(armed) "USB writes armed" else "Physical writes locked")
  OutlinedTextField(controlSpec,{controlSpec=it},label={Text("USB control: type request value index (hex)")})
