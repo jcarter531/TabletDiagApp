@@ -1,0 +1,97 @@
+[
+  [
+    "Dashboard",
+    "Dashboard",
+    "Host health and system review"
+  ],
+  [
+    "Connected Devices",
+    "Diagnostics",
+    "Identify and inspect connected devices"
+  ],
+  [
+    "Hardware Scanner",
+    "Diagnostics",
+    "Scan hardware and inspect drivers"
+  ],
+  [
+    "Communication",
+    "Tools",
+    "Serial and network communication tools"
+  ],
+  [
+    "Command Library",
+    "Tools",
+    "Existing command tools; native command discovery is pending"
+  ],
+  [
+    "Hardware Explorer",
+    "Drivers",
+    "Hardware identifiers and driver inventory; board visualization is pending"
+  ],
+  [
+    "Firmware Studio",
+    "Firmware",
+    "Inspect firmware and image integrity"
+  ],
+  [
+    "Kernel Builder",
+    null,
+    "Kernel compilation backend is not implemented"
+  ],
+  [
+    "OS Builder",
+    null,
+    "Operating system build backend is not implemented"
+  ],
+  [
+    "Software Studio",
+    null,
+    "Integrated compiler and project editor are not implemented"
+  ],
+  [
+    "Binary Editor",
+    "Firmware",
+    "Existing hex inspection and staged patch operations"
+  ],
+  [
+    "Network Analyzer",
+    "Diagnostics",
+    "Existing network diagnostics and capture tools"
+  ],
+  [
+    "File Manager",
+    "Files",
+    "Authorized device file access"
+  ],
+  [
+    "Programming",
+    "Recovery",
+    "Existing recovery tools and protected programming review"
+  ],
+  [
+    "Backup & Recovery",
+    "Recovery",
+    "Checkpoints, backup and recovery"
+  ],
+  [
+    "Knowledge Library",
+    null,
+    "Offline component database is not implemented"
+  ],
+  [
+    "Reports",
+    "Logs",
+    "Existing activity history and report exports"
+  ],
+  [
+    "Intelligent Help",
+    null,
+    "Use Easy English for supported output explanations; full translation engine is pending"
+  ],
+  [
+    "Settings",
+    "Settings",
+    "Local configuration and folders"
+  ]
+]
