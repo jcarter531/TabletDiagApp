@@ -1,0 +1,127 @@
+package com.tabletdiag
+import android.Manifest
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.text.font.FontFamily
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+@Composable fun DashboardScreen(hw:UsbHardwareManager,serial:SerialConsoleManager,revision:Int,log:String,hex:String,status:String,setStatus:(String)->Unit) {
+ val rootManager=remember { RootHardwareManager() }
+ var rooted by remember { mutableStateOf<Boolean?>(null) }
+ var rootEnabled by remember { mutableStateOf(false) }
+ var rootOutput by remember { mutableStateOf("") }
+ var streaming by remember { mutableStateOf(false) }
+ LaunchedEffect(Unit) { rooted=withContext(Dispatchers.IO){runCatching{rootManager.detect()}.getOrDefault(false)} }
+ LaunchedEffect(streaming,rootEnabled,rooted) {
+   while(streaming && rootEnabled && rooted==true) {
+     rootOutput=withContext(Dispatchers.IO){runCatching{rootManager.inspect(RootHardwareManager.Diagnostic.KERNEL_USB)}.getOrElse{it.message ?: "Kernel read failed"}}
+     kotlinx.coroutines.delay(2000)
+   }
+ }
+ val context=LocalContext.current; val scope=rememberCoroutineScope(); var refresh by remember { mutableIntStateOf(0) }; val devices=remember(revision,refresh){hw.devices()}; var selected by remember { mutableStateOf("") }; val device=devices.firstOrNull{it.deviceName==selected}; var baud by remember { mutableStateOf("115200") }; var input by remember { mutableStateOf("") }; var raw by remember { mutableStateOf(false) }; var address by remember { mutableStateOf("") }; var page by remember { mutableStateOf("Dashboard") }
+ val back=remember{mutableStateListOf<String>()}; val forward=remember{mutableStateListOf<String>()}
+ fun navigate(target:String){if(target!=page){back.add(page);forward.clear();page=target}}
+ fun goBack(){if(back.isNotEmpty()){forward.add(page);page=back.removeAt(back.lastIndex)}}
+ fun goForward(){if(forward.isNotEmpty()){back.add(page);page=forward.removeAt(forward.lastIndex)}}
+ androidx.activity.compose.BackHandler(enabled=back.isNotEmpty()){goBack()}
+ val scrolls=remember{mutableMapOf<String,ScrollState>()}
+ fun task(block:()->Unit){scope.launch { try { withContext(Dispatchers.IO){block()} } catch(e:Exception){setStatus(e.message ?: "Operation failed")} }}
+ val permission=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()){ if(it) task{serial.connectBle(address)} else setStatus("Bluetooth permission denied") }
+ val export=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")){ uri -> if(uri!=null) task { context.contentResolver.openOutputStream(uri)?.use { it.write((log+"\nHEX\n"+hex).toByteArray()) } ?: error("Cannot open export") } }
+ var fileWriteText by remember{mutableStateOf("")}; var fileWriteUri by remember{mutableStateOf<android.net.Uri?>(null)}; var fileWriteConfirm by remember{mutableStateOf(false)}; var fileLocation by remember{mutableStateOf("No folder selected")}
+ var fileEntries by remember{mutableStateOf(listOf<String>())}
+ val fileDestination=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()){fileWriteUri=it}; val fileTree=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()){uri->
+   if(uri!=null && uri.scheme=="content" && android.provider.DocumentsContract.isTreeUri(uri)) scope.launch {
+     fileLocation=uri.toString()
+     fileEntries=withContext(Dispatchers.IO){runCatching{
+       val children=android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(uri,android.provider.DocumentsContract.getTreeDocumentId(uri))
+       val rows=mutableListOf<String>()
+       context.contentResolver.query(children,arrayOf(android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME,android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE,android.provider.DocumentsContract.Document.COLUMN_SIZE),null,null,null)?.use{c->while(c.moveToNext() && rows.size<5000){rows.add(SecurityPolicy.displayName(c.getString(0) ?: "")+" • "+(c.getString(1) ?: "").take(128)+" • "+(if(c.isNull(2)) "Unknown size" else c.getLong(2).coerceAtLeast(0).toString()+" bytes"))}} ?: error("Provider unavailable")
+       rows.toList()
+     }.getOrElse{listOf("Cannot read folder: "+it.message)}}
+   }
+ }
+ val runner=remember{NativeBinaryRunner(context)}
+ var partition by remember{mutableStateOf("")}
+ var imageUri by remember{mutableStateOf<android.net.Uri?>(null)}
+ var busy by remember{mutableStateOf(false)}
+ data class Pending(val action:String,val device:android.hardware.usb.UsbDevice,val partition:String,val uri:android.net.Uri?,val root:Boolean)
+ var pending by remember{mutableStateOf<Pending?>(null)}
+ var armed by remember{mutableStateOf(false)}
+ var armDialog by remember{mutableStateOf(false)}
+ LaunchedEffect(selected,revision){WriteGate.disarm();armed=false;pending=null}
+ LaunchedEffect(armed){while(armed){kotlinx.coroutines.delay(250);val d=device;if(d==null || !WriteGate.allowed(WriteGate.identity(d),hw.devices().any{WriteGate.identity(it)==WriteGate.identity(d)} && hw.usb.hasPermission(d))){armed=false;pending=null}}}
+ var serialConfirm by remember{mutableStateOf(false)}; var controlSpec by remember{mutableStateOf("40 01 0000 0000")}
+ var controlData by remember{mutableStateOf("")}
+ var controlConfirm by remember{mutableStateOf(false)}
+ if(controlConfirm) AlertDialog(onDismissRequest={controlConfirm=false},title={Text("Confirm outbound USB control")},text={Text("Target: "+device?.let{WriteGate.identity(it)}+"\nSetup: "+controlSpec+"\nPayload: "+controlData)},dismissButton={TextButton(onClick={controlConfirm=false}){Text("Cancel")}},confirmButton={Button(onClick={controlConfirm=false;val d=device;val spec=controlSpec;val data=controlData;task{check(d!=null);val a=spec.trim().split(Regex(" +")).map{it.toInt(16)};require(a.size==4);val b=data.trim().split(Regex(" +")).filter{it.isNotEmpty()}.map{require(it.length==2);it.toInt(16).toByte()}.toByteArray();val writer=UsbControlWriter(context);val token=Confirmation.issue(WriteGate.identity(d),writer.action(a[0],a[1],a[2],a[3],b));writer.write(hw,d,a[0],a[1],a[2],a[3],b,token);setStatus("Control transfer completed")}}){Text("Send")}})
+ if(armDialog) AlertDialog(onDismissRequest={armDialog=false},title={Text("Arm USB writes?")},text={Text(device?.let{ "Target: "+WriteGate.identity(it)+" • "+runCatching{it.serialNumber}.getOrNull() } ?: "No target")},confirmButton={Button(onClick={device?.let{if(hw.usb.hasPermission(it)){WriteGate.arm(WriteGate.identity(it));armed=true}};armDialog=false}){Text("Arm")}},dismissButton={TextButton(onClick={armDialog=false}){Text("Cancel")}})
+
+ val picker=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()){imageUri=it}
+ pending?.let{ request -> AlertDialog(onDismissRequest={pending=null},title={Text("Confirm ${request.action}")},text={Text("Device: ${WriteGate.identity(request.device)}\nPartition: ${request.partition}\nImage: ${request.uri ?: "none"}\nMode: ${if(request.root) "root" else "USB host"}\nThis may erase data or render the target unusable.")},dismissButton={TextButton(onClick={pending=null}){Text("Cancel")}},confirmButton={Button(onClick={val token=Confirmation.issue(WriteGate.identity(request.device),request.action+":"+request.partition);pending=null;busy=true;scope.launch{try{withContext(Dispatchers.IO){var temp:java.io.File?=null;try{if(request.action in listOf("flash","boot")){temp=java.io.File.createTempFile("firmware-",".img",context.cacheDir);context.contentResolver.openInputStream(request.uri!!)?.use{source->temp!!.outputStream().use{dest->val buffer=ByteArray(65536);var total=0L;while(true){val n=source.read(buffer);if(n<0)break;total+=n;check(total<=0xffffffffL){"Image too large"};dest.write(buffer,0,n)}}}?:error("Cannot read image")};runner.fastbootAction(hw,request.device,request.action,request.partition,temp,request.root,token){line->android.os.Handler(android.os.Looper.getMainLooper()).post{rootOutput=(rootOutput+line+"\n").takeLast(50000)}}}finally{temp?.delete()}};setStatus("Fastboot ${request.action} completed")}catch(e:Exception){setStatus(e.message?:"Fastboot failed")}finally{busy=false}}}){Text("Confirm")}}) }
+ Surface(Modifier.fillMaxSize(), color=MaterialTheme.colorScheme.background, contentColor=MaterialTheme.colorScheme.onBackground) { Column(Modifier.fillMaxSize()) {
+ Row(Modifier.fillMaxWidth().padding(12.dp),horizontalArrangement=Arrangement.SpaceBetween) { Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){OutlinedButton(enabled=back.isNotEmpty(),onClick={goBack()}){Text("‹ Back")};OutlinedButton(enabled=forward.isNotEmpty(),onClick={goForward()}){Text("Forward ›")};OutlinedButton(onClick={navigate("Dashboard")}){Text("Home")}}; Surface(color=MaterialTheme.colorScheme.secondaryContainer,shape=MaterialTheme.shapes.small){Text(when(rooted){true->"ROOTED";false->"UNROOTED (USB HOST)";null->"CHECKING ROOT"},Modifier.padding(8.dp))} }
+ Row(Modifier.weight(1f).fillMaxWidth().background(MaterialTheme.colorScheme.background).padding(12.dp),horizontalArrangement=Arrangement.spacedBy(12.dp)) {
+ Column(Modifier.width(156.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(8.dp)){androidx.compose.foundation.Image(painter=androidx.compose.ui.res.painterResource(com.tabletdiag.R.drawable.studiobox_mark),contentDescription="StudioBox shield and cube",modifier=Modifier.fillMaxWidth().height(80.dp)); Text("StudioBox",color=MaterialTheme.colorScheme.primary,style=MaterialTheme.typography.titleLarge); listOf("Dashboard","USB","BLE","Files","Tools","Root","Export","Reports","Workspace","Settings").forEach { name -> FilledTonalButton(onClick={navigate(name)}, modifier=Modifier.fillMaxWidth(), colors=ButtonDefaults.filledTonalButtonColors(containerColor=if(page==name) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant)){Text(name)} };  OutlinedButton(onClick={task{serial.close()};setStatus("Disconnected")}){Text("Close")} }
+ Column(Modifier.weight(1f).fillMaxHeight().verticalScroll(scrolls.getOrPut(page){ScrollState(0)}),verticalArrangement=Arrangement.spacedBy(8.dp)) { Text(if(page=="USB") (if(device==null) "Select a USB device" else deviceKind(device)) else status,color=MaterialTheme.colorScheme.primary); when(page){
+  "Dashboard" -> {
+    Text("Dashboard",style=MaterialTheme.typography.headlineLarge)
+    OutlinedCard(Modifier.fillMaxWidth()){Column(Modifier.padding(16.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){Text("Connected USB devices: "+devices.size); Button(onClick={refresh++}){Text("Scan devices")}; devices.forEach{d->OutlinedButton(onClick={selected=d.deviceName;navigate("USB")}){Text(deviceKind(d)+" • "+ "%04X:%04X".format(d.vendorId,d.productId))}}}}
+    OutlinedCard(Modifier.fillMaxWidth()){Column(Modifier.padding(16.dp)){Text("System status");Text("Root: "+(rooted?.toString() ?: "Checking"));Text("ADB bundled: "+runner.available("adb"));Text("Fastboot bundled: "+runner.available("fastboot"));Text(if(armed) "Physical writes: ARMED" else "Physical writes: LOCKED"); Button(enabled=device!=null,onClick={if(armed){WriteGate.disarm();armed=false}else armDialog=true}){Text(if(armed) "Disarm" else "Arm selected USB target")}}}
+    Text("Quick actions"); Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){Button(onClick={navigate("USB")}){Text("USB")};Button(onClick={navigate("Tools")}){Text("Tools")};Button(onClick={navigate("Export")}){Text("Export")}}
+  }
+  "Files" -> {Text("Device file explorer",style=MaterialTheme.typography.headlineMedium);Text("Android document provider • explicit destination")
+ Button(enabled=armed,onClick={fileDestination.launch(arrayOf("*/*"))}){Text("Choose existing file to edit")}
+ Text(fileWriteUri?.toString() ?: "No destination selected")
+ OutlinedTextField(fileWriteText,{fileWriteText=it},label={Text("Replacement UTF-8 content")})
+ Button(enabled=armed && device!=null && fileWriteUri!=null,onClick={fileWriteConfirm=true}){Text("Confirm file replacement")}
+ if(fileWriteConfirm) AlertDialog(onDismissRequest={fileWriteConfirm=false},title={Text("Replace document contents?")},text={Text("Armed USB: "+device?.let{WriteGate.identity(it)}+"\nDestination: "+fileWriteUri+"\nExisting content will be replaced. Provider destination is independently selected.")},dismissButton={TextButton(onClick={fileWriteConfirm=false}){Text("Cancel")}},confirmButton={Button(onClick={fileWriteConfirm=false;val d=device;val uri=fileWriteUri;val bytes=fileWriteText.toByteArray();task{check(d!=null && uri!=null);val writer=DocumentWriter(context);val token=Confirmation.issue(WriteGate.identity(d),writer.action(uri,bytes));writer.replace(d,uri,bytes,token);setStatus("Document written")}}){Text("Replace")}})
+ ; Button(onClick={fileTree.launch(null)}){Text("Choose accessible device folder")}; Text(fileLocation); fileEntries.forEach{entry->Text(entry)}}
+  "Export","Reports" -> {Text("Diagnostic export");Button(onClick={export.launch("terminal.txt")}){Text("Save terminal report")};Text(log.takeLast(12000),fontFamily=FontFamily.Monospace)}
+  "Workspace" -> {Text("Local workspace");Text(context.filesDir.absolutePath);Text("Available bytes: "+context.filesDir.usableSpace)}
+  "Settings" -> {Text("Safety settings");Text(if(armed) "USB writes armed" else "Physical writes locked")
+ OutlinedTextField(controlSpec,{controlSpec=it},label={Text("USB control: type request value index (hex)")})
+ OutlinedTextField(controlData,{controlData=it},label={Text("Outbound payload (hex bytes)")})
+ Button(enabled=armed && device!=null,onClick={controlConfirm=true}){Text("Confirm USB control transfer")};Text("StudioBox 1.9 • Android Edition")}
+  "USB" -> { Button(onClick={refresh++}){Text("Refresh USB")}; devices.forEach { d -> OutlinedButton(onClick={selected=d.deviceName}){Text(deviceKind(d)+" • "+"%04X:%04X".format(d.vendorId,d.productId))} }; device?.let { d -> Text(deviceKind(d), color=MaterialTheme.colorScheme.primary); var expanded by remember(d.deviceName){mutableStateOf(false)}; Text("VID %04X  PID %04X".format(d.vendorId,d.productId)); Text(listOfNotNull(d.manufacturerName,d.productName).joinToString(" ")); TextButton(onClick={expanded=!expanded}){Text(if(expanded) "Hide USB details" else "Show USB details")}; if(expanded) Text(hw.inspect(d)); Button(onClick={hw.request(d)}){Text("Grant USB access")}; if(com.hoho.android.usbserial.driver.UsbSerialProber.getDefaultProber().probeDevice(d)!=null){ OutlinedTextField(baud,{baud=it},label={Text("Baud rate")}); Button(onClick={task{serial.connect(d,baud.toInt())}}){Text("Connect serial")} } else { Text("Serial not supported by this device. Use its compatible protocol.") } } }; "BLE" -> { OutlinedTextField(address,{address=it},label={Text("BLE MAC address")}); Button(onClick={if(!android.bluetooth.BluetoothAdapter.checkBluetoothAddress(address.uppercase())) setStatus("Enter a valid Bluetooth MAC address") else if(Build.VERSION.SDK_INT>=31) permission.launch(Manifest.permission.BLUETOOTH_CONNECT) else task{serial.connectBle(address)}}){Text("Connect Nordic UART")} }; "Root" -> {
+ Text("Privileged diagnostics (read only)")
+ Row { Switch(checked=rootEnabled,onCheckedChange={rootEnabled=it;if(!it) streaming=false},enabled=rooted==true); Text("Enable root diagnostics") }
+ Text("USB and serial remain on Android USB Host. Root mode routes native tools through the selected USB serial.")
+ RootHardwareManager.Diagnostic.values().forEach { diagnostic ->
+ Button(enabled=rootEnabled && !streaming,onClick={scope.launch { rootOutput=withContext(Dispatchers.IO){runCatching{rootManager.inspect(diagnostic)}.getOrElse{it.message ?: "Diagnostic failed"}} }}){Text(diagnostic.name)}
+ }
+ Button(enabled=rootEnabled,onClick={streaming=!streaming}){Text(if(streaming) "Stop kernel updates" else "Live USB kernel log")}
+ Text(rootOutput,fontFamily=FontFamily.Monospace)
+ }; "Tools" -> { Text("Native tools"); Text("USB writes require armed target and confirmation", color=MaterialTheme.colorScheme.tertiary); listOf("adb","fastboot").forEach { tool -> Text("$tool: ${if(runner.available(tool)) "Installed" else "Not bundled"}"); Button(enabled=runner.available(tool),onClick={task{runner.runVersion(tool){line->android.os.Handler(android.os.Looper.getMainLooper()).post{setStatus(line)}}}}){Text("Version")} }; devices.forEach { d -> OutlinedButton(onClick={selected=d.deviceName}){Text(deviceKind(d)+" • "+"%04X:%04X".format(d.vendorId,d.productId))} }; device?.let { d -> Button(onClick={hw.request(d)}){Text("Grant USB access")}; listOf("adb","fastboot").forEach { tool -> Button(enabled=!busy && (0 until d.interfaceCount).any { i -> d.getInterface(i).let { it.interfaceClass==255 && it.interfaceSubclass==66 && it.interfaceProtocol==(if(tool=="adb") 1 else 3) } },onClick={task{runner.diagnostic(hw,d,tool,if(tool=="adb") "getprop" else "product",rootEnabled && rooted==true){line->android.os.Handler(android.os.Looper.getMainLooper()).post{rootOutput=(rootOutput+line+"\n").takeLast(50000)}}}}){Text(if(tool=="adb") "ADB properties" else "Fastboot product")} } }; Text(rootOutput,fontFamily=FontFamily.Monospace); OutlinedTextField(partition,{partition=it},label={Text("Fastboot partition")},enabled=!busy)
+ Button(enabled=!busy,onClick={picker.launch(arrayOf("*/*"))}){Text("Select .img file")}
+ Text(imageUri?.lastPathSegment ?: "No image selected")
+ listOf("flash","erase","reboot","boot","oem unlock","flashing unlock","flashing lock").forEach{action->Button(enabled=armed && !busy && device!=null && (action !in listOf("flash","erase") || partition.isNotBlank()) && (action !in listOf("flash","boot") || imageUri!=null),onClick={device?.let{pending=Pending(action,it,partition,imageUri,false)}}){Text(action.replaceFirstChar{it.uppercase()})}}
+ if(busy) Text("Fastboot operation running") } } }
+ if(page=="BLE" || (page=="USB" && device!=null && com.hoho.android.usbserial.driver.UsbSerialProber.getDefaultProber().probeDevice(device)!=null)) Column(Modifier.weight(2f).fillMaxHeight(),verticalArrangement=Arrangement.spacedBy(8.dp)) { Row(Modifier.weight(1f),horizontalArrangement=Arrangement.spacedBy(8.dp)){ Column(Modifier.weight(1f).fillMaxHeight()){Text("ASCII / UTF-8"); Text(log,Modifier.weight(1f).verticalScroll(rememberScrollState()),fontFamily=FontFamily.Monospace) }; Column(Modifier.weight(1f).fillMaxHeight()){Text("HEX"); Text(hex,Modifier.weight(1f).verticalScroll(rememberScrollState()),fontFamily=FontFamily.Monospace) } }; Row { Checkbox(raw,{raw=it}); Text("Hex input") }; OutlinedTextField(input,{input=it},Modifier.fillMaxWidth(),label={Text("Transmit")}); Button(enabled=armed && page=="USB",onClick={serialConfirm=true}){Text("Confirm serial TX")}; if(serialConfirm) AlertDialog(onDismissRequest={serialConfirm=false},title={Text("Confirm serial transmission")},text={Text("Target: "+device?.let{WriteGate.identity(it)}+"\n"+input)},dismissButton={TextButton(onClick={serialConfirm=false}){Text("Cancel")}},confirmButton={Button(onClick={serialConfirm=false;val target=device;val value=input; val isRaw=raw; task { val bytes=if(isRaw) value.trim().split(Regex("\\s+")).filter{it.isNotEmpty()}.map{require(it.length==2);it.toInt(16).toByte()}.toByteArray() else value.toByteArray(); check(target!=null);val token=Confirmation.issue(WriteGate.identity(target),PayloadAction.serial(bytes));serial.send(bytes,token) }}){Text("Send bytes")}}) }
+ }
+}
+
+}
+}
+
+private fun deviceKind(d:android.hardware.usb.UsbDevice):String {
+  val interfaces=(0 until d.interfaceCount).map{d.getInterface(it)}
+  return when {
+    d.vendorId==0x05ac -> "Apple USB device"
+    interfaces.any{it.interfaceClass==255 && it.interfaceSubclass==66 && it.interfaceProtocol==1} -> "Android ADB"
+    interfaces.any{it.interfaceClass==255 && it.interfaceSubclass==66 && it.interfaceProtocol==3} -> "Fastboot"
+    interfaces.any{it.interfaceClass==8} -> "USB storage"
+    com.hoho.android.usbserial.driver.UsbSerialProber.getDefaultProber().probeDevice(d)!=null -> "USB serial"
+    interfaces.any{it.interfaceClass==6} -> "PTP/MTP device"
+    else -> "Generic USB device"
+  }
+}
