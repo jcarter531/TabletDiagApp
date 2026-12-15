@@ -35,7 +35,7 @@ class SessionHistoryEngine(root:File) {
     private fun json(f:File):JSONObject?=runCatching {
         if(!regular(f) || f.length()>65536) return@runCatching null
         f.inputStream().use { input ->
-            val bytes=input.readNBytes(65537)
+            val bytes=input.readHistoryBounded(65537)
             require(bytes.size<=65536)
             JSONObject(bytes.toString(Charsets.UTF_8))
         }
@@ -134,7 +134,7 @@ class SessionHistoryEngine(root:File) {
                 for(f in files) {
                     if(remaining<=0 || hits.size>=query.maxResults) return hits
                     val limit=minOf(remaining,f.length()).toInt()
-                    val bytes=f.inputStream().use { it.readNBytes(limit) }
+                    val bytes=f.inputStream().use { it.readHistoryBounded(limit) }
                     remaining-=bytes.size
                     val text=bytes.toString(Charsets.UTF_8)
                     for((i,line) in text.lineSequence().withIndex()) {
@@ -168,11 +168,34 @@ class SessionHistoryEngine(root:File) {
             val f=File(dir,name)
             if(!regular(f)) continue
             require(f.length()<=remaining)
-            val bytes=f.inputStream().use { it.readNBytes(remaining+1) }
+            val bytes=f.inputStream().use { it.readHistoryBounded(remaining+1) }
             require(bytes.size<=remaining)
             remaining-=bytes.size
             result[name]=sanitizeForExport(bytes.toString(Charsets.UTF_8))
         }
         return result
     }
+}
+
+
+// Android API 26-compatible equivalent of InputStream.readNBytes(int).
+private fun java.io.InputStream.readHistoryBounded(limit: Int): ByteArray {
+    require(limit >= 0)
+    val output = java.io.ByteArrayOutputStream(minOf(limit, 8192))
+    val buffer = ByteArray(minOf(limit, 8192))
+    var remaining = limit
+    while (remaining > 0) {
+        val count = read(buffer, 0, minOf(buffer.size, remaining))
+        if (count < 0) break
+        if (count == 0) {
+            val single = read()
+            if (single < 0) break
+            output.write(single)
+            remaining--
+        } else {
+            output.write(buffer, 0, count)
+            remaining -= count
+        }
+    }
+    return output.toByteArray()
 }
