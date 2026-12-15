@@ -5,7 +5,7 @@ import java.io.RandomAccessFile
 import java.io.InputStream
 import java.util.UUID
 
-/** Read-only coordinator. No hardware transport is enabled by this class. */
+/** Read-only image analysis and capability-gated live metadata inspection. No live dump adapter. */
 class MemoryExplorerEngine(private val storage:DumpStorageManager) {
     private val analyzer=FirmwareAnalyzerEngine()
     companion object { const val MAX_IMPORT_BYTES=512L*1024*1024 }
@@ -84,6 +84,61 @@ class MemoryExplorerEngine(private val storage:DumpStorageManager) {
             !permission -> MemoryAccessState.PERMISSION_REQUIRED
             else -> MemoryAccessState.UNSUPPORTED
         },target=target)
+    /** Metadata only: these observations do not establish raw memory access. */
+    enum class HostInventory { BLOCK, MTD }
+    data class HostInventoryResult(val inventory:HostInventory,val lines:List<String>)
+    /** Worker-thread only. Fixed kernel metadata paths; no caller-controlled shell input. */
+    fun inspectHostInventory(coordinator:StudioBox25Coordinator,binding:StudioBox25Coordinator.LiveBinding,
+                             inventory:HostInventory,cancelled:()->Boolean={false}):HostInventoryResult {
+        require(binding.transport==StudioBox25Coordinator.Transport.ROOT)
+        val journal=coordinator.rootJournal(binding)
+        val shell=com.topjohnwu.superuser.Shell.getShell()
+        fun verify() {
+            if(cancelled() || Thread.currentThread().isInterrupted)
+                throw java.util.concurrent.CancellationException("Inventory cancelled")
+            check(shell.isRoot && coordinator.currentBinding(binding)) { "Root session unavailable" }
+        }
+        try {
+            verify()
+            val command=when(inventory) {
+                HostInventory.BLOCK -> "test -r /proc/partitions && head -c 65537 /proc/partitions"
+                HostInventory.MTD -> "test -r /proc/mtd && head -c 65537 /proc/mtd"
+            }
+            val out=ArrayList<String>()
+            val err=ArrayList<String>()
+            val result=shell.newJob().add(command).to(out,err).exec()
+            verify()
+            check(result.code==0) { "Kernel inventory unavailable" }
+            check(out.size<=4096 && out.sumOf{it.toByteArray(Charsets.UTF_8).size.toLong()+1}<=65536L) {
+                "Kernel inventory exceeds limit"
+            }
+            check(out.isNotEmpty()) { "Empty kernel inventory" }
+            journal.operation("Host "+inventory.name+" metadata inspected; lines="+out.size)
+            coordinator.recordTransport(binding,true)
+            return HostInventoryResult(inventory,out.toList())
+        } catch(e:Exception) {
+            journal.error("Host inventory failed: "+e.javaClass.simpleName)
+            coordinator.recordTransport(binding,false)
+            throw e
+        }
+    }
+
+    /** Only the existing policy-approved Fastboot query is available.
+     * Product identification is not partition enumeration or flash readback. */
+    fun inspectFastbootMetadata(coordinator:StudioBox25Coordinator,binding:StudioBox25Coordinator.LiveBinding,
+                                context:android.content.Context,hardware:UsbHardwareManager,
+                                device:android.hardware.usb.UsbDevice,
+                                request:CommandExecutionRequest,cancelled:()->Boolean={false}):CommandCenterEngine.NativeCommandResult {
+        require(binding.transport==StudioBox25Coordinator.Transport.FASTBOOT)
+        require(request.target.transport==DiscoveryTransport.FASTBOOT)
+        require(request.command.syntax=="getvar product" || request.command.syntax=="getvar:product")
+        check(SecurityPolicy.fastbootAllowed("getvar:product"))
+        check(coordinator.currentBinding(binding) && hardware.usb.hasPermission(device) &&
+            hardware.supportsFastboot(device)) { "Fastboot interface unavailable" }
+        require(!(device.vendorId==0x10c4 && device.productId==0xea60)) { "CP210x serial bridge is not a flash interface" }
+        return coordinator.commandCenter.executeActiveNative(coordinator,binding,context,hardware,device,request,cancelled)
+    }
+
     fun importedState(file:File):MemoryExplorerState =
         MemoryExplorerState(access=if(file.isFile && file.canRead()) MemoryAccessState.READ_AVAILABLE
             else MemoryAccessState.UNSUPPORTED,source=MemorySource.IMPORTED_IMAGE)
