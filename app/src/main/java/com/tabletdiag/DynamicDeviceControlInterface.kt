@@ -139,10 +139,31 @@ object DynamicDeviceControlInterface {
 /** Runtime-only mapping. The trusted backend must supply actual execution evidence
  * for each exact selection; this registry neither probes nor grants authorization.
  * Live state is checked on every access, including after formatting. */
-class VerifiedOperationRegistry(
-    private val transport: StudioBox25Coordinator,
+class VerifiedOperationRegistry internal constructor(
+    private val activeSession: () -> GuardedTransportSession?,
     private val currentRecord: () -> DeviceIntelligenceRecord?
 ) {
+    /** Transitional Android adapter; registry validation itself uses the session contract. */
+    constructor(transport: StudioBox25Coordinator, currentRecord: () -> DeviceIntelligenceRecord?) :
+        this(AndroidSessionSource(transport), currentRecord)
+
+    private class AndroidSessionSource(private val transport: StudioBox25Coordinator) :
+        () -> GuardedTransportSession? {
+        private var binding: StudioBox25Coordinator.LiveBinding? = null
+        private var session: GuardedTransportSession? = null
+        override fun invoke(): GuardedTransportSession? {
+            val next = transport.activeBinding()?.takeIf {
+                it.transport in setOf(StudioBox25Coordinator.Transport.USB_SERIAL,
+                    StudioBox25Coordinator.Transport.BLE)
+            }
+            if (next !== binding) {
+                binding = next
+                session = next?.let { transport.guardedSession(it) }
+            }
+            return session
+        }
+        fun legacyBinding(): StudioBox25Coordinator.LiveBinding? = binding
+    }
     data class Template(
         val command: DiscoveredCommand,
         val parameters: Map<String, String>,
@@ -151,50 +172,61 @@ class VerifiedOperationRegistry(
         val evidence: IntelligenceEvidence
     )
     data class Resolved internal constructor(
-        val binding: StudioBox25Coordinator.LiveBinding,
+        internal val session: GuardedTransportSession,
+        private val legacyBinding: StudioBox25Coordinator.LiveBinding?,
         val selection: DynamicDeviceControlInterface.Selection,
         val firmwareSha256: String?,
         val framing: SerialBleConnectionEngine.Framing?,
         val preview: CommandPayloadPreview,
         val runtimeIdentity: VerifiedRuntimeIdentity? = null
-    )
+    ) {
+        /** Compatibility for the existing Android coordinator until its migration. */
+        val binding: StudioBox25Coordinator.LiveBinding get() = checkNotNull(legacyBinding)
+    }
     private data class Entry(val operation: IntelligenceOperation, val resolved: Resolved)
     private val entries = mutableMapOf<DynamicDeviceControlInterface.Selection, Entry>()
-    private var owner: StudioBox25Coordinator.LiveBinding? = null
+    private var owner: GuardedTransportSession? = null
+    private var revocation: AutoCloseable? = null
     private var firmware: String? = null
     private var runtimeIdentity: VerifiedRuntimeIdentity? = null
     private val formatter = CommandCenterEngine()
 
     @Synchronized fun clear() {
+        revocation?.close()
+        revocation = null
         entries.clear()
         owner = null
         firmware = null
         runtimeIdentity = null
     }
 
-    private fun synchronize(): Pair<StudioBox25Coordinator.LiveBinding, DeviceIntelligenceRecord>? {
-        val binding = transport.activeBinding()
+    private fun synchronize(): Pair<GuardedTransportSession, DeviceIntelligenceRecord>? {
+        val binding = activeSession()
         val record = currentRecord()
         val digest = record?.firmwareSha256
         val runtime = record?.runtimeIdentity
         if (binding == null || record == null || (digest == null && runtime == null) ||
-            (runtime != null && runtime.sessionId != binding.scope.sessionId) ||
-            binding.transport !in setOf(StudioBox25Coordinator.Transport.USB_SERIAL, StudioBox25Coordinator.Transport.BLE) ||
-            record.deviceFolder != binding.scope.identity.folderName ||
-            !transport.currentBinding(binding)) {
+            (runtime != null && runtime.sessionId != binding.sessionId) ||
+            binding.protocol !in setOf(DiscoveryTransport.USB_SERIAL, DiscoveryTransport.BLE_UART) ||
+            record.deviceFolder != binding.activeDeviceIdentity()?.folderName ||
+            !(binding.isSessionActive() && activeSession() === binding)) {
             clear()
             return null
         }
         if (owner !== binding || firmware != digest || runtimeIdentity != runtime) {
             clear()
             owner = binding
+            revocation = binding.addRevocationListener {
+                synchronized(this) { if (owner === binding) clear() }
+            }
             firmware = digest
             runtimeIdentity = runtime
         }
         entries.entries.removeAll { (_, entry) ->
             record.operations.none { it == entry.operation && it.hasExecutionEvidence } ||
-                (binding.transport == StudioBox25Coordinator.Transport.USB_SERIAL &&
-                    record.hardware.framing.framing != entry.resolved.framing)
+                (binding.protocol == DiscoveryTransport.USB_SERIAL &&
+                    (record.hardware.framing.framing != entry.resolved.framing ||
+                    binding.activePortFraming() != entry.resolved.framing))
         }
         return binding to record
     }
@@ -207,22 +239,23 @@ class VerifiedOperationRegistry(
         val (binding, record) = checkNotNull(synchronize())
         val digest = record.firmwareSha256
         val runtime = record.runtimeIdentity
-        require(digest != null || runtime?.sessionId == binding.scope.sessionId)
+        require(digest != null || runtime?.sessionId == binding.sessionId)
         val operation = record.operations.single { it.control.operationId == selection.operationId }
         val spec = operation.control
         require(operation.hasExecutionEvidence && operation.firmwareSha256 == digest)
         require(if (spec.kind == IntelligenceControlKind.BUTTON) selection.choiceId == null
             else spec.choices.any { it.id == selection.choiceId })
-        val expected = when (binding.transport) {
-            StudioBox25Coordinator.Transport.USB_SERIAL -> {
+        val expected = when (binding.protocol) {
+            DiscoveryTransport.USB_SERIAL -> {
                 require(operation.transport == IntelligenceTransport.USB_SERIAL)
                 require(template.framing != null &&
                     record.hardware.framing.confidence == IntelligenceConfidence.Verified &&
-                    record.hardware.framing.framing == template.framing)
+                    record.hardware.framing.framing == template.framing &&
+                    binding.activePortFraming() == template.framing)
                 template.framing.validate()
                 DiscoveryTransport.USB_SERIAL
             }
-            StudioBox25Coordinator.Transport.BLE -> {
+            DiscoveryTransport.BLE_UART -> {
                 require(operation.transport == IntelligenceTransport.BLE && template.framing == null)
                 DiscoveryTransport.BLE_UART
             }
@@ -241,10 +274,10 @@ class VerifiedOperationRegistry(
         val evidence = template.evidence
         require(evidence in operation.evidence &&
             evidence.tier == IntelligenceEvidenceTier.ExecutionVerified &&
-            evidence.sessionId == binding.scope.sessionId && evidence.firmwareSha256 == digest)
+            evidence.sessionId == binding.sessionId && evidence.firmwareSha256 == digest)
         require(command.evidence.any {
             it.tier == EvidenceTier.EXECUTION_VERIFIED &&
-                it.sessionId == binding.scope.sessionId &&
+                it.sessionId == binding.sessionId &&
                 it.responseDigest == evidence.responseSha256
         })
         require(template.parameters.keys == command.parameters.map { it.name }.toSet())
@@ -255,15 +288,16 @@ class VerifiedOperationRegistry(
         require(inputs.all { it.state == CommandInputState.VALID && it.value.isNotEmpty() })
         val preview = formatter.preview(CommandCenterSelection(command, inputs,
             lineEnding = template.lineEnding))
-        check(transport.currentBinding(binding) && currentRecord() == record)
+        check((binding.isSessionActive() && activeSession() === binding) && currentRecord() == record)
         require(entries.size < 4096 || selection in entries)
-        entries[selection] = Entry(operation, Resolved(binding, selection, digest, template.framing, preview, runtime))
+        entries[selection] = Entry(operation, Resolved(binding, (activeSession as? AndroidSessionSource)?.legacyBinding(),
+            selection, digest, template.framing, preview, runtime))
     }
 
     @Synchronized fun resolve(selection: DynamicDeviceControlInterface.Selection): Resolved? {
         val (binding, record) = synchronize() ?: return null
         val entry = entries[selection] ?: return null
-        if (!transport.currentBinding(binding) || currentRecord() != record) {
+        if (!(binding.isSessionActive() && activeSession() === binding) || currentRecord() != record) {
             clear()
             return null
         }
