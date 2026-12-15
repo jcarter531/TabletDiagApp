@@ -60,6 +60,18 @@ class DeviceIntelligenceDatabase(private val root: File) {
         .put("fingerprint",it.fingerprint).put("confidence",it.confidence.name) }
     private fun identity(j: JSONObject?) = j?.let { IntelligenceTarget(it.getString("storageFolder"),
         it.optional("model"),it.optional("fingerprint"),IntelligenceConfidence.valueOf(it.getString("confidence"))) }
+    private fun runtime(r: VerifiedRuntimeIdentity) = JSONObject()
+        .put("targetModel",r.targetModel).put("firmwareVersion",r.firmwareVersion)
+        .put("serialOrNodeFingerprint",r.serialOrNodeFingerprint)
+        .put("verifiedAt",r.verifiedAt.toString()).put("sessionId",r.sessionId.toString())
+    private fun runtime(j: JSONObject) = VerifiedRuntimeIdentity(
+        j.getString("targetModel"),j.getString("firmwareVersion"),
+        j.getString("serialOrNodeFingerprint"),Instant.parse(j.getString("verifiedAt")),
+        UUID.fromString(j.getString("sessionId")))
+    private fun sameRuntime(a: VerifiedRuntimeIdentity?, b: VerifiedRuntimeIdentity?): Boolean =
+        a != null && b != null && a.targetModel == b.targetModel &&
+            a.firmwareVersion == b.firmwareVersion &&
+            a.serialOrNodeFingerprint == b.serialOrNodeFingerprint
     private fun framing(f: IntelligenceFraming) = JSONObject()
         .put("settings",f.framing?.let { JSONObject().put("baud",it.baud).put("bits",it.bits)
             .put("parity",it.parity.name).put("stops",it.stops) })
@@ -158,7 +170,9 @@ class DeviceIntelligenceDatabase(private val root: File) {
             val v = stored.template
             val c = v.command
             val op = record.operations.single { it.control.operationId == stored.selection.operationId }
-            val digest = requireNotNull(record.firmwareSha256)
+            val digest = record.firmwareSha256
+            require(digest != null || record.runtimeIdentity != null)
+            if (digest == null) require(v.evidence.sessionId == record.runtimeIdentity?.sessionId)
             require(op.firmwareSha256 == digest && v.evidence.firmwareSha256 == digest &&
                 v.evidence in op.evidence && v.evidence.tier == IntelligenceEvidenceTier.ExecutionVerified)
             require(c.evidence.any { it.tier == EvidenceTier.EXECUTION_VERIFIED &&
@@ -195,6 +209,7 @@ class DeviceIntelligenceDatabase(private val root: File) {
         validateTemplates(r,snapshot.templates)
         val bytes = JSONObject().put("schemaVersion",r.schemaVersion).put("deviceFolder",r.deviceFolder)
             .put("firmwareVersion",snapshot.firmwareVersion).put("firmwareSha256",r.firmwareSha256)
+            .put("runtimeIdentity",r.runtimeIdentity?.let { runtime(it) })
             .put("updatedAt",r.updatedAt.toString()).put("hardware",hardware(r.hardware))
             .put("operations",JSONArray(r.operations.map { operation(it) }))
             .put("templateSchemaVersion",TEMPLATE_SCHEMA)
@@ -229,7 +244,8 @@ class DeviceIntelligenceDatabase(private val root: File) {
         validateVersion(version)
         val record = DeviceIntelligenceRecord(identity.folderName,j.optional("firmwareSha256"),
             hardware(j.getJSONObject("hardware")),j.getJSONArray("operations").items(512) { operation(it) },
-            Instant.parse(j.getString("updatedAt")))
+            Instant.parse(j.getString("updatedAt")),
+            runtimeIdentity=j.optJSONObject("runtimeIdentity")?.let { runtime(it) })
         val templates = if(j.has("templateSchemaVersion")) {
             require(j.getInt("templateSchemaVersion") == TEMPLATE_SCHEMA)
             j.getJSONArray("verifiedTemplates").items(4096) { template(it) }
@@ -242,13 +258,20 @@ class DeviceIntelligenceDatabase(private val root: File) {
     }
     /** Call with freshly observed firmware metadata; missing evidence fails closed. */
     @Synchronized fun reconcile(identity: DeviceIdentity, observedVersion: String?,
-        observedSha256: String?, now: Instant = Instant.now()): Snapshot? {
+        observedSha256: String?, now: Instant = Instant.now(),
+        observedRuntime: VerifiedRuntimeIdentity? = null): Snapshot? {
         validateVersion(observedVersion)
         require(observedSha256 == null || observedSha256.matches(Regex("[a-f0-9]{64}")))
         val old = load(identity) ?: return null
-        val changed = observedVersion == null || observedVersion != old.firmwareVersion ||
-            observedSha256 == null || observedSha256 != old.record.firmwareSha256
-        var record = old.record.forFirmware(observedSha256,now)
+        val runtimeChanged = if (old.record.runtimeIdentity != null || observedRuntime != null)
+            !sameRuntime(old.record.runtimeIdentity,observedRuntime) else false
+        val changed = runtimeChanged || observedVersion != old.firmwareVersion ||
+            observedSha256 != old.record.firmwareSha256 ||
+            (observedRuntime == null && (observedVersion == null || observedSha256 == null))
+        // Retained templates are historical: their evidence belongs to the original session.
+        val retainedRuntime = if (!changed) old.record.runtimeIdentity ?: observedRuntime else observedRuntime
+        var record = old.record.forFirmware(observedSha256,now).copy(runtimeIdentity=retainedRuntime,
+            operations=old.record.operations.map { it.copy(needsRevalidation=true) })
         if(changed) record = record.copy(
             operations=record.operations.map { it.copy(needsRevalidation=true) },
             hardware=record.hardware.copy(framing=IntelligenceFraming(null,IntelligenceConfidence.Unknown,
