@@ -35,19 +35,19 @@ class CrossTransportIntelligenceTest {
  @Test fun blePassive() { assertTrue(source("SerialConsoleManager").contains("passiveDiscovery.inspectBle(identity,g.services)")) }
  @Test fun bleGeneration() { assertTrue(source("SerialConsoleManager").contains("g !== gatt || token != generation")) }
  @Test fun bleSubscription() { assertTrue(source("SerialConsoleManager").contains("engine.notificationCompleted(token, d.uuid, s, s == 0)")) }
- @Test fun usbGuard() { assertTrue(source("SerialConsoleManager").contains("WriteGate.checkDevice(context, d)")) }
- @Test fun usbConfirmation() { assertTrue(source("SerialConsoleManager").contains("Confirmation.consume(token, WriteGate.identity(d), PayloadAction.serial(bytes))")) }
- @Test fun bleGuard() { assertTrue(source("SerialConsoleManager").contains("bleAuthorization.withAuthorized(address)")) }
- @Test fun bleConfirmation() { assertTrue(source("SerialConsoleManager").contains("Confirmation.consume(token, BluetoothAuthorization.identity(address), PayloadAction.serial(bytes))")) }
+ @Test fun usbGuard() { assertTrue(source("SerialConsoleManager").contains("guardedCore.exchangeUsb")); assertTrue(source("GuardedSerialTransportCore").contains("check(WriteGate.allowed(identity, connected()))")) }
+ @Test fun usbConfirmation() { assertTrue(source("SerialConsoleManager").contains("framing, bytes, token, deadline")); assertTrue(source("GuardedSerialTransportCore").contains("Confirmation.consume(confirmation, identity, PayloadAction.serial(bytes))")) }
+ @Test fun bleGuard() { assertTrue(source("SerialConsoleManager").contains("guardedCore.enqueueBle")); assertTrue(source("GuardedSerialTransportCore").contains("bluetooth.withAuthorized(address)")) }
+ @Test fun bleConfirmation() { assertTrue(source("SerialConsoleManager").contains("guardedCore.enqueueBle(generation, address, bytes, token")); assertTrue(source("GuardedSerialTransportCore").contains("Confirmation.consume(confirmation, identity, PayloadAction.serial(bytes))")) }
  @Test fun clearProfile() { assertTrue(source("SerialConsoleManager").contains("passiveProfile = null")) }
  @Test fun callbackGeneration() { assertTrue(source("SerialConsoleManager").contains("generation == snapshot.first && ownerScope?.sessionId == snapshot.second")) }
  @Test fun reloadOnBinding() { assertTrue(source("StudioBox26Coordinator").contains("attachment?.binding !== binding")) }
- @Test fun reloadIdentity() { assertTrue(source("StudioBox26Coordinator").contains("database.load(binding.scope.identity)")) }
- @Test fun firmwareReconcile() { assertTrue(source("StudioBox26Coordinator").contains("database.reconcile(a.binding.scope.identity,version,sha256)")) }
- @Test fun persistIdentity() { assertTrue(source("StudioBox26Coordinator").contains("require(snapshot.record.deviceFolder == a.binding.scope.identity.folderName)")) }
- @Test fun cancelRevokes() { assertTrue(source("StudioBox26Coordinator").contains("if (transport.currentBinding(a.binding)) transport.reset()")) }
+ @Test fun reloadIdentity() { assertTrue(source("StudioBox26Coordinator").contains("database.load(binding.identity())")) }
+ @Test fun firmwareReconcile() { assertTrue(source("StudioBox26Coordinator").contains("database.reconcile(a.binding.identity(),version,sha256)")) }
+ @Test fun persistIdentity() { assertTrue(source("StudioBox26Coordinator").contains("require(snapshot.record.deviceFolder == a.binding.identity().folderName)")) }
+ @Test fun cancelRevokes() { assertTrue(source("StudioBox26Coordinator").contains("a.binding.revoke()")) }
  @Test fun disconnectReset() { assertTrue(source("StudioBox26Coordinator").contains("fun onDisconnected()")) }
- @Test fun currentBinding() { assertTrue(source("StudioBox26Coordinator").contains("!a.cancelled.get() && transport.currentBinding(a.binding)")) }
+ @Test fun currentBinding() { assertTrue(source("StudioBox26Coordinator").contains("!a.cancelled.get() && currentBinding(a.binding)")); assertTrue(source("StudioBox26Coordinator").contains("session.isSessionActive() && sessionSource() === session")) }
  @Test fun cancelledRequest() { assertTrue(source("StudioBox26Coordinator").contains("val stop = { cancelled() || !valid(a) }")) }
  @Test fun cp210x() { assertTrue(engine.isKnownBridge(0x10c4,0xea60)) }
  @Test fun ftdi() { assertTrue(engine.isKnownBridge(0x0403,0x6001)) }
