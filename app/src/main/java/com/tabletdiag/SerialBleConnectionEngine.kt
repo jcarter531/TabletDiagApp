@@ -29,13 +29,15 @@ class SerialBleConnectionEngine(private val authorization: BluetoothAuthorizatio
     private var scanning = false
     private val results = LinkedHashMap<String, ScanResult>()
     private var characteristicsVerified = false
+    private var usbSerial = false
+    data class ActiveWrite(val generation: Long, val chunkId: Long)
     private var sequence = 0L
     private var pending: Transfer? = null
     private class Transfer(val bytes: ByteArray, val send: (Long, Long, ByteArray) -> Boolean,
                            val complete: (Boolean) -> Unit, var offset: Int = 0,
                            var inFlight: Long = 0, var size: Int = 0)
     @Synchronized fun currentState(): State {
-        if (state == State.UserAuthorized && target?.let { authorization.allowed(it) } != true)
+        if (!usbSerial && state == State.UserAuthorized && target?.let { authorization.allowed(it) } != true)
             revoke()
         return state
     }
@@ -46,6 +48,34 @@ class SerialBleConnectionEngine(private val authorization: BluetoothAuthorizatio
         state = State.DeviceDetected
         return generation
     }
+    @Synchronized fun detectUsbSerial(identity: String): Long {
+        val token = detect(identity)
+        usbSerial = true
+        return token
+    }
+    @Synchronized fun markUsbSerialTransportReady(token: Long): Boolean =
+        usbSerial && transition(token, State.Connecting, State.TransportReady)
+
+    /** Caller must enforce WriteGate and consume the payload-specific Confirmation before writing.
+     * This state transition does not itself grant hardware write permission. */
+    @Synchronized fun authorizeUsbSerial(token: Long, authorized: Boolean): Boolean =
+        usbSerial && authorized && transition(token, State.TransportReady, State.UserAuthorized)
+
+    @Synchronized fun revokeUsbSerial(token: Long) {
+        if (usbSerial && token == generation && state == State.UserAuthorized)
+            state = State.TransportReady
+    }
+    @Synchronized fun activeWrite(token: Long): ActiveWrite? {
+        if (usbSerial || token != generation || currentState() != State.UserAuthorized) return null
+        return pending?.let { ActiveWrite(generation, it.inFlight) }
+    }
+    /** Close the old GATT session before accepting new writes: Android callbacks have no chunk ID.
+     * Call synchronously on external authorization revocation or transport loss. */
+    @Synchronized fun invalidateOutstandingWrites(token: Long): Boolean {
+        if (token != generation) return false
+        disconnect()
+        return true
+    }
     @Synchronized fun permission(token: Long): Boolean = transition(token, State.DeviceDetected, State.PermissionGranted)
     @Synchronized fun connecting(token: Long): Boolean = transition(token, State.PermissionGranted, State.Connecting)
     private fun transition(token: Long, from: State, to: State): Boolean {
@@ -55,14 +85,14 @@ class SerialBleConnectionEngine(private val authorization: BluetoothAuthorizatio
     }
     @Synchronized fun verifyNordic(token: Long, service: UUID, rx: UUID, tx: UUID,
         rxProperties: Int, txProperties: Int, descriptor: UUID?): Boolean {
-        if (token != generation || state != State.Connecting) return false
+        if (usbSerial || token != generation || state != State.Connecting) return false
         characteristicsVerified = service == SERVICE && rx == RX && tx == TX &&
             rxProperties and 0x08 != 0 && txProperties and 0x10 != 0 && descriptor == CCCD
         return characteristicsVerified
     }
     @Synchronized fun notificationCompleted(token: Long, descriptor: UUID, status: Int,
         enabled: Boolean): Boolean {
-        if (token != generation || state != State.Connecting || !characteristicsVerified ||
+        if (usbSerial || token != generation || state != State.Connecting || !characteristicsVerified ||
             descriptor != CCCD) return false
         if (status != 0 || !enabled) { disconnect(); return false }
         authorization.connected(checkNotNull(target))
@@ -71,7 +101,7 @@ class SerialBleConnectionEngine(private val authorization: BluetoothAuthorizatio
     }
     /** Call only after the existing explicit user confirmation flow succeeds. */
     @Synchronized fun authorizationGranted(token: Long): Boolean {
-        if (token != generation || state != State.TransportReady ||
+        if (usbSerial || token != generation || state != State.TransportReady ||
             target?.let { authorization.allowed(it) } != true) return false
         state = State.UserAuthorized
         return true
@@ -94,7 +124,7 @@ class SerialBleConnectionEngine(private val authorization: BluetoothAuthorizatio
     @Synchronized fun scanSnapshot(): List<ScanResult> = results.values.toList()
     @Synchronized fun enqueue(token: Long, bytes: ByteArray,
         send: (Long, Long, ByteArray) -> Boolean, complete: (Boolean) -> Unit): Boolean {
-        if (token != generation || currentState() != State.UserAuthorized ||
+        if (usbSerial || token != generation || currentState() != State.UserAuthorized ||
             pending != null || bytes.isEmpty() || bytes.size > 65536) return false
         pending = Transfer(bytes.copyOf(), send, complete)
         dispatch()
@@ -114,13 +144,13 @@ class SerialBleConnectionEngine(private val authorization: BluetoothAuthorizatio
                     transfer.bytes.copyOfRange(transfer.offset, transfer.offset + transfer.size))
             }
         } catch (_: Exception) { false }
-        if (!accepted && pending === transfer) finish(false)
+        if (!accepted && pending === transfer) disconnect()
     }
     @Synchronized fun writeCompleted(token: Long, writeId: Long, status: Int) {
         val transfer = pending ?: return
         if (token != generation || writeId != transfer.inFlight) return
         if (currentState() != State.UserAuthorized) return
-        if (status != 0) { finish(false); return }
+        if (status != 0) { disconnect(); return }
         transfer.offset += transfer.size
         if (transfer.offset == transfer.bytes.size) finish(true) else dispatch()
     }
@@ -131,6 +161,7 @@ class SerialBleConnectionEngine(private val authorization: BluetoothAuthorizatio
         transfer.complete(success)
     }
     @Synchronized fun revoke() {
+        if (pending != null) { disconnect(); return }
         authorization.disarm()
         if (state == State.UserAuthorized) state = State.TransportReady
         finish(false)
@@ -141,6 +172,7 @@ class SerialBleConnectionEngine(private val authorization: BluetoothAuthorizatio
         target = null
         state = State.Disconnected
         characteristicsVerified = false
+        usbSerial = false
         finish(false)
     }
 }
