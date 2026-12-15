@@ -57,7 +57,11 @@ import kotlinx.coroutines.withContext
  val main=remember { android.os.Handler(android.os.Looper.getMainLooper()) }
  fun stopScan() {
    scanEngine.stopScan(scanToken)
-   scanCallback?.let { cb -> runCatching { scanner?.stopScan(cb) } }
+   scanCallback?.let { cb ->
+      if(Build.VERSION.SDK_INT<31 || androidx.core.content.ContextCompat.checkSelfPermission(context,Manifest.permission.BLUETOOTH_SCAN)==android.content.pm.PackageManager.PERMISSION_GRANTED) {
+        try { scanner?.stopScan(cb) } catch(_:SecurityException) { setStatus("Bluetooth scan permission revoked") }
+      }
+    }
    scanCallback=null; scanner=null; scanning=false
  }
  fun startScan() {
@@ -69,7 +73,7 @@ import kotlinx.coroutines.withContext
      val token=scanEngine.startScan(); scanToken=token; scanRows=emptyList()
      val cb=object:android.bluetooth.le.ScanCallback(){
        override fun onScanResult(callbackType:Int,result:android.bluetooth.le.ScanResult){
-         val mac=runCatching { result.device.address }.getOrNull() ?: return
+         val mac=try { result.device.address } catch(_:SecurityException) { return }
          main.post { if(scanning && scanToken==token && scanEngine.scanResult(token,mac,result.rssi)) scanRows=scanEngine.scanSnapshot() }
        }
        override fun onScanFailed(errorCode:Int){main.post { if(scanToken==token && scanning){stopScan();setStatus("BLE scan failed: "+errorCode)} }}
@@ -102,7 +106,7 @@ import kotlinx.coroutines.withContext
    if(state==SerialBleConnectionEngine.State.Disconnected){bleTarget=null;serialTarget=null}
    val usbTarget=serialTarget
    if(usbTarget!=null && hw.devices().none{WriteGate.identity(it)==usbTarget && hw.usb.hasPermission(it)}){serial.close();serialTarget=null}
-   if(scanning && (runCatching{context.getSystemService(android.bluetooth.BluetoothManager::class.java)?.adapter?.isEnabled}.getOrNull()!=true ||
+   if(scanning && ((try { context.getSystemService(android.bluetooth.BluetoothManager::class.java)?.adapter?.isEnabled } catch(_:SecurityException) { false })!=true ||
       (Build.VERSION.SDK_INT>=31 && androidx.core.content.ContextCompat.checkSelfPermission(context,Manifest.permission.BLUETOOTH_SCAN)!=android.content.pm.PackageManager.PERMISSION_GRANTED))) stopScan()
    kotlinx.coroutines.delay(250)
  } }
