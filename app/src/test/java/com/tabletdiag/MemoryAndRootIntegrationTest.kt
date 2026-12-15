@@ -49,11 +49,11 @@ class MemoryAndRootIntegrationTest {
         assertFalse(File(j.directory,"Complete_Session.txt").readText().contains("PRIVATE_AUTH_STAGE7"))
     }
     @Test fun rawSnapshotUnknownNotZero() {
-        assertNull(UsbBulkTransport.RawBulkResult(null,"IOException").snapshot)
+        assertNull(UsbBulkTransport.Companion.RawBulkResult(null,"IOException").snapshot)
     }
     @Test fun rawPartialSnapshotRetained() {
         val s=UsbBulkTransport.TransferSnapshot(3L,0L,byteArrayOf(),false,false,false)
-        val r=UsbBulkTransport.RawBulkResult(s,"IllegalStateException")
+        val r=UsbBulkTransport.Companion.RawBulkResult(s,"IllegalStateException")
         assertEquals(3L,r.snapshot!!.transmittedByteCount); assertFalse(r.snapshot.completed)
     }
     @Test fun rawSessionContract() = contract("UsbBulkTransport","binding.scope.logger,::current","coordinator.currentBinding(binding)","Confirmation.consume")
