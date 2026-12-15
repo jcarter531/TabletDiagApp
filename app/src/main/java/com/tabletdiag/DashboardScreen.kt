@@ -86,7 +86,7 @@ import kotlinx.coroutines.withContext
  Row(Modifier.fillMaxWidth().padding(12.dp),horizontalArrangement=Arrangement.SpaceBetween) { Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){OutlinedButton(enabled=back.isNotEmpty(),onClick={goBack()}){Text("‹ Back")};OutlinedButton(enabled=forward.isNotEmpty(),onClick={goForward()}){Text("Forward ›")};OutlinedButton(onClick={navigate("Dashboard")}){Text("Home")}}; Surface(color=MaterialTheme.colorScheme.secondaryContainer,shape=MaterialTheme.shapes.small){Text(when(rooted){true->"ROOTED";false->"UNROOTED (USB HOST)";null->"CHECKING ROOT"},Modifier.padding(8.dp))} }
  Row(Modifier.fillMaxWidth().padding(horizontal=12.dp).border(1.dp,MaterialTheme.colorScheme.outline,MaterialTheme.shapes.small).padding(10.dp),horizontalArrangement=Arrangement.SpaceBetween){Text(if(armed) "USER-ARMED WRITE MODE • ACTIVE" else "USER-ARMED WRITE MODE • LOCKED",color=MaterialTheme.colorScheme.primary);Text(device?.let{ "%04X:%04X".format(it.vendorId,it.productId)} ?: "No target selected");OutlinedButton(enabled=device!=null,onClick={if(armed){WriteGate.disarm();armed=false}else armDialog=true}){Text(if(armed) "Disarm" else "Arm target")}}
  Row(Modifier.weight(1f).fillMaxWidth().background(MaterialTheme.colorScheme.background).padding(12.dp),horizontalArrangement=Arrangement.spacedBy(12.dp)) {
- Column(Modifier.width(184.dp).border(1.dp,MaterialTheme.colorScheme.outline,MaterialTheme.shapes.medium).padding(10.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(8.dp)){StudioBoxEmblem(Modifier.fillMaxWidth().height(112.dp)); Text("StudioBox 2.5 Beta",color=MaterialTheme.colorScheme.primary,style=MaterialTheme.typography.titleLarge); listOf("Dashboard","USB","BLE","Files","Tools","Root","Export","Reports","Workspace","Discovery","Command Center","W960T","Settings").forEach { name -> FilledTonalButton(onClick={navigate(name)}, modifier=Modifier.fillMaxWidth().heightIn(min=48.dp), colors=ButtonDefaults.filledTonalButtonColors(containerColor=if(page==name) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant)){Text(name)} };  OutlinedButton(onClick={task{serial.close()};setStatus("Disconnected")}){Text("Close")} }
+ Column(Modifier.width(184.dp).border(1.dp,MaterialTheme.colorScheme.outline,MaterialTheme.shapes.medium).padding(10.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(8.dp)){StudioBoxEmblem(Modifier.fillMaxWidth().height(112.dp)); Text("StudioBox 2.5 Beta",color=MaterialTheme.colorScheme.primary,style=MaterialTheme.typography.titleLarge); listOf("Dashboard","USB","BLE","Files","Tools","Root","Export","Reports","Workspace","Discovery","Command Center","W960T","Memory Explorer","Settings").forEach { name -> FilledTonalButton(onClick={navigate(name)}, modifier=Modifier.fillMaxWidth().heightIn(min=48.dp), colors=ButtonDefaults.filledTonalButtonColors(containerColor=if(page==name) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant)){Text(name)} };  OutlinedButton(onClick={task{serial.close()};setStatus("Disconnected")}){Text("Close")} }
  Column(Modifier.weight(1f).fillMaxHeight().verticalScroll(scrolls.getOrPut(page){ScrollState(0)}),verticalArrangement=Arrangement.spacedBy(8.dp)) { Text(if(page=="USB") (if(device==null) "Select a USB device" else deviceKind(device)) else status,color=MaterialTheme.colorScheme.primary); when(page){
   "Dashboard" -> {
     Text("Dashboard",style=MaterialTheme.typography.headlineLarge)
@@ -107,6 +107,7 @@ import kotlinx.coroutines.withContext
   "Discovery" -> { CommandDiscoveryWorkspace(hw,device,revision,log) }
   "Command Center" -> { UniversalCommandCenterWorkspace(hw,device,revision,armed) }
   "W960T" -> { W960ControlCenterWorkspace(hw,device,revision,armed) }
+  "Memory Explorer" -> { FlashMemoryExplorerWorkspace(hw,device,revision) }
   "Workspace" -> {Text("Local workspace");Text(context.filesDir.absolutePath);Text("Available bytes: "+context.filesDir.usableSpace)}
   "Settings" -> {Text("Safety settings");Text(if(armed) "USB writes armed" else "Physical writes locked")
  OutlinedTextField(controlSpec,{controlSpec=it},label={Text("USB control: type request value index (hex)")})
@@ -529,4 +530,168 @@ private fun W960ControlCenterWorkspace(hw:UsbHardwareManager,device:android.hard
         Text("No target-bound thermostat response available.")
         Text("Existing console output is not attributed to this device without serial session binding.")
     } }
+}
+
+
+@Composable
+private fun FlashMemoryExplorerWorkspace(hw:UsbHardwareManager,device:android.hardware.usb.UsbDevice?,revision:Int) {
+    val context=LocalContext.current.applicationContext
+    val scope=rememberCoroutineScope()
+    val root=context.noBackupFilesDir
+    val engine=remember(root) { MemoryExplorerEngine(DumpStorageManager(root)) }
+    val session=remember { java.util.UUID.randomUUID() }
+    val identity=remember(session) { DeviceIdentity.usb(0,0,"Imported image",null,false,session) }
+    var file by remember { mutableStateOf<java.io.File?>(null) }
+    var analysis by remember { mutableStateOf<MemoryExplorerEngine.Analysis?>(null) }
+    var slice by remember { mutableStateOf<HexViewerSlice?>(null) }
+    var offset by remember { mutableStateOf("0") }
+    var busy by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf("Select a local firmware image") }
+    var dumps by remember { mutableStateOf<List<java.io.File>>(emptyList()) }
+    var dumpStatus by remember { mutableStateOf("") }
+    var capability by remember(device,revision) { mutableStateOf(MemoryAccessState.NO_TARGET) }
+    val active=remember { java.util.concurrent.atomic.AtomicBoolean(true) }
+    DisposableEffect(Unit) { active.set(true);onDispose { active.set(false) } }
+    LaunchedEffect(device,revision) {
+        while(true) {
+            capability=withContext(Dispatchers.IO) {
+                val d=device
+                when {
+                    d==null -> MemoryAccessState.NO_TARGET
+                    !hw.devices().any { WriteGate.identity(it)==WriteGate.identity(d) } -> MemoryAccessState.DISCONNECTED
+                    !hw.usb.hasPermission(d) -> MemoryAccessState.PERMISSION_REQUIRED
+                    else -> MemoryAccessState.UNSUPPORTED
+                }
+            }
+            kotlinx.coroutines.delay(500)
+        }
+    }
+    fun refreshDumps():List<java.io.File> {
+        val base=java.io.File(root,"hardware-logs").canonicalFile
+        return base.walkTopDown().maxDepth(6).onEnter { it.canonicalFile==it.absoluteFile && it.canonicalFile.toPath().startsWith(base.toPath()) }
+            .filter { it.isFile && it.canonicalFile==it.absoluteFile && it.name.endsWith("_metadata.json") &&
+                it.parentFile?.name in listOf("Firmware_Dumps","Memory_Dumps") }.take(500).toList()
+    }
+    fun work(block:suspend ()->Unit) {
+        if(busy) return
+        busy=true
+        scope.launch {
+            try { block() }
+            catch(e:kotlinx.coroutines.CancellationException) { throw e }
+            catch(e:Exception) { status="Operation failed: "+e.javaClass.simpleName }
+            finally { busy=false }
+        }
+    }
+    val picker=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if(uri!=null && !busy) work {
+            val imported=withContext(Dispatchers.IO) {
+                val dir=java.io.File(root,"explorer-imports")
+                check(dir.isDirectory || dir.mkdirs())
+                val tmp=java.io.File.createTempFile("image-",".bin",dir)
+                try {
+                    context.contentResolver.openInputStream(uri)?.use { input ->
+                        tmp.outputStream().use { out ->
+                            val buffer=ByteArray(65536);var total=0L
+                            while(true) {
+                                check(active.get())
+                                val n=input.read(buffer);if(n<0) break
+                                check(n>0 && n.toLong()<=512L*1024*1024-total) { "Import limit exceeded" }
+                                out.write(buffer,0,n);total+=n
+                            }
+                        }
+                    } ?: error("Cannot open image")
+                    tmp
+                } catch(e:Exception) { tmp.delete();throw e }
+            }
+            file?.delete();file=imported;analysis=null;slice=null;offset="0"
+            status="Imported "+imported.length()+" bytes"
+        }
+    }
+    LaunchedEffect(Unit) { dumps=withContext(Dispatchers.IO) { refreshDumps() } }
+    Text("Flash Memory & Firmware Explorer",style=MaterialTheme.typography.titleLarge,color=MaterialTheme.colorScheme.primary)
+    OutlinedCard(Modifier.fillMaxWidth()) { Column(Modifier.padding(12.dp)) {
+        Text("READ-ONLY MODE",color=MaterialTheme.colorScheme.primary)
+        Text("Selected USB target: "+(device?.let { "%04X:%04X".format(it.vendorId,it.productId) } ?: "None"))
+        Text("Hardware capability: "+capability.name)
+        Text("Live flash reads unavailable. A serial bridge does not establish memory access.")
+    } }
+    Button(enabled=!busy,onClick={picker.launch(arrayOf("*/*"))}) { Text("Import firmware image") }
+    Text(status)
+    val f=file
+    if(f!=null) {
+        Text("Local image: "+f.length()+" bytes")
+        Button(enabled=!busy,onClick={work {
+            analysis=withContext(Dispatchers.IO) { engine.inspect(f) }
+            status="Offline analysis completed"
+        }}) { Text("Analyze firmware") }
+        Button(enabled=!busy && f.length()>0,onClick={work {
+            val result=withContext(Dispatchers.IO) {
+                engine.captureImported(f,identity,session,DumpKind.FIRMWARE,
+                    MemoryRegionDescriptor("Imported image",0,f.length(),MemorySource.IMPORTED_IMAGE),cancelled={!active.get()})
+            }
+            status="Saved dump: "+result.record.verification.name
+            dumps=withContext(Dispatchers.IO) { refreshDumps() }
+        }}) { Text("Save verified local firmware copy") }
+    }
+    Text("Firmware analysis summary",style=MaterialTheme.typography.titleMedium)
+    analysis?.let { a ->
+        Text("SHA-256: "+a.checksum.digest,fontFamily=FontFamily.Monospace)
+        Text("Bytes: "+a.checksum.byteCount)
+        a.signatures.take(100).forEach { Text(it.format.name+" @ "+it.offset+" · "+it.confidence.name) }
+        if(a.signatures.size>100) Text("Showing first 100 signature candidates")
+        a.partitionError?.let { Text(it,color=MaterialTheme.colorScheme.error) }
+    } ?: Text("No analysis loaded")
+    Text("Partition browser",style=MaterialTheme.typography.titleMedium)
+    analysis?.partitions?.let { table ->
+        Text(table.scheme.name+" · "+table.entries.size+" entries · full structure validated: "+table.structureValidated)
+        table.entries.take(100).forEach { p ->
+            Text("#"+p.index+" "+p.name+" · LBA "+p.firstLba+"–"+p.lastLba+" · "+p.byteLength+" bytes")
+        }
+        if(table.entries.size>100) Text("Showing first 100 entries")
+    } ?: Text("No partition table available")
+    Text("Saved dump manager",style=MaterialTheme.typography.titleMedium)
+    OutlinedButton(enabled=!busy,onClick={work { dumps=withContext(Dispatchers.IO) { refreshDumps() } }}) { Text("Refresh saved dumps") }
+    if(dumps.isEmpty()) Text("No saved dump manifests")
+    dumps.take(100).forEach { manifest ->
+        Text(manifest.name,fontFamily=FontFamily.Monospace)
+        OutlinedButton(enabled=!busy,onClick={work {
+            dumpStatus=withContext(Dispatchers.IO) {
+                require(manifest.length()<=65536)
+                val m=org.json.JSONObject(manifest.readText())
+                val name=m.getString("binary")
+                require(name.matches(Regex("[0-9a-fA-F-]{36}\\.bin")))
+                if(m.optString("status")!="COMPLETE" || m.optString("verification")!="VERIFIED") "NOT_VERIFIED"
+                else {
+                    val binary=java.io.File(manifest.parentFile!!,name)
+                    require(binary.canonicalFile==binary.absoluteFile && binary.isFile)
+                    val checksum=m.getJSONObject("captureChecksum")
+                    val expected=Sha256ChecksumRecord(checksum.getString("sha256"),checksum.getLong("byteCount"),
+                        java.time.Instant.parse(checksum.getString("calculatedAtUtc")))
+                    require(expected.byteCount==m.getLong("requestedBytes") && expected.byteCount==m.getLong("actualBytes"))
+                    engine.verify(binary,expected).name
+                }
+            }
+            dumpStatus=manifest.name+": "+dumpStatus
+        }}) { Text("Recheck SHA-256") }
+    }
+    Text(dumpStatus)
+    Text("OFFSET / HEX / ASCII",style=MaterialTheme.typography.titleMedium)
+    OutlinedTextField(offset,{offset=it.take(20)},label={Text("Decimal byte offset")},modifier=Modifier.fillMaxWidth())
+    fun loadPage(at:Long) {
+        val source=file ?: return
+        work { slice=withContext(Dispatchers.IO) { engine.page(source,at,256,8) };offset=at.toString() }
+    }
+    Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+        OutlinedButton(enabled=!busy && f!=null,onClick={offset.toLongOrNull()?.let { loadPage(it) } ?: run { status="Invalid offset" }}) { Text("Load") }
+        OutlinedButton(enabled=!busy && (slice?.offset ?: 0)>0,onClick={loadPage(((slice?.offset ?: 0)-256).coerceAtLeast(0))}) { Text("Previous") }
+        OutlinedButton(enabled=!busy && slice?.nextOffset!=null,onClick={slice?.nextOffset?.let { loadPage(it) }}) { Text("Next") }
+    }
+    slice?.let { p ->
+        Column(Modifier.horizontalScroll(rememberScrollState())) {
+            Text("OFFSET            HEX                      ASCII",fontFamily=FontFamily.Monospace)
+            p.rows().forEach { row ->
+                Text("%016X  ".format(row.offset)+row.hex.padEnd(23)+"  "+row.ascii,fontFamily=FontFamily.Monospace)
+            }
+        }
+    }
 }
