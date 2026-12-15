@@ -108,8 +108,11 @@ jobs:
                       'app/src/main/java/com/tabletdiag/HardwareEngineContract.kt',
                       'app/src/main/java/com/tabletdiag/HardwareServiceRegistry.kt',
                       'app/src/test/java/com/tabletdiag/HardwareServiceRegistryTest.kt',
+                      'app/src/main/java/com/tabletdiag/ComponentHealthModel.kt',
+                      'app/src/main/java/com/tabletdiag/SystemHealthMonitor.kt',
+                      'app/src/test/java/com/tabletdiag/SystemHealthMonitorTest.kt',
                   ]
-              expected_overlays = 88 if branch == '3.0-dev' else 82
+              expected_overlays = 91 if branch == '3.0-dev' else 82
               assert len(protected) == expected_overlays, f'Expected {expected_overlays} protected overlays, found {len(protected)}'
               assert all(root / p in protected and (root / p).is_file() for p in required), 'Missing 2.6 overlay'
               assert sum(p.suffix == '.kt' for p in protected) >= 60, 'Missing Kotlin overlays'
@@ -195,7 +198,7 @@ jobs:
           roots=[ET.parse(p).getroot() for p in glob.glob('app/build/test-results/testDebugUnitTest/TEST-*.xml')]
           assert roots, 'No JUnit XML results'
           counts={k:sum(int(r.get(k,0)) for r in roots) for k in ('tests','failures','errors','skipped')}
-          assert counts['tests']=={'3.0-dev':857,'2.6-beta':821,'2.5-beta':539,'main':25}[os.environ['GITHUB_REF_NAME']] and all(counts[k]==0 for k in ('failures','errors','skipped')), counts
+          assert counts['tests']=={'3.0-dev':882,'2.6-beta':821,'2.5-beta':539,'main':25}[os.environ['GITHUB_REF_NAME']] and all(counts[k]==0 for k in ('failures','errors','skipped')), counts
           if os.environ['GITHUB_REF_NAME']=='2.5-beta':
               memory_ui=[r for r in roots if r.get('name')=='com.tabletdiag.MemoryExplorerUiIntegrationTest']
               assert len(memory_ui)==1 and int(memory_ui[0].get('tests',0))==30, 'MemoryExplorerUiIntegrationTest must run all 30 tests'
@@ -219,6 +222,8 @@ jobs:
               assert len(central)==1 and int(central[0].get('tests',0))==6, 'All 6 central session tests required'
               registry=[r for r in roots if r.get('name')=='com.tabletdiag.HardwareServiceRegistryTest']
               assert len(registry)==1 and int(registry[0].get('tests',0))==30, 'All 30 hardware service registry tests required'
+              health=[r for r in roots if r.get('name')=='com.tabletdiag.SystemHealthMonitorTest']
+              assert len(health)==1 and int(health[0].get('tests',0))==25, 'All 25 system health monitor tests required'
           print('JUNIT:',counts,'passed=',counts['tests']-counts['failures']-counts['errors']-counts['skipped'])
           PY
       - name: Upload JUnit XML
