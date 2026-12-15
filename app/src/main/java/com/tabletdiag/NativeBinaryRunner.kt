@@ -2,7 +2,7 @@ package com.tabletdiag
 import android.content.Context
 import android.hardware.usb.UsbDevice
 import java.io.File
-class NativeBinaryRunner(private val context: Context) {
+class NativeBinaryRunner(private val context: Context, private val coordinator:StudioBox25Coordinator?=null) {
  fun available(tool:String):Boolean { require(tool in listOf("adb","fastboot")); return File(context.applicationInfo.nativeLibraryDir,"lib$tool.so").canExecute() }
  private fun quote(s:String)="'"+s.replace("'","'\\''")+"'"
  companion object {
@@ -32,7 +32,10 @@ class NativeBinaryRunner(private val context: Context) {
  fun execute(tool:String,args:List<String>,root:Boolean,output:(String)->Unit):Int =
   executeLogged(tool,args,root,output,null)
  private fun executeLogged(tool:String,args:List<String>,root:Boolean,output:(String)->Unit,identity:String?):Int {
-  val journal=PersistentLoggingEngine(context.noBackupFilesDir,identity ?: "tablet-host-native")
+  // Native subprocesses run on the tablet, even when their diagnostic targets USB hardware.
+  val journal=coordinator?.openNativeHostJournal { available(tool) }
+   ?: PersistentLoggingEngine(context.noBackupFilesDir,"tablet-host-native")
+  if(identity!=null) journal.operation("Native diagnostic has an explicitly selected USB target")
   val safeTool=if(tool in listOf("adb","fastboot")) tool else "unknown"
   journal.operation("Native command attempt tool=$safeTool root=$root kind="+if(args==listOf("version")) "version" else "targeted")
   try {
@@ -40,9 +43,11 @@ class NativeBinaryRunner(private val context: Context) {
    val cmd=if(root){check(RootHardwareManager(context.applicationContext).detect());listOf("su","-c","export LD_LIBRARY_PATH=${quote(dir)} TMPDIR=${quote(tmp)}; exec "+argv.joinToString(" "){quote(it)})}else argv
    val builder=ProcessBuilder(cmd).redirectErrorStream(true);builder.environment()["LD_LIBRARY_PATH"]=dir;builder.environment()["TMPDIR"]=tmp
    val p=builder.start()
-   journal.operation("Native process started; stdout/stderr merged")
-   capture(p.inputStream,journal,streamSensitivity(args),output)
-   return recordExit(journal,p.waitFor())
+   try {
+    journal.operation("Native process started; stdout/stderr merged")
+    capture(p.inputStream,journal,streamSensitivity(args),output)
+    return recordExit(journal,p.waitFor())
+   } finally { if(p.isAlive) p.destroy() }
   } catch(e:Exception) { journal.error("Native execution failed: "+e.javaClass.simpleName); throw e }
  }
  fun runVersion(tool:String,output:(String)->Unit)=execute(tool,listOf("version"),false,output)
