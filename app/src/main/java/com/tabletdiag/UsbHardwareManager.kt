@@ -25,12 +25,8 @@ class UsbHardwareManager(private val context: Context, private val changed: () -
    peers.count { serial(it)?.trim()==s.trim() }==1
   val manufacturer=runCatching { d.manufacturerName }.getOrNull()
   val product=runCatching { d.productName }.getOrNull()
-  val classes=(0 until d.interfaceCount).map { d.getInterface(it).interfaceClass }
   val label=listOfNotNull(manufacturer,product).joinToString(" ").ifBlank { "USB" }
-  val bridge=d.vendorId==0x10c4 && d.productId==0xea60 ||
-   d.vendorId==0x1a86 && d.productId in listOf(0x7523,0x5523) ||
-   d.vendorId==0x0403 && d.productId in listOf(0x6001,0x6010,0x6011,0x6014,0x6015) ||
-   (classes.contains(2) && classes.contains(10))
+  val bridge=supportsSerial(d)
   return DeviceIdentity.usb(d.vendorId,d.productId,label,s,unique,nonce(d),bridge=bridge)
  }
  private fun journal(d:UsbDevice) = sessions.journal(WriteGate.identity(d),identify(d))
@@ -54,30 +50,28 @@ class UsbHardwareManager(private val context: Context, private val changed: () -
  data class InterfaceCapabilities(val interfaceId:Int, val alternateSetting:Int, val capabilities:Set<InterfaceCapability>)
  /** Descriptor-based candidates only; permission, transport handshake and authorization remain separate. */
  fun interfaceCapabilities(d:UsbDevice):List<InterfaceCapabilities> {
-  val cp210x=d.vendorId==0x10c4 && d.productId==0xea60
+  val dedicatedBridge=(d.vendorId==0x10c4 && d.productId in listOf(0xea60,0xea70,0xea71)) ||
+   (d.vendorId==0x1a86 && d.productId in listOf(0x7523,0x5523)) ||
+   (d.vendorId==0x0403 && d.productId in listOf(0x6001,0x6010,0x6011,0x6014,0x6015))
   val serialDriver=runCatching { com.hoho.android.usbserial.driver.UsbSerialProber.getDefaultProber().probeDevice(d) != null }.getOrDefault(false)
   return (0 until d.interfaceCount).map { index ->
    val a=d.getInterface(index)
    val endpoints=(0 until a.endpointCount).map { a.getEndpoint(it) }
-   val bulkIn=endpoints.any { it.type==UsbConstants.USB_ENDPOINT_XFER_BULK && it.direction==UsbConstants.USB_DIR_IN }
-   val bulkOut=endpoints.any { it.type==UsbConstants.USB_ENDPOINT_XFER_BULK && it.direction==UsbConstants.USB_DIR_OUT }
+   val bulkIn=endpoints.any { it.maxPacketSize>0 && it.type==UsbConstants.USB_ENDPOINT_XFER_BULK && it.direction==UsbConstants.USB_DIR_IN }
+   val bulkOut=endpoints.any { it.maxPacketSize>0 && it.type==UsbConstants.USB_ENDPOINT_XFER_BULK && it.direction==UsbConstants.USB_DIR_OUT }
    val bulkPair=bulkIn && bulkOut
-   val caps=mutableSetOf<InterfaceCapability>()
-   if(bulkPair) {
-    if(cp210x || (serialDriver && (a.interfaceClass==UsbConstants.USB_CLASS_CDC_DATA ||
-      (a.interfaceClass==UsbConstants.USB_CLASS_VENDOR_SPEC && a.interfaceSubclass==0 && a.interfaceProtocol==0))))
-     caps.add(InterfaceCapability.USB_SERIAL_BRIDGE)
-    if(!cp210x && a.interfaceClass==255 && a.interfaceSubclass==66) {
-     when(a.interfaceProtocol) {
-      1 -> caps.add(InterfaceCapability.ADB)
-      3 -> caps.add(InterfaceCapability.FASTBOOT)
-     }
-    }
-    if(!cp210x && a.interfaceClass==UsbConstants.USB_CLASS_MASS_STORAGE && a.interfaceSubclass==6 && a.interfaceProtocol==0x50)
-     caps.add(InterfaceCapability.MASS_STORAGE)
+   val capability=when {
+    !bulkPair -> InterfaceCapability.UNKNOWN
+    dedicatedBridge -> if(a.interfaceClass==UsbConstants.USB_CLASS_VENDOR_SPEC ||
+      a.interfaceClass==UsbConstants.USB_CLASS_CDC_DATA) InterfaceCapability.USB_SERIAL_BRIDGE else InterfaceCapability.UNKNOWN
+    a.interfaceClass==255 && a.interfaceSubclass==66 && a.interfaceProtocol==1 -> InterfaceCapability.ADB
+    a.interfaceClass==255 && a.interfaceSubclass==66 && a.interfaceProtocol==3 -> InterfaceCapability.FASTBOOT
+    a.interfaceClass==UsbConstants.USB_CLASS_MASS_STORAGE && a.interfaceSubclass==6 && a.interfaceProtocol==0x50 -> InterfaceCapability.MASS_STORAGE
+    serialDriver && (a.interfaceClass==UsbConstants.USB_CLASS_CDC_DATA ||
+      (a.interfaceClass==UsbConstants.USB_CLASS_VENDOR_SPEC && a.interfaceSubclass==0 && a.interfaceProtocol==0)) -> InterfaceCapability.USB_SERIAL_BRIDGE
+    else -> InterfaceCapability.UNKNOWN
    }
-   if(caps.isEmpty()) caps.add(InterfaceCapability.UNKNOWN)
-   InterfaceCapabilities(a.id,a.alternateSetting,caps.toSet())
+   InterfaceCapabilities(a.id,a.alternateSetting,setOf(capability))
   }
  }
  fun capabilities(d:UsbDevice):Set<InterfaceCapability> = interfaceCapabilities(d).flatMap { it.capabilities }.toSet().ifEmpty { setOf(InterfaceCapability.UNKNOWN) }
@@ -97,6 +91,8 @@ class UsbHardwareManager(private val context: Context, private val changed: () -
  }
  fun inspect(d: UsbDevice) = buildString {
  appendLine("VID %04X  PID %04X".format(d.vendorId,d.productId)); appendLine("Class ${d.deviceClass} / ${d.deviceSubclass} / ${d.deviceProtocol}")
+ appendLine("Capabilities: "+capabilities(d).joinToString())
+ for(cap in interfaceCapabilities(d)) appendLine("Interface ${cap.interfaceId} alt ${cap.alternateSetting}: ${cap.capabilities.joinToString()}")
  appendLine(runCatching { "${d.manufacturerName} ${d.productName}" }.getOrDefault("Strings unavailable")); appendLine("Permission: ${usb.hasPermission(d)}")
  for(i in 0 until d.interfaceCount) { val a=d.getInterface(i); appendLine("Interface ${a.id}: class ${a.interfaceClass}, subclass ${a.interfaceSubclass}, protocol ${a.interfaceProtocol}"); for(j in 0 until a.endpointCount) { val e=a.getEndpoint(j); appendLine("  EP %02X type %d packet %d".format(e.address,e.type,e.maxPacketSize)) } }
  }.also { journal(d).operation("USB descriptors: "+it) }
@@ -116,5 +112,5 @@ class UsbHardwareManager(private val context: Context, private val changed: () -
      finally { c.close(); j.operation("USB diagnostic connection closed") }
    }
  }
- @Synchronized override fun close() { context.unregisterReceiver(receiver); sessions.close(); attachmentNonces.clear() }
+ @Synchronized override fun close() { WriteGate.disarm(); context.unregisterReceiver(receiver); sessions.close(); attachmentNonces.clear() }
 }
