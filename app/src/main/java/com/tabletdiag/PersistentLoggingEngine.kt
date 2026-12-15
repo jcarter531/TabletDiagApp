@@ -13,8 +13,8 @@ import java.util.UUID
 /** Pass Context.filesDir (or Context.noBackupFilesDir) as root. */
 class PersistentLoggingEngine(
     root: File,
-    device: String,
-    session: UUID = UUID.randomUUID(),
+    private val device: String,
+    private val session: UUID = UUID.randomUUID(),
     private val utc: () -> Instant = { Instant.now() },
     private val monotonic: () -> Long = { System.nanoTime() },
     private val identity: DeviceIdentity? = null
