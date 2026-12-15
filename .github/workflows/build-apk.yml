@@ -71,9 +71,10 @@ jobs:
               root / 'app/src/test/java/com/tabletdiag/BackendHardwareReadinessTest.kt',
               root / 'app/src/test/java/com/tabletdiag/BulkAndCrossTransportTest.kt',
               root / 'app/src/test/java/com/tabletdiag/MemoryAndRootIntegrationTest.kt',
+              root / 'app/src/test/java/com/tabletdiag/MemoryExplorerUiIntegrationTest.kt',
           ]
           saved = {p: p.read_bytes() for p in protected} if os.environ['GITHUB_REF_NAME'] == '2.5-beta' else {}
-          assert len(protected) == len(set(protected)) == 48
+          assert len(protected) == len(set(protected)) == 49
           with tempfile.TemporaryDirectory() as temp:
               stage = pathlib.Path(temp)
               with zipfile.ZipFile(archive) as z:
@@ -152,8 +153,10 @@ jobs:
           roots=[ET.parse(p).getroot() for p in glob.glob('app/build/test-results/testDebugUnitTest/TEST-*.xml')]
           assert roots, 'No JUnit XML results'
           counts={k:sum(int(r.get(k,0)) for r in roots) for k in ('tests','failures','errors','skipped')}
-          assert counts['tests']==(509 if os.environ['GITHUB_REF_NAME']=='2.5-beta' else 25) and all(counts[k]==0 for k in ('failures','errors','skipped')), counts
+          assert counts['tests']==(539 if os.environ['GITHUB_REF_NAME']=='2.5-beta' else 25) and all(counts[k]==0 for k in ('failures','errors','skipped')), counts
           if os.environ['GITHUB_REF_NAME']=='2.5-beta':
+              memory_ui=[r for r in roots if r.get('name')=='com.tabletdiag.MemoryExplorerUiIntegrationTest']
+              assert len(memory_ui)==1 and int(memory_ui[0].get('tests',0))==30, 'MemoryExplorerUiIntegrationTest must run all 30 tests'
               memory=[r for r in roots if r.get('name')=='com.tabletdiag.MemoryAndRootIntegrationTest']
               assert len(memory)==1 and int(memory[0].get('tests',0))==30, 'MemoryAndRootIntegrationTest must run all 30 tests'
               bulk=[r for r in roots if r.get('name')=='com.tabletdiag.BulkAndCrossTransportTest']
