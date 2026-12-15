@@ -22,7 +22,7 @@ jobs:
           import os, pathlib, shutil, tempfile, zipfile, stat
           root = pathlib.Path.cwd()
           archive = root / 'StudioBox-Android-2.4-Beta-Source.zip'
-          protected = [root / 'app/src/main/java/com/tabletdiag/PersistentLoggingEngine.kt', root / 'app/src/test/java/com/tabletdiag/PersistentLoggingEngineTest.kt', root / 'app/src/main/java/com/tabletdiag/UsbBulkTransport.kt', root / 'app/src/main/java/com/tabletdiag/UsbHardwareManager.kt', root / 'app/src/test/java/com/tabletdiag/UsbLoggingIntegrationTest.kt', root / 'app/src/main/java/com/tabletdiag/NativeBinaryRunner.kt', root / 'app/src/main/java/com/tabletdiag/RootHardwareManager.kt', root / 'app/src/test/java/com/tabletdiag/NativeAndRootLoggingIntegrationTest.kt']
+          protected = [root / 'app/src/main/java/com/tabletdiag/PersistentLoggingEngine.kt', root / 'app/src/test/java/com/tabletdiag/PersistentLoggingEngineTest.kt', root / 'app/src/main/java/com/tabletdiag/UsbBulkTransport.kt', root / 'app/src/main/java/com/tabletdiag/UsbHardwareManager.kt', root / 'app/src/test/java/com/tabletdiag/UsbLoggingIntegrationTest.kt', root / 'app/src/main/java/com/tabletdiag/NativeBinaryRunner.kt', root / 'app/src/main/java/com/tabletdiag/RootHardwareManager.kt', root / 'app/src/test/java/com/tabletdiag/NativeAndRootLoggingIntegrationTest.kt', root / 'app/src/main/java/com/tabletdiag/DashboardScreen.kt']
           saved = {p: p.read_bytes() for p in protected} if os.environ['GITHUB_REF_NAME'] == '2.5-beta' else {}
           with tempfile.TemporaryDirectory() as temp:
               stage = pathlib.Path(temp)
