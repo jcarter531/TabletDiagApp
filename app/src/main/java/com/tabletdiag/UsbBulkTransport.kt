@@ -18,6 +18,25 @@ import android.util.Base64
 import java.math.BigInteger
 
 class UsbBulkTransport(private val context: Context, private val connection: UsbDeviceConnection, private val device: UsbDevice, protocol: Int): AutoCloseable {
+ /** Per-operation counters include framing and authentication wire bytes, but never
+  * expose authentication payloads or headers. Response capture is memory-only. */
+ data class TransferSnapshot(val transmittedByteCount:Long,val receivedByteCount:Long,
+  val response:ByteArray,val responseTruncated:Boolean,val completed:Boolean,
+  val authenticationBytesExcluded:Boolean)
+ private val capture=java.io.ByteArrayOutputStream()
+ private var txCount=0L
+ private var rxCount=0L
+ private var truncated=false
+ private var completed=false
+ private var authExcluded=false
+ private fun beginCapture(){capture.reset();txCount=0;rxCount=0;truncated=false;completed=false;authExcluded=false}
+ private fun captureResponse(bytes:ByteArray){
+  val count=minOf(bytes.size,65536-capture.size())
+  if(count>0) capture.write(bytes,0,count)
+  if(count<bytes.size) truncated=true
+ }
+ /** Snapshot is available after success or failure; returned bytes are a defensive copy. */
+ @Synchronized fun transferSnapshot()=TransferSnapshot(txCount,rxCount,capture.toByteArray(),truncated,completed,authExcluded)
  private val journal = journalFor(context,device)
  private val iface=(0 until device.interfaceCount).map{device.getInterface(it)}.firstOrNull{it.interfaceClass==255 && it.interfaceSubclass==66 && it.interfaceProtocol==protocol} ?: error("Protocol interface unavailable")
  private val endpoints=(0 until iface.endpointCount).map{iface.getEndpoint(it)}.filter{it.type==UsbConstants.USB_ENDPOINT_XFER_BULK}
@@ -28,28 +47,30 @@ class UsbBulkTransport(private val context: Context, private val connection: Usb
   var offset=0
   while(offset<b.size){
    val requested=minOf(16384,b.size-offset)
-   val n=tracked(journal,PersistentLoggingEngine.Direction.TX,b,offset,requested,sensitivity){connection.bulkTransfer(output,b,offset,requested,5000)}
+   val n=tracked(journal,PersistentLoggingEngine.Direction.TX,b,offset,requested,sensitivity){connection.bulkTransfer(output,b,offset,requested,5000).also{if(it in 1..requested) txCount+=it.toLong()}}
    check(n>0 && n<=requested){"USB write failed"};offset+=n
   }
  }
  private fun read(max:Int,sensitivity:PersistentLoggingEngine.Sensitivity = PersistentLoggingEngine.Sensitivity.NORMAL):ByteArray {
   val b=ByteArray(max)
-  val n=tracked(journal,PersistentLoggingEngine.Direction.RX,b,0,b.size,sensitivity){connection.bulkTransfer(input,b,b.size,15000)}
+  val n=tracked(journal,PersistentLoggingEngine.Direction.RX,b,0,b.size,sensitivity){connection.bulkTransfer(input,b,b.size,15000).also{if(it in 1..max) rxCount+=it.toLong()}}
   check(n>0 && n<=max){"USB read failed or timed out"};return b.copyOf(n)
  }
  private fun exact(n:Int,sensitivity:PersistentLoggingEngine.Sensitivity):ByteArray {val b=ByteArray(n);var pos=0;while(pos<n){val part=read(minOf(16384,n-pos),sensitivity);part.copyInto(b,pos);pos+=part.size};return b}
- fun fastboot(command:String, image:java.io.InputStream?=null, size:Long=0, log:(String)->Unit){
+ @Synchronized fun fastboot(command:String, image:java.io.InputStream?=null, size:Long=0, log:(String)->Unit){
+  beginCapture()
   FastbootFrame.command(command); if(!SecurityPolicy.fastbootAllowed(command)) WriteGate.checkDevice(context,device)
-  fun response(allowData:Boolean=false):String {repeat(1024){val (tag,body)=FastbootFrame.parse(read(64));when(tag){"INFO"->log(body);"OKAY"->{log(body);return body};"FAIL"->error(body);"DATA"->{check(allowData);return body};else->error("Invalid fastboot response")}};error("Too many responses")}
+  fun response(allowData:Boolean=false):String {repeat(1024){val (tag,body)=FastbootFrame.parse(read(64).also{captureResponse(it)});when(tag){"INFO"->log(body);"OKAY"->{log(body);return body};"FAIL"->error(body);"DATA"->{check(allowData);return body};else->error("Invalid fastboot response")}};error("Too many responses")}
   if(command.startsWith("flash:") || command=="boot"){require(image!=null && size in 1..0xffffffffL);write("download:%08x".format(size).toByteArray());check(response(true).toLong(16)==size);var left=size;val buf=ByteArray(16384);while(left>0){val n=image.read(buf,0,minOf(left,buf.size.toLong()).toInt());check(n>0);WriteGate.checkDevice(context,device);write(buf.copyOf(n));left-=n};response()}
-  if(!SecurityPolicy.fastbootAllowed(command)) WriteGate.checkDevice(context,device);write(command.toByteArray());response()
+  if(!SecurityPolicy.fastbootAllowed(command)) WriteGate.checkDevice(context,device);write(command.toByteArray());response();completed=true
  }
  private fun code(s:String)=ByteBuffer.wrap(s.toByteArray(Charsets.US_ASCII)).order(ByteOrder.LITTLE_ENDIAN).int
- private fun send(c:String,a:Int,b:Int,data:ByteArray=byteArrayOf()){val cmd=code(c);val h=ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN);h.putInt(cmd).putInt(a).putInt(b).putInt(data.size).putInt(data.sumOf{it.toInt() and 255}).putInt(cmd.inv());val sensitivity=adbTxSensitivity(c);write(h.array(),sensitivity);write(data,sensitivity)}
+ private fun send(c:String,a:Int,b:Int,data:ByteArray=byteArrayOf()){val cmd=code(c);val h=ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN);h.putInt(cmd).putInt(a).putInt(b).putInt(data.size).putInt(data.sumOf{it.toInt() and 255}).putInt(cmd.inv());val sensitivity=adbTxSensitivity(c);if(c=="AUTH") authExcluded=true;write(h.array(),sensitivity);write(data,sensitivity)}
  private data class Packet(val cmd:Int,val a:Int,val b:Int,val data:ByteArray)
- private fun packet():Packet {val h=ByteBuffer.wrap(exact(24,PersistentLoggingEngine.Sensitivity.ADB_AUTH)).order(ByteOrder.LITTLE_ENDIAN);val c=h.int;val a=h.int;val b=h.int;val n=h.int;val sum=h.int;check(h.int==c.inv() && n in 0..4096);val sensitivity=adbRxSensitivity(c);val data=exact(n,sensitivity);check(sum==data.sumOf{it.toInt() and 255} || sum==0);return Packet(c,a,b,data)}
+ private fun packet():Packet {val h=ByteBuffer.wrap(exact(24,PersistentLoggingEngine.Sensitivity.ADB_AUTH)).order(ByteOrder.LITTLE_ENDIAN);val c=h.int;val a=h.int;val b=h.int;val n=h.int;val sum=h.int;check(h.int==c.inv() && n in 0..4096);val sensitivity=adbRxSensitivity(c);val data=exact(n,sensitivity);check(sum==data.sumOf{it.toInt() and 255} || sum==0);if(c==code("AUTH")) authExcluded=true;return Packet(c,a,b,data)}
  fun adbShell(command:String,log:(String)->Unit)=adbShell(command,null,log)
- fun adbShell(command:String,confirmationToken:String?,log:(String)->Unit){
+ @Synchronized fun adbShell(command:String,confirmationToken:String?,log:(String)->Unit){
+  beginCapture()
   require(command.length in 1..1024 && command.matches(Regex("[A-Za-z0-9_./: =,-]+"))){"Invalid ADB command"}
   val active=!SecurityPolicy.adbAllowed(command)
   if(active){
@@ -63,7 +84,7 @@ class UsbBulkTransport(private val context: Context, private val connection: Usb
    else {check(!offered){"ADB authorization rejected"};send("AUTH",3,0,(publicLine(key)+"\u0000").toByteArray());offered=true}
   }
   if(active) WriteGate.checkDevice(context,device)
-  send("OPEN",1,0,("shell:"+command+"\u0000").toByteArray());while(true){val p=packet();check(p.b==1);when(p.cmd){code("OKAY")->Unit;code("WRTE")->{log(p.data.toString(Charsets.UTF_8));send("OKAY",1,p.a)};code("CLSE")->{send("CLSE",1,p.a);return};else->error("Unexpected ADB packet")}}
+  send("OPEN",1,0,("shell:"+command+"\u0000").toByteArray());while(true){val p=packet();check(p.b==1);when(p.cmd){code("OKAY")->Unit;code("WRTE")->{captureResponse(p.data);log(p.data.toString(Charsets.UTF_8));send("OKAY",1,p.a)};code("CLSE")->{send("CLSE",1,p.a);completed=true;return};else->error("Unexpected ADB packet")}}
  }
  companion object {
   internal fun adbTxSensitivity(command:String):PersistentLoggingEngine.Sensitivity =
@@ -131,5 +152,5 @@ class UsbBulkTransport(private val context: Context, private val connection: Usb
    save(File(context.filesDir,"adbkey.pub"),(publicLine(key)+"\n").toByteArray());return key
   }
  }
- override fun close(){connection.releaseInterface(iface);connection.close()}
+ @Synchronized override fun close(){try{connection.releaseInterface(iface)}finally{connection.close()}}
 }
