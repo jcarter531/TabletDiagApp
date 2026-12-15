@@ -27,7 +27,7 @@ data class W960Evidence(
     }
 }
 data class W960Target(
-    val binding:CommandTargetBinding?,
+    val binding:CommandTargetBinding?=null,
     val vendorId:Int?=null,
     val productId:Int?=null,
     val state:W960TargetState=W960TargetState.NO_TARGET,
