@@ -45,9 +45,9 @@ class UsbBulkTransport(private val context: Context, private val connection: Usb
   if(!SecurityPolicy.fastbootAllowed(command)) WriteGate.checkDevice(context,device);write(command.toByteArray());response()
  }
  private fun code(s:String)=ByteBuffer.wrap(s.toByteArray(Charsets.US_ASCII)).order(ByteOrder.LITTLE_ENDIAN).int
- private fun send(c:String,a:Int,b:Int,data:ByteArray=byteArrayOf()){val cmd=code(c);val h=ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN);h.putInt(cmd).putInt(a).putInt(b).putInt(data.size).putInt(data.sumOf{it.toInt() and 255}).putInt(cmd.inv());val sensitivity=if(c=="AUTH") PersistentLoggingEngine.Sensitivity.ADB_AUTH else if(c=="OPEN") PersistentLoggingEngine.Sensitivity.SECRET else PersistentLoggingEngine.Sensitivity.NORMAL;write(h.array(),sensitivity);write(data,sensitivity)}
+ private fun send(c:String,a:Int,b:Int,data:ByteArray=byteArrayOf()){val cmd=code(c);val h=ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN);h.putInt(cmd).putInt(a).putInt(b).putInt(data.size).putInt(data.sumOf{it.toInt() and 255}).putInt(cmd.inv());val sensitivity=adbTxSensitivity(c);write(h.array(),sensitivity);write(data,sensitivity)}
  private data class Packet(val cmd:Int,val a:Int,val b:Int,val data:ByteArray)
- private fun packet():Packet {val h=ByteBuffer.wrap(exact(24,PersistentLoggingEngine.Sensitivity.ADB_AUTH)).order(ByteOrder.LITTLE_ENDIAN);val c=h.int;val a=h.int;val b=h.int;val n=h.int;val sum=h.int;check(h.int==c.inv() && n in 0..4096);val sensitivity=if(c==code("AUTH")) PersistentLoggingEngine.Sensitivity.ADB_AUTH else if(c==code("WRTE")) PersistentLoggingEngine.Sensitivity.SECRET else PersistentLoggingEngine.Sensitivity.NORMAL;val data=exact(n,sensitivity);check(sum==data.sumOf{it.toInt() and 255} || sum==0);return Packet(c,a,b,data)}
+ private fun packet():Packet {val h=ByteBuffer.wrap(exact(24,PersistentLoggingEngine.Sensitivity.ADB_AUTH)).order(ByteOrder.LITTLE_ENDIAN);val c=h.int;val a=h.int;val b=h.int;val n=h.int;val sum=h.int;check(h.int==c.inv() && n in 0..4096);val sensitivity=adbRxSensitivity(c);val data=exact(n,sensitivity);check(sum==data.sumOf{it.toInt() and 255} || sum==0);return Packet(c,a,b,data)}
  fun adbShell(command:String,log:(String)->Unit)=adbShell(command,null,log)
  fun adbShell(command:String,confirmationToken:String?,log:(String)->Unit){
   require(command.length in 1..1024 && command.matches(Regex("[A-Za-z0-9_./: =,-]+"))){"Invalid ADB command"}
@@ -66,8 +66,12 @@ class UsbBulkTransport(private val context: Context, private val connection: Usb
   send("OPEN",1,0,("shell:"+command+"\u0000").toByteArray());while(true){val p=packet();check(p.b==1);when(p.cmd){code("OKAY")->Unit;code("WRTE")->{log(p.data.toString(Charsets.UTF_8));send("OKAY",1,p.a)};code("CLSE")->{send("CLSE",1,p.a);return};else->error("Unexpected ADB packet")}}
  }
  companion object {
+  internal fun adbTxSensitivity(command:String):PersistentLoggingEngine.Sensitivity =
+   if(command=="AUTH") PersistentLoggingEngine.Sensitivity.ADB_AUTH else if(command=="OPEN") PersistentLoggingEngine.Sensitivity.SECRET else PersistentLoggingEngine.Sensitivity.NORMAL
+  internal fun adbRxSensitivity(command:Int):PersistentLoggingEngine.Sensitivity =
+   if(command==0x48545541) PersistentLoggingEngine.Sensitivity.ADB_AUTH else if(command==0x45545257) PersistentLoggingEngine.Sensitivity.SECRET else PersistentLoggingEngine.Sensitivity.NORMAL
   private fun journalFor(context:Context,device:UsbDevice)=PersistentLoggingEngine(context.noBackupFilesDir,WriteGate.identity(device))
-  private fun tracked(journal:PersistentLoggingEngine,direction:PersistentLoggingEngine.Direction,buffer:ByteArray,offset:Int,requested:Int,sensitivity:PersistentLoggingEngine.Sensitivity,transfer:()->Int):Int {
+  internal fun tracked(journal:PersistentLoggingEngine,direction:PersistentLoggingEngine.Direction,buffer:ByteArray,offset:Int,requested:Int,sensitivity:PersistentLoggingEngine.Sensitivity,transfer:()->Int):Int {
    val n=try { transfer() } catch(e:Exception) {
     journal.error("$direction transfer exception; requested=$requested")
     throw e
