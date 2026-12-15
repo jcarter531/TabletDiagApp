@@ -63,13 +63,14 @@ jobs:
               root / 'app/src/main/java/com/tabletdiag/SerialBleConnectionEngine.kt',
               root / 'app/src/test/java/com/tabletdiag/ConnectionRecoveryTest.kt',
               root / 'app/src/test/java/com/tabletdiag/LiveCommandExecutionTest.kt',
+              root / 'app/src/test/java/com/tabletdiag/SafAndWorkspaceRecoveryTest.kt',
               root / 'app/src/main/java/com/tabletdiag/WriteGate.kt',
               root / 'app/src/main/java/com/tabletdiag/Confirmation.kt',
               root / 'app/src/main/java/com/tabletdiag/SecurityPolicy.kt',
               root / 'app/src/main/java/com/tabletdiag/BluetoothAuthorization.kt',
           ]
           saved = {p: p.read_bytes() for p in protected} if os.environ['GITHUB_REF_NAME'] == '2.5-beta' else {}
-          assert len(protected) == len(set(protected)) == 44
+          assert len(protected) == len(set(protected)) == 45
           with tempfile.TemporaryDirectory() as temp:
               stage = pathlib.Path(temp)
               with zipfile.ZipFile(archive) as z:
@@ -148,12 +149,14 @@ jobs:
           roots=[ET.parse(p).getroot() for p in glob.glob('app/build/test-results/testDebugUnitTest/TEST-*.xml')]
           assert roots, 'No JUnit XML results'
           counts={k:sum(int(r.get(k,0)) for r in roots) for k in ('tests','failures','errors','skipped')}
-          assert counts['tests']==(394 if os.environ['GITHUB_REF_NAME']=='2.5-beta' else 25) and all(counts[k]==0 for k in ('failures','errors','skipped')), counts
+          assert counts['tests']==(420 if os.environ['GITHUB_REF_NAME']=='2.5-beta' else 25) and all(counts[k]==0 for k in ('failures','errors','skipped')), counts
           if os.environ['GITHUB_REF_NAME']=='2.5-beta':
               recovery=[r for r in roots if r.get('name')=='com.tabletdiag.ConnectionRecoveryTest']
               assert len(recovery)==1 and int(recovery[0].get('tests',0))==31, 'ConnectionRecoveryTest must run all 31 tests'
               live=[r for r in roots if r.get('name')=='com.tabletdiag.LiveCommandExecutionTest']
               assert len(live)==1 and int(live[0].get('tests',0))==34, 'LiveCommandExecutionTest must run all 34 tests'
+              saf=[r for r in roots if r.get('name')=='com.tabletdiag.SafAndWorkspaceRecoveryTest']
+              assert len(saf)==1 and int(saf[0].get('tests',0))==26, 'SafAndWorkspaceRecoveryTest must run all 26 tests'
           print('JUNIT:',counts,'passed=',counts['tests']-counts['failures']-counts['errors']-counts['skipped'])
           PY
       - name: Upload JUnit XML
