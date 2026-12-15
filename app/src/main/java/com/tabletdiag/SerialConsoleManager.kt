@@ -13,6 +13,59 @@ import com.hoho.android.usbserial.util.SerialInputOutputManager
 import java.util.Locale
 
 class SerialConsoleManager(private val context: Context, private val hardware: UsbHardwareManager, private val receive: (ByteArray)->Unit, private val status: (String)->Unit): AutoCloseable {
+    private val passiveDiscovery = AutomaticHardwareDiscoveryEngine()
+    private val responseDecoder = AutomaticResponseDecoder()
+    private val adaptiveLearning = AdaptiveCommandLearningEngine()
+    private var passiveProfile: HardwareIntelligenceProfile? = null
+    @Synchronized fun intelligenceProfile(): HardwareIntelligenceProfile? = passiveProfile
+
+    /** No default baud is guessed. Only an independently verified downstream profile is used. */
+    @Synchronized fun connectVerified(d: UsbDevice, downstream: DeviceIdentity,
+        profiles: List<AutomaticHardwareDiscoveryEngine.VerifiedSerialProfile>): Boolean {
+        val profile = hardware.passiveIntelligence(d,downstream,profiles)
+        val framing = profile.framing.framing
+        if (framing == null || profile.framing.confidence != IntelligenceConfidence.Verified) {
+            status(profile.framing.limitations.joinToString("; "))
+            return false
+        }
+        connect(d,framing)
+        passiveProfile = profile
+        return true
+    }
+
+    data class IntelligenceObservation(val decoded: AutomaticResponseDecoder.Result,
+        val learned: List<AdaptiveCommandLearningEngine.LearnedCommand>)
+    /** Explicit confirmed exchange, never an automatic transmission. Unknown responses default
+     * to sensitive; caller must establish that the response is safe for ephemeral display.
+     * Learning is limited to explicit usage queries and current owned sessions. */
+    fun executeIntelligenceRequest(expectedIdentity: String, bytes: ByteArray, token: String,
+        usageQuery: Boolean = false, sensitivePayload: Boolean = true,
+        timeoutMillis: Long = 5000, maxRxBytes: Int = 65536,
+        cancelled: () -> Boolean = { false },
+        observed: (IntelligenceObservation) -> Unit): ExchangeResult {
+        val snapshot = synchronized(this) {
+            Triple(generation,ownerScope?.sessionId,
+                if (serialDevice != null) DiscoveryTransport.USB_SERIAL else DiscoveryTransport.BLE_UART)
+        }
+        val payload = bytes.copyOf()
+        try {
+            val result = executeRequest(expectedIdentity,payload,token,timeoutMillis=timeoutMillis,
+                idleMillis=minOf(250L,timeoutMillis),maxRxBytes=maxRxBytes,cancelled=cancelled)
+            val complete = result.txSucceeded && !result.deliveryUncertain &&
+                result.end in setOf(ResponseEnd.IDLE,ResponseEnd.DELIMITER)
+            val decoded = responseDecoder.decode(result.rx,truncated=!complete,sensitivePayload=sensitivePayload)
+            val query = payload.toString(Charsets.US_ASCII).trimEnd('\r','\n')
+            val learned = if (complete && usageQuery && !decoded.rawViewSuppressed &&
+                snapshot.second != null && query in setOf("help","?","custom ?"))
+                adaptiveLearning.learn(result.rx,snapshot.second!!,snapshot.third) else emptyList()
+            if (!cancelled()) synchronized(this) {
+                if (generation == snapshot.first && ownerScope?.sessionId == snapshot.second &&
+                    transportPermitted() && snapshot.second != null)
+                    observed(IntelligenceObservation(decoded,learned))
+            }
+            return result
+        } finally { payload.fill(0) }
+    }
     private var port: UsbSerialPort? = null
     private var serialDevice: UsbDevice? = null
     private var io: SerialInputOutputManager? = null
@@ -161,6 +214,8 @@ class SerialConsoleManager(private val context: Context, private val hardware: U
         framing.validate()
         check(exchange == null) { "Command exchange busy" }
         closeTransport(false)
+        passiveProfile = runCatching { hardware.passiveIntelligence(d) }.getOrNull()
+        status("Serial framing configured by caller; passive descriptors do not verify baud or framing.")
         val driver = UsbSerialProber.getDefaultProber().probeDevice(d) ?: error("Unsupported serial device")
         logger = ownerScope?.logger ?: PersistentLoggingEngine(context.filesDir, WriteGate.identity(d))
         val token = engine.detectUsbSerial(WriteGate.identity(d))
@@ -250,6 +305,11 @@ class SerialConsoleManager(private val context: Context, private val hardware: U
                         if (g !== gatt || token != generation) return
                         if (!hasBlePermission()) { close(); return }
                         try {
+                        if (s == 0) {
+                            val identity = ownerScope?.identity ?: DeviceIdentity.usb(0,0,"BLE device",null,false,java.util.UUID.randomUUID())
+                            passiveProfile = runCatching { passiveDiscovery.inspectBle(identity,g.services) }.getOrNull()
+                            passiveProfile?.let { status("Passive BLE candidates: "+it.transportCandidates.joinToString()+"; "+it.limitations.joinToString("; ")) }
+                        }
                         val svc = g.getService(SerialBleConnectionEngine.SERVICE)
                         val write = svc?.getCharacteristic(SerialBleConnectionEngine.RX)
                         val notify = svc?.getCharacteristic(SerialBleConnectionEngine.TX)
@@ -369,6 +429,7 @@ class SerialConsoleManager(private val context: Context, private val hardware: U
         bleAuthorization.reset()
         generation++
         serialDevice = null
+        passiveProfile = null
         WriteGate.disarm()
         val oldIo = io
         io = null
