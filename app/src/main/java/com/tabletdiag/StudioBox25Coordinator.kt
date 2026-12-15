@@ -270,10 +270,14 @@ class StudioBox25Coordinator(context: Context) : AutoCloseable {
             ): SerialConsoleManager.ExchangeResult {
                 val stop = { cancelled() || !isSessionActive() }
                 check(!stop() && isAuthorized(expectedIdentity))
-                return manager.executeIntelligenceRequest(expectedIdentity, payload, token,
-                    usageQuery=usageQuery, sensitivePayload=sensitivePayload,
-                    timeoutMillis=timeoutMillis, maxRxBytes=maxRxBytes, cancelled=stop) {
-                    if (!stop()) observed(it)
+                try {
+                    return manager.executeIntelligenceRequest(expectedIdentity, payload, token,
+                        usageQuery=usageQuery, sensitivePayload=sensitivePayload,
+                        timeoutMillis=timeoutMillis, maxRxBytes=maxRxBytes, cancelled=stop) {
+                        if (!stop()) observed(it)
+                    }
+                } finally {
+                    if (stop()) revoke()
                 }
             }
 
