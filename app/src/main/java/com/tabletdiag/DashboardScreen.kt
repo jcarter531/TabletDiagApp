@@ -45,6 +45,7 @@ import kotlinx.coroutines.withContext
  var bleTarget by remember { mutableStateOf<String?>(null) }
  var bleArmed by remember { mutableStateOf(false) }
  var serialTarget by remember { mutableStateOf<String?>(null) }
+ var liveState by remember { mutableStateOf(SerialBleConnectionEngine.State.Disconnected) }
  var bits by remember { mutableIntStateOf(8) }
  var stops by remember { mutableIntStateOf(1) }
  var parity by remember { mutableStateOf(SerialBleConnectionEngine.Parity.NONE) }
@@ -102,6 +103,7 @@ import kotlinx.coroutines.withContext
  DisposableEffect(Unit){onDispose{stopScan();serial.close()}}
  LaunchedEffect(Unit){while(true){
    val state=serial.connectionState()
+   liveState=state
    bleArmed=bleTarget?.let{serial.bluetoothArmed(it)}==true && state==SerialBleConnectionEngine.State.UserAuthorized
    if(state==SerialBleConnectionEngine.State.Disconnected){bleTarget=null;serialTarget=null}
    val usbTarget=serialTarget
@@ -438,7 +440,7 @@ private fun CommandDiscoveryWorkspace(hw:UsbHardwareManager,device:android.hardw
             finally { busy=false }
         }
     }) { Text("Save offline catalog for target") }
-    Text("Live discovery is unavailable until a bounded, authorized transport adapter is connected.")
+    Text("Use the live discovery panel above for explicitly confirmed serial queries.")
 }
 
 
@@ -471,7 +473,7 @@ private fun UniversalCommandCenterWorkspace(hw:UsbHardwareManager,device:android
     Text("Universal Command Center",style=MaterialTheme.typography.titleLarge,color=MaterialTheme.colorScheme.primary)
     Text("Target: "+(device?.let { "%04X:%04X".format(it.vendorId,it.productId) } ?: "None"))
     Text(if(armed) "Existing write gate: ARMED" else "Existing write gate: LOCKED")
-    Text("Only policy-approved ADB and Fastboot diagnostics can execute here. Programming remains in existing guarded controls.")
+    Text("This catalog panel executes policy-approved ADB/Fastboot diagnostics. Use the live serial panel above for USB/BLE.")
     OutlinedTextField(query,{query=it.take(256)},label={Text("Search commands")},modifier=Modifier.fillMaxWidth())
     packs.forEach { p -> OutlinedButton(enabled=!busy,onClick={packId=p.id;selected=null}) { Text(p.id) } }
     val catalog=packs.filter { packId.isEmpty() || it.id==packId }.flatMap { it.commands }
@@ -588,7 +590,7 @@ private fun W960ControlCenterWorkspace(hw:UsbHardwareManager,device:android.hard
         Text("Downstream thermostat: unconfirmed")
         Text("USB presence does not establish an open serial port or W960T identity.")
         Text("Existing write gate: "+if(armed) "ARMED" else "LOCKED")
-        Text("Thermostat transmission: unavailable")
+        Text("Live version diagnostic is available in the panel above when serial is connected and armed.")
     } }
     val telemetry=W960Telemetry(target)
     val kinds=W960TelemetryKind.values().toList()
@@ -627,7 +629,7 @@ private fun W960ControlCenterWorkspace(hw:UsbHardwareManager,device:android.hard
             Text(tool.command.easyEnglish)
             Text("Evidence: "+tool.evidence.tier.name)
             Text(tool.evidence.source)
-            Text("Reference only; serial execution is not integrated.")
+            Text("Reference catalog; use the live diagnostic panel above.")
         } }
     }
     if(group==W960ToolGroup.SETPOINT_CONFIG) {
@@ -651,7 +653,7 @@ private fun W960ControlCenterWorkspace(hw:UsbHardwareManager,device:android.hard
     }
     OutlinedCard(Modifier.fillMaxWidth()) { Column(Modifier.padding(12.dp)) {
         Text("Device Response",style=MaterialTheme.typography.titleMedium)
-        Text("No target-bound thermostat response available.")
+        Text("See live diagnostic response above; this reference panel does not capture RX.")
         Text("Existing console output is not attributed to this device without serial session binding.")
     } }
 }
@@ -960,3 +962,115 @@ private fun SessionHistoryWorkspace(coordinator:StudioBox25Coordinator) {
         }) { Text("Approve and choose destination") }})
     }
 }
+
+ 
+@Composable
+private fun LiveSerialWorkspace(mode:String, serial:SerialConsoleManager, hw:UsbHardwareManager,
+    device:android.hardware.usb.UsbDevice?, usbTarget:String?, bleTarget:String?, armed:Boolean,
+    bleArmed:Boolean, state:SerialBleConnectionEngine.State, coordinator:StudioBox25Coordinator) {
+    val scope=rememberCoroutineScope()
+    val usbReady=usbTarget!=null && device!=null && WriteGate.identity(device)==usbTarget &&
+        state==SerialBleConnectionEngine.State.TransportReady && armed && hw.usb.hasPermission(device)
+    val bleReady=mode!="W960T" && bleTarget!=null && bleArmed && state==SerialBleConnectionEngine.State.UserAuthorized
+    val identity=if(usbReady) usbTarget else if(bleReady) bleTarget?.let{BluetoothAuthorization.identity(it)} else null
+    val binding=remember(identity,mode) {
+        identity?.let { CommandTargetBinding("live_serial",it,java.util.UUID.randomUUID(),
+            if(usbReady) DiscoveryTransport.USB_SERIAL else DiscoveryTransport.BLE_UART) }
+    }
+    val current=remember { java.util.concurrent.atomic.AtomicReference<CommandTargetBinding?>(null) }
+    SideEffect { current.set(binding) }
+    val cancel=remember { java.util.concurrent.atomic.AtomicBoolean(false) }
+    DisposableEffect(binding) { onDispose { current.set(null);cancel.set(true) } }
+    var command by remember(mode,binding) { mutableStateOf(if(mode=="W960T") "custom CheckVersion" else "help") }
+    var ending by remember(mode,binding) { mutableStateOf(CommandLineEnding.LF) }
+    var pending by remember(binding) { mutableStateOf<CommandPayloadPreview?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var message by remember(binding) { mutableStateOf("No live response") }
+    var ascii by remember(binding) { mutableStateOf("") }
+    var hex by remember(binding) { mutableStateOf("") }
+    var counts by remember(binding) { mutableStateOf("") }
+    var discovered by remember(binding) { mutableStateOf<List<DiscoveredCommand>>(emptyList()) }
+    var telemetry by remember(binding) { mutableStateOf<W960Telemetry?>(null) }
+    Text("Live "+mode,style=MaterialTheme.typography.titleLarge)
+    Text("Active authorized target: "+(identity ?: "None — connect and arm in USB or BLE"))
+    if(mode=="W960T") {
+        Text("Downstream W960T identity unconfirmed. CP210x is a bridge, not thermostat identification.")
+        Text("Version query available; other diagnostics and telemetry require verified downstream identity.")
+        listOf("custom CheckVersion","custom usbConfigGet","custom readSN","custom CheckSHTC3").forEach { cmd ->
+            OutlinedButton(enabled=!busy && cmd=="custom CheckVersion",onClick={command=cmd}) { Text(cmd) }
+        }
+        W960TelemetryKind.values().forEach { kind ->
+            OutlinedCard(Modifier.fillMaxWidth()) { Column(Modifier.padding(8.dp)) {
+                Text(kind.name)
+                Text(telemetry?.reading(kind)?.let{it.value.toString()+" "+it.unit.name} ?: "— Awaiting verified data")
+            } }
+        }
+        Text("Setpoint/configuration writes remain blocked.")
+    } else {
+        if(mode=="Discovery") listOf("help","?","custom ?").forEach { cmd ->
+            OutlinedButton(enabled=!busy,onClick={command=cmd}) { Text(cmd) }
+        } else OutlinedTextField(command,{command=it.take(4096)},enabled=!busy,label={Text("Exact command")})
+        Row { CommandLineEnding.values().forEach { e ->
+            TextButton(enabled=!busy,onClick={ending=e}) { Text(if(e==ending) "["+e.name+"]" else e.name) }
+        } }
+    }
+    val preview=runCatching { CommandPayloadPreview.fromAscii(command,if(mode=="W960T") CommandLineEnding.LF else ending) }.getOrNull()
+    Text("TX HEX: "+(preview?.hex ?: "Invalid input"))
+    Button(enabled=!busy && binding!=null && preview!=null,onClick={pending=preview}) { Text("Review and confirm live query") }
+    pending?.let { payload ->
+        AlertDialog(onDismissRequest={pending=null},title={Text("Confirm exact serial transmission")},
+            text={Text("Target: "+identity+"\nASCII: "+payload.ascii+"\nHEX: "+payload.hex+"\nDevice effects may be unknown.")},
+            dismissButton={TextButton(onClick={pending=null}){Text("Cancel")}},
+            confirmButton={Button(onClick={
+                pending=null
+                val target=binding ?: return@Button
+                val syntax=payload.ascii.removeSuffix(payload.lineEnding.ascii)
+                val token=Confirmation.issue(target.authorizationIdentity,PayloadAction.serial(payload.bytes()))
+                val d=device
+                cancel.set(false);busy=true;ascii="";hex="";counts="";discovered=emptyList();telemetry=null
+                scope.launch {
+                    try {
+                        val stop={cancel.get() || current.get()!=target}
+                        val result=withContext(Dispatchers.IO) {
+                            check(!stop())
+                            val c=DiscoveredCommand(syntax,effect=if(mode=="Command Center") CommandEffect.UNKNOWN else CommandEffect.READ,transport=target.transport)
+                            when(mode) {
+                                "Discovery" -> {
+                                    val result=coordinator.commandDiscovery.probeSerial(serial,target,{current.get()},
+                                        listOf(CommandDiscoveryEngine.SerialProbe(c,token)),payload.lineEnding,cancelled=stop).singleOrNull()
+                                    val e=result?.exchange ?: error("No eligible probe")
+                                    val raw=e.rx
+                                    val a=raw.toString(Charsets.US_ASCII)
+                                    val h=coordinator.commandCenter.hex(raw)
+                                    LivePanelResult(a,h,"TX "+e.txBytes+" / RX "+e.rxBytes+" bytes; TX success="+e.txSucceeded,e.end.name,result.commands,null)
+                                }
+                                "W960T" -> {
+                                    val candidate=W960Target(target,d?.vendorId,d?.productId,W960TargetState.DOWNSTREAM_CANDIDATE)
+                                    val live=coordinator.thermostat.executeDiagnostic(serial,candidate,syntax,{current.get()},token,cancelled=stop)
+                                    val e=live.result
+                                    LivePanelResult(e.ascii,e.hex,"TX "+e.transmittedByteCount+" / RX "+e.receivedByteCount+" bytes; TX success="+e.txSucceeded,e.response.state.name,emptyList(),live.telemetry)
+                                }
+                                else -> {
+                                    val e=coordinator.commandCenter.executeSerial(serial,CommandExecutionRequest(target,c,payload),{current.get()},token,cancelled=stop)
+                                    LivePanelResult(e.ascii,e.hex,"TX "+e.transmittedByteCount+" / RX "+e.receivedByteCount+" bytes; TX success="+e.txSucceeded,e.response.state.name,emptyList(),null)
+                                }
+                            }
+                        }
+                        if(current.get()==target) { ascii=result.ascii;hex=result.hex;counts=result.counts;message=result.status;discovered=result.commands;telemetry=result.telemetry }
+                    } catch(e:kotlinx.coroutines.CancellationException) { cancel.set(true);throw e }
+                    catch(e:Exception) { message="Live execution failed: "+e.javaClass.simpleName }
+                    finally { busy=false }
+                }
+            }) { Text("Transmit confirmed bytes") }})
+    }
+    OutlinedButton(enabled=busy,onClick={cancel.set(true)}) { Text("Cancel live request") }
+    Text(message);Text(counts)
+    Text("ASCII RX");Text(ascii.ifEmpty{"No captured bytes"},fontFamily=FontFamily.Monospace)
+    Text("HEX RX");Text(hex.ifEmpty{"No captured bytes"},fontFamily=FontFamily.Monospace)
+    discovered.groupBy{it.groupPath.joinToString(" / ").ifBlank{"General"}}.forEach { (group,commands) ->
+        Text(group,style=MaterialTheme.typography.titleMedium)
+        commands.forEach { c -> Text(c.syntax+" — effect unknown");c.parameters.forEach{p->Text(p.name+" "+p.originalSignature)} }
+    }
+}
+private data class LivePanelResult(val ascii:String,val hex:String,val counts:String,val status:String,
+    val commands:List<DiscoveredCommand>,val telemetry:W960Telemetry?)
