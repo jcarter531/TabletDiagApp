@@ -43,8 +43,15 @@ jobs:
               root / 'app/src/main/java/com/tabletdiag/W960ThermostatModels.kt',
               root / 'app/src/main/java/com/tabletdiag/W960ThermostatEngine.kt',
               root / 'app/src/test/java/com/tabletdiag/W960ThermostatTest.kt',
+              root / 'app/src/main/java/com/tabletdiag/MemoryExplorerModels.kt',
+              root / 'app/src/main/java/com/tabletdiag/FirmwareAnalyzerEngine.kt',
+              root / 'app/src/main/java/com/tabletdiag/DumpStorageManager.kt',
+              root / 'app/src/main/java/com/tabletdiag/MemoryExplorerEngine.kt',
+              root / 'app/src/test/java/com/tabletdiag/MemoryExplorerTest.kt',
+              root / 'app/src/test/java/com/tabletdiag/DumpStorageAndVerificationTest.kt',
           ]
           saved = {p: p.read_bytes() for p in protected} if os.environ['GITHUB_REF_NAME'] == '2.5-beta' else {}
+          assert len(protected) == len(set(protected)) == 26
           with tempfile.TemporaryDirectory() as temp:
               stage = pathlib.Path(temp)
               with zipfile.ZipFile(archive) as z:
@@ -62,15 +69,18 @@ jobs:
                       continue
                   target = root / item.name
                   if item.is_dir():
-                      shutil.copytree(item, target, dirs_exist_ok=True)
+                      def ignore_protected(directory, names):
+                          relative = pathlib.Path(directory).relative_to(source)
+                          return [name for name in names if root / relative / name in saved]
+                      shutil.copytree(item, target, dirs_exist_ok=True, ignore=ignore_protected)
                   else:
                       shutil.copy2(item, target)
               assert (root / 'app/src/main/assets/studiobox/workspaces.json').is_file()
               assert (root / 'app/src/test/java/com/tabletdiag/Phase4AssetsTest.kt').is_file()
           for p, data in saved.items():
               p.parent.mkdir(parents=True, exist_ok=True)
-              p.write_bytes(data)
-              assert p.read_bytes() == data
+              assert p.read_bytes() == data, f'Protected overlay changed: {p}'
+          print(f'Protected overlays preserved byte-for-byte: {len(saved)}')
           archive.unlink()
           PY
       - uses: actions/setup-java@v4
@@ -120,7 +130,7 @@ jobs:
           roots=[ET.parse(p).getroot() for p in glob.glob('app/build/test-results/testDebugUnitTest/TEST-*.xml')]
           assert roots, 'No JUnit XML results'
           counts={k:sum(int(r.get(k,0)) for r in roots) for k in ('tests','failures','errors','skipped')}
-          assert counts['tests']==(176 if os.environ['GITHUB_REF_NAME']=='2.5-beta' else 25) and all(counts[k]==0 for k in ('failures','errors','skipped')), counts
+          assert counts['tests']==(236 if os.environ['GITHUB_REF_NAME']=='2.5-beta' else 25) and all(counts[k]==0 for k in ('failures','errors','skipped')), counts
           print('JUNIT:',counts,'passed=',counts['tests']-counts['failures']-counts['errors']-counts['skipped'])
           PY
       - name: Upload JUnit XML
