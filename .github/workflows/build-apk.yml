@@ -56,9 +56,13 @@ jobs:
               root / 'app/src/test/java/com/tabletdiag/SessionExportSecurityTest.kt',
               root / 'app/src/main/java/com/tabletdiag/StudioBox25Coordinator.kt',
               root / 'app/src/test/java/com/tabletdiag/FinalSystemRegressionTest.kt',
+              root / 'app/src/main/java/com/tabletdiag/SerialConsoleManager.kt',
+              root / 'app/src/main/AndroidManifest.xml',
+              root / 'app/src/main/java/com/tabletdiag/MainActivity.kt',
+              root / 'app/build.gradle.kts',
           ]
           saved = {p: p.read_bytes() for p in protected} if os.environ['GITHUB_REF_NAME'] == '2.5-beta' else {}
-          assert len(protected) == len(set(protected)) == 33
+          assert len(protected) == len(set(protected)) == 37
           with tempfile.TemporaryDirectory() as temp:
               stage = pathlib.Path(temp)
               with zipfile.ZipFile(archive) as z:
