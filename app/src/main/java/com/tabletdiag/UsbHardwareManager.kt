@@ -49,6 +49,43 @@ class UsbHardwareManager(private val context: Context, private val changed: () -
  }
  init { val f = IntentFilter(action).apply { addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED); addAction(UsbManager.ACTION_USB_DEVICE_DETACHED) }; if(Build.VERSION.SDK_INT >= 33) context.registerReceiver(receiver,f,Context.RECEIVER_NOT_EXPORTED) else context.registerReceiver(receiver,f) }
  fun devices() = usb.deviceList.values.sortedBy { it.deviceName }
+
+ enum class InterfaceCapability { USB_SERIAL_BRIDGE, ADB, FASTBOOT, MASS_STORAGE, UNKNOWN }
+ data class InterfaceCapabilities(val interfaceId:Int, val alternateSetting:Int, val capabilities:Set<InterfaceCapability>)
+ /** Descriptor-based candidates only; permission, transport handshake and authorization remain separate. */
+ fun interfaceCapabilities(d:UsbDevice):List<InterfaceCapabilities> {
+  val cp210x=d.vendorId==0x10c4 && d.productId==0xea60
+  val serialDriver=runCatching { com.hoho.android.usbserial.driver.UsbSerialProber.getDefaultProber().probeDevice(d) != null }.getOrDefault(false)
+  return (0 until d.interfaceCount).map { index ->
+   val a=d.getInterface(index)
+   val endpoints=(0 until a.endpointCount).map { a.getEndpoint(it) }
+   val bulkIn=endpoints.any { it.type==UsbConstants.USB_ENDPOINT_XFER_BULK && it.direction==UsbConstants.USB_DIR_IN }
+   val bulkOut=endpoints.any { it.type==UsbConstants.USB_ENDPOINT_XFER_BULK && it.direction==UsbConstants.USB_DIR_OUT }
+   val bulkPair=bulkIn && bulkOut
+   val caps=mutableSetOf<InterfaceCapability>()
+   if(bulkPair) {
+    if(cp210x || (serialDriver && (a.interfaceClass==UsbConstants.USB_CLASS_CDC_DATA ||
+      (a.interfaceClass==UsbConstants.USB_CLASS_VENDOR_SPEC && a.interfaceSubclass==0 && a.interfaceProtocol==0))))
+     caps.add(InterfaceCapability.USB_SERIAL_BRIDGE)
+    if(!cp210x && a.interfaceClass==255 && a.interfaceSubclass==66) {
+     when(a.interfaceProtocol) {
+      1 -> caps.add(InterfaceCapability.ADB)
+      3 -> caps.add(InterfaceCapability.FASTBOOT)
+     }
+    }
+    if(!cp210x && a.interfaceClass==UsbConstants.USB_CLASS_MASS_STORAGE && a.interfaceSubclass==6 && a.interfaceProtocol==0x50)
+     caps.add(InterfaceCapability.MASS_STORAGE)
+   }
+   if(caps.isEmpty()) caps.add(InterfaceCapability.UNKNOWN)
+   InterfaceCapabilities(a.id,a.alternateSetting,caps.toSet())
+  }
+ }
+ fun capabilities(d:UsbDevice):Set<InterfaceCapability> = interfaceCapabilities(d).flatMap { it.capabilities }.toSet().ifEmpty { setOf(InterfaceCapability.UNKNOWN) }
+ fun supportsAdb(d:UsbDevice):Boolean = InterfaceCapability.ADB in capabilities(d)
+ fun supportsFastboot(d:UsbDevice):Boolean = InterfaceCapability.FASTBOOT in capabilities(d)
+ fun supportsSerial(d:UsbDevice):Boolean = InterfaceCapability.USB_SERIAL_BRIDGE in capabilities(d)
+ fun supportsMassStorage(d:UsbDevice):Boolean = InterfaceCapability.MASS_STORAGE in capabilities(d)
+
  fun request(d: UsbDevice) { journal(d).operation("USB permission requested"); usb.requestPermission(d,PendingIntent.getBroadcast(context,d.deviceId,Intent(action).setPackage(context.packageName),PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)) }
  fun open(d: UsbDevice): UsbDeviceConnection {
   val j=journal(d); j.operation("USB open requested")
