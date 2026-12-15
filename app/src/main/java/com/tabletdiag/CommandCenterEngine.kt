@@ -58,6 +58,76 @@ class CommandCenterEngine {
         return ByteArray(clean.length/2) { clean.substring(it*2,it*2+2).toInt(16).toByte() }
     }
     private val running=AtomicBoolean(false)
+    /** Ephemeral display result. Do not persist raw RX or include it in standard exports. */
+    class SerialCommandResult(val response: CommandDeviceResponse,
+        val transmittedByteCount: Int, val txSucceeded: Boolean,
+        val deliveryUncertain: Boolean, val end: SerialConsoleManager.ResponseEnd?,
+        bytes: ByteArray) {
+        private val captured = bytes.copyOf()
+        val receivedByteCount: Int get() = captured.size
+        fun rxBytes(): ByteArray = captured.copyOf()
+        val ascii: String get() = buildString {
+            for (b in captured) {
+                val n=b.toInt() and 255
+                when {
+                    n==10 || n==13 || n==9 || n in 32..126 -> append(n.toChar())
+                    else -> append('.')
+                }
+            }
+        }
+        val hex: String get() = captured.joinToString(" ") { "%02X".format(Locale.ROOT,it.toInt() and 255) }
+    }
+    /** Caller supplies an explicit, single-use confirmation for the exact preview bytes.
+     * The shared manager enforces the real transport gates; no token is minted here. */
+    fun executeSerial(manager: SerialConsoleManager, request: CommandExecutionRequest,
+        currentBinding: () -> CommandTargetBinding?, confirmationToken: String,
+        timeoutMillis: Long = 5000, idleMillis: Long = 250, delimiter: ByteArray? = null,
+        maxRxBytes: Int = 65536, cancelled: () -> Boolean = { false }): SerialCommandResult {
+        require(request.target.transport in setOf(DiscoveryTransport.USB_SERIAL,DiscoveryTransport.BLE_UART))
+        require(timeoutMillis in 1..60000 && idleMillis in 1..timeoutMillis && maxRxBytes in 1..65536)
+        require(delimiter == null || delimiter.size in 1..256)
+        check(running.compareAndSet(false,true)) { "Command already running" }
+        val start=Instant.now()
+        var exchange: SerialConsoleManager.ExchangeResult?=null
+        var state=CommandResponseState.FAILED
+        try {
+            val target=request.target
+            if(cancelled()) state=CommandResponseState.CANCELLED
+            else if(currentBinding()!=target) state=CommandResponseState.DISCONNECTED
+            else {
+                val payload=request.preview.bytes()
+                try {
+                    val result=manager.executeRequest(target.authorizationIdentity,payload,confirmationToken,
+                        timeoutMillis=timeoutMillis,idleMillis=idleMillis,delimiter=delimiter,
+                        maxRxBytes=maxRxBytes,cancelled={cancelled() || currentBinding()!=target})
+                    exchange=result
+                    state=when {
+                        currentBinding()!=target -> CommandResponseState.DISCONNECTED
+                        result.end==SerialConsoleManager.ResponseEnd.DISCONNECTED -> CommandResponseState.DISCONNECTED
+                        result.end==SerialConsoleManager.ResponseEnd.CANCELLED -> CommandResponseState.CANCELLED
+                        result.end==SerialConsoleManager.ResponseEnd.TIMEOUT -> CommandResponseState.TIMED_OUT
+                        !result.txSucceeded -> CommandResponseState.FAILED
+                        result.end==SerialConsoleManager.ResponseEnd.IDLE ||
+                            result.end==SerialConsoleManager.ResponseEnd.DELIMITER -> CommandResponseState.COMPLETED
+                        else -> CommandResponseState.FAILED
+                    }
+                } finally { payload.fill(0) }
+            }
+        } catch(_:SecurityException) {
+            state=CommandResponseState.AUTHORIZATION_DENIED
+        } catch(_:Exception) {
+            state=if(cancelled()) CommandResponseState.CANCELLED else CommandResponseState.FAILED
+        } finally { running.set(false) }
+        val observed=exchange?.rx ?: ByteArray(0)
+        val digest=if(observed.isEmpty()) null else java.security.MessageDigest.getInstance("SHA-256")
+            .digest(observed).joinToString("") { "%02x".format(Locale.ROOT,it.toInt() and 255) }
+        val tx=exchange?.txBytes ?: 0
+        val response=CommandDeviceResponse(request.requestId,request.target,start,maxOf(start,Instant.now()),
+            state,observed.size,digest,"Serial command: "+state.name+"; confirmed TX="+tx+
+                "; captured RX="+observed.size,exchange?.end==SerialConsoleManager.ResponseEnd.LIMIT)
+        return SerialCommandResult(response,tx,exchange?.txSucceeded==true,
+            exchange?.deliveryUncertain==true,exchange?.end,observed)
+    }
     /** Only existing policy-approved USB diagnostics are enabled here.
      * Existing bulk transport logs actual wire bytes, including sensitive-packet redaction.
      * No generic write, serial, BLE or programming path is introduced. */
