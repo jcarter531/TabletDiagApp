@@ -59,7 +59,7 @@ class LiveCommandExecutionTest {
     @Test(expected=IllegalArgumentException::class) fun unknownDiagnosticBlocked(){thermostat.prepareDiagnostic(confirmed(),"custom setTemperature")}
     // Structural checks complement JVM fixtures; these do not execute Android hardware APIs.
     @Test fun permissionSource(){val s=source("SerialConsoleManager");assertFalse(s.contains("@SuppressLint(\"MissingPermission\")"));assertTrue(s.contains("ContextCompat.checkSelfPermission"));assertTrue(s.contains("SecurityException"))}
-    @Test fun confirmationSource(){val s=source("SerialConsoleManager");assertTrue(s.contains("Confirmation.consume"));assertTrue(s.contains("WriteGate.checkDevice"));assertTrue(s.contains("bleAuthorization.withAuthorized"))}
+    @Test fun confirmationSource(){val s=source("SerialConsoleManager");val core=source("GuardedSerialTransportCore");assertTrue(s.contains("guardedCore.exchangeUsb"));assertTrue(s.contains("guardedCore.enqueueBle"));assertTrue(core.contains("Confirmation.consume"));assertTrue(core.contains("WriteGate.allowed"));assertTrue(core.contains("bluetooth.withAuthorized"))}
     @Test fun discoveryAllowlistSource(){val s=source("CommandDiscoveryEngine");assertTrue(s.contains("c.effect != CommandEffect.READ"));assertTrue(s.contains("probe.confirmationToken"));assertTrue(s.contains("manager.executeRequest"))}
     @Test fun cp210xClassificationSource(){val s=source("UsbHardwareManager");assertTrue(s.contains("0x10c4",true));assertTrue(s.contains("0xea60",true));assertTrue(s.indexOf("dedicatedBridge ->") in 0 until s.indexOf("InterfaceCapability.ADB",s.indexOf("dedicatedBridge ->")))}
 }
