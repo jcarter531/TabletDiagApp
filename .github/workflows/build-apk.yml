@@ -22,7 +22,7 @@ jobs:
           import os, pathlib, shutil, tempfile, zipfile, stat
           root = pathlib.Path.cwd()
           archive = root / 'StudioBox-Android-2.4-Beta-Source.zip'
-          protected = [root / 'app/src/main/java/com/tabletdiag/PersistentLoggingEngine.kt', root / 'app/src/test/java/com/tabletdiag/PersistentLoggingEngineTest.kt', root / 'app/src/main/java/com/tabletdiag/UsbBulkTransport.kt', root / 'app/src/main/java/com/tabletdiag/UsbHardwareManager.kt', root / 'app/src/test/java/com/tabletdiag/UsbLoggingIntegrationTest.kt']
+          protected = [root / 'app/src/main/java/com/tabletdiag/PersistentLoggingEngine.kt', root / 'app/src/test/java/com/tabletdiag/PersistentLoggingEngineTest.kt', root / 'app/src/main/java/com/tabletdiag/UsbBulkTransport.kt', root / 'app/src/main/java/com/tabletdiag/UsbHardwareManager.kt', root / 'app/src/test/java/com/tabletdiag/UsbLoggingIntegrationTest.kt', root / 'app/src/main/java/com/tabletdiag/NativeBinaryRunner.kt', root / 'app/src/main/java/com/tabletdiag/RootHardwareManager.kt', root / 'app/src/test/java/com/tabletdiag/NativeAndRootLoggingIntegrationTest.kt']
           saved = {p: p.read_bytes() for p in protected} if os.environ['GITHUB_REF_NAME'] == '2.5-beta' else {}
           with tempfile.TemporaryDirectory() as temp:
               stage = pathlib.Path(temp)
@@ -99,7 +99,7 @@ jobs:
           roots=[ET.parse(p).getroot() for p in glob.glob('app/build/test-results/testDebugUnitTest/TEST-*.xml')]
           assert roots, 'No JUnit XML results'
           counts={k:sum(int(r.get(k,0)) for r in roots) for k in ('tests','failures','errors','skipped')}
-          assert counts['tests']==(41 if os.environ['GITHUB_REF_NAME']=='2.5-beta' else 25) and all(counts[k]==0 for k in ('failures','errors','skipped')), counts
+          assert counts['tests']==(51 if os.environ['GITHUB_REF_NAME']=='2.5-beta' else 25) and all(counts[k]==0 for k in ('failures','errors','skipped')), counts
           print('JUNIT:',counts,'passed=',counts['tests']-counts['failures']-counts['errors']-counts['skipped'])
           PY
       - name: Upload JUnit XML
