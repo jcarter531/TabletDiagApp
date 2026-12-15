@@ -86,7 +86,7 @@ import kotlinx.coroutines.withContext
  Row(Modifier.fillMaxWidth().padding(12.dp),horizontalArrangement=Arrangement.SpaceBetween) { Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){OutlinedButton(enabled=back.isNotEmpty(),onClick={goBack()}){Text("‹ Back")};OutlinedButton(enabled=forward.isNotEmpty(),onClick={goForward()}){Text("Forward ›")};OutlinedButton(onClick={navigate("Dashboard")}){Text("Home")}}; Surface(color=MaterialTheme.colorScheme.secondaryContainer,shape=MaterialTheme.shapes.small){Text(when(rooted){true->"ROOTED";false->"UNROOTED (USB HOST)";null->"CHECKING ROOT"},Modifier.padding(8.dp))} }
  Row(Modifier.fillMaxWidth().padding(horizontal=12.dp).border(1.dp,MaterialTheme.colorScheme.outline,MaterialTheme.shapes.small).padding(10.dp),horizontalArrangement=Arrangement.SpaceBetween){Text(if(armed) "USER-ARMED WRITE MODE • ACTIVE" else "USER-ARMED WRITE MODE • LOCKED",color=MaterialTheme.colorScheme.primary);Text(device?.let{ "%04X:%04X".format(it.vendorId,it.productId)} ?: "No target selected");OutlinedButton(enabled=device!=null,onClick={if(armed){WriteGate.disarm();armed=false}else armDialog=true}){Text(if(armed) "Disarm" else "Arm target")}}
  Row(Modifier.weight(1f).fillMaxWidth().background(MaterialTheme.colorScheme.background).padding(12.dp),horizontalArrangement=Arrangement.spacedBy(12.dp)) {
- Column(Modifier.width(184.dp).border(1.dp,MaterialTheme.colorScheme.outline,MaterialTheme.shapes.medium).padding(10.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(8.dp)){StudioBoxEmblem(Modifier.fillMaxWidth().height(112.dp)); Text("StudioBox 2.5 Beta",color=MaterialTheme.colorScheme.primary,style=MaterialTheme.typography.titleLarge); listOf("Dashboard","USB","BLE","Files","Tools","Root","Export","Reports","Workspace","Discovery","Command Center","W960T","Memory Explorer","Settings").forEach { name -> FilledTonalButton(onClick={navigate(name)}, modifier=Modifier.fillMaxWidth().heightIn(min=48.dp), colors=ButtonDefaults.filledTonalButtonColors(containerColor=if(page==name) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant)){Text(name)} };  OutlinedButton(onClick={task{serial.close()};setStatus("Disconnected")}){Text("Close")} }
+ Column(Modifier.width(184.dp).border(1.dp,MaterialTheme.colorScheme.outline,MaterialTheme.shapes.medium).padding(10.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(8.dp)){StudioBoxEmblem(Modifier.fillMaxWidth().height(112.dp)); Text("StudioBox 2.5 Beta",color=MaterialTheme.colorScheme.primary,style=MaterialTheme.typography.titleLarge); listOf("Dashboard","USB","BLE","Files","Tools","Root","Export","Reports","Workspace","Discovery","Command Center","W960T","Memory Explorer","Session History","Settings").forEach { name -> FilledTonalButton(onClick={navigate(name)}, modifier=Modifier.fillMaxWidth().heightIn(min=48.dp), colors=ButtonDefaults.filledTonalButtonColors(containerColor=if(page==name) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant)){Text(name)} };  OutlinedButton(onClick={task{serial.close()};setStatus("Disconnected")}){Text("Close")} }
  Column(Modifier.weight(1f).fillMaxHeight().verticalScroll(scrolls.getOrPut(page){ScrollState(0)}),verticalArrangement=Arrangement.spacedBy(8.dp)) { Text(if(page=="USB") (if(device==null) "Select a USB device" else deviceKind(device)) else status,color=MaterialTheme.colorScheme.primary); when(page){
   "Dashboard" -> {
     Text("Dashboard",style=MaterialTheme.typography.headlineLarge)
@@ -108,6 +108,7 @@ import kotlinx.coroutines.withContext
   "Command Center" -> { UniversalCommandCenterWorkspace(hw,device,revision,armed) }
   "W960T" -> { W960ControlCenterWorkspace(hw,device,revision,armed) }
   "Memory Explorer" -> { FlashMemoryExplorerWorkspace(hw,device,revision) }
+  "Session History" -> { SessionHistoryWorkspace() }
   "Workspace" -> {Text("Local workspace");Text(context.filesDir.absolutePath);Text("Available bytes: "+context.filesDir.usableSpace)}
   "Settings" -> {Text("Safety settings");Text(if(armed) "USB writes armed" else "Physical writes locked")
  OutlinedTextField(controlSpec,{controlSpec=it},label={Text("USB control: type request value index (hex)")})
@@ -693,5 +694,158 @@ private fun FlashMemoryExplorerWorkspace(hw:UsbHardwareManager,device:android.ha
                 Text("%016X  ".format(row.offset)+row.hex.padEnd(23)+"  "+row.ascii,fontFamily=FontFamily.Monospace)
             }
         }
+    }
+}
+
+@Composable
+private fun SessionHistoryWorkspace() {
+    val context=LocalContext.current
+    val history=remember(context) { SessionHistoryEngine(context.noBackupFilesDir) }
+    val exporter=remember(history) { SessionExportManager(history) }
+    val scope=rememberCoroutineScope()
+    var profiles by remember { mutableStateOf<List<HistoryDeviceProfile>>(emptyList()) }
+    var sessions by remember { mutableStateOf<List<HistorySessionEntry>>(emptyList()) }
+    var folder by remember { mutableStateOf<String?>(null) }
+    var selected by remember { mutableStateOf<Set<HistorySessionRef>>(emptySet()) }
+    var query by remember { mutableStateOf("") }
+    var hits by remember { mutableStateOf<List<HistorySearchHit>>(emptyList()) }
+    var dumps by remember { mutableStateOf<List<HistoryDumpSummary>>(emptyList()) }
+    var format by remember { mutableStateOf(HistoryExportFormat.ZIP) }
+    var kinds by remember { mutableStateOf(setOf(HistoryLogKind.COMPLETE_SESSION,HistoryLogKind.ERRORS)) }
+    var preview by remember { mutableStateOf<SessionExportManager.Prepared?>(null) }
+    var pendingSave by remember { mutableStateOf<SessionExportManager.Prepared?>(null) }
+    var saved by remember { mutableStateOf<Pair<SessionExportManager.Prepared,android.net.Uri>?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var message by remember { mutableStateOf("Read-only local history") }
+    fun work(block:suspend ()->Unit) {
+        if(busy) return
+        busy=true
+        scope.launch {
+            try { block() }
+            catch(e:kotlinx.coroutines.CancellationException) { throw e }
+            catch(e:Exception) { message="History operation failed: "+e.javaClass.simpleName }
+            finally { busy=false }
+        }
+    }
+    fun reload() {
+        work {
+            val snapshot=withContext(Dispatchers.IO) { history.profiles() to history.sessions() }
+            profiles=snapshot.first; sessions=snapshot.second
+            selected=selected.intersect(sessions.map { it.ref }.toSet())
+            hits=emptyList(); dumps=emptyList(); preview=null
+            message="History refreshed"
+        }
+    }
+    val picker=rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val p=pendingSave
+        pendingSave=null
+        val uri=result.data?.data
+        if(result.resultCode==android.app.Activity.RESULT_OK && p!=null && uri!=null) {
+            work {
+                withContext(Dispatchers.IO) { exporter.saveToSaf(context,p,p.preview.previewId,uri) }
+                saved=p to uri
+                message="Approved sanitized snapshot saved"
+            }
+        } else message="Export cancelled"
+    }
+    LaunchedEffect(Unit) { reload() }
+    Text("Session History, Profiles & Export",style=MaterialTheme.typography.headlineMedium)
+    Text("Read-only history. Export never arms hardware or authorizes device writes.")
+    Text(message)
+    OutlinedButton(enabled=!busy && pendingSave==null,onClick={reload()}) { Text("Refresh history") }
+    Text("Device profiles",style=MaterialTheme.typography.titleLarge)
+    OutlinedButton(enabled=!busy,onClick={folder=null;hits=emptyList();dumps=emptyList()}) { Text("All devices") }
+    profiles.forEach { p ->
+        OutlinedCard(Modifier.fillMaxWidth()) { Column(Modifier.padding(12.dp)) {
+            Text(p.deviceFolder+" · "+p.kind.name)
+            Text("Model: "+(p.model ?: "Unknown")+" · Firmware: "+(p.firmwareVersion ?: "Unknown"))
+            Text("VID/PID: "+(p.vendorId?.let { "%04X".format(it) } ?: "?")+":"+(p.productId?.let { "%04X".format(it) } ?: "?"))
+            Text("First seen: "+(p.firstDetectedUtc?.toString() ?: "Unknown")+" · Last seen: "+(p.lastConnectedUtc?.toString() ?: "Unknown"))
+            OutlinedButton(enabled=!busy,onClick={folder=p.deviceFolder;hits=emptyList();dumps=emptyList()}) { Text("Browse sessions") }
+        } }
+    }
+    Text("Sessions — "+(folder ?: "All devices"),style=MaterialTheme.typography.titleLarge)
+    val visible=sessions.filter { folder==null || it.ref.deviceFolder==folder }
+    if(visible.isEmpty()) Text("No sessions found")
+    visible.groupBy { it.startedUtc?.toString()?.take(10) ?: "Undated legacy sessions" }.forEach { (day,items) ->
+        Text(day,style=MaterialTheme.typography.titleMedium)
+        items.forEach { s ->
+            OutlinedCard(Modifier.fillMaxWidth()) { Column(Modifier.padding(12.dp)) {
+                Row {
+                    Checkbox(checked=s.ref in selected,enabled=!busy && pendingSave==null,onCheckedChange={ checked ->
+                        if(!checked) selected=selected-s.ref
+                        else if(selected.size<100) selected=selected+s.ref
+                        else message="Select at most 100 sessions"
+                    })
+                    Column { Text(s.ref.deviceFolder+" · "+s.ref.sessionId);Text(s.startedUtc?.toString() ?: "Unknown start") }
+                }
+                Text(s.layout.name+" · "+s.logs.joinToString { it.name }+" · Dumps: "+(s.dumpCount ?: 0))
+                OutlinedButton(enabled=!busy,onClick={work {
+                    dumps=withContext(Dispatchers.IO) { history.dumps(s.ref) }
+                    message="Loaded "+dumps.size+" dump manifests for "+s.ref.sessionId
+                }}) { Text("View dump manifests") }
+            } }
+        }
+    }
+    Text("Dump manifests",style=MaterialTheme.typography.titleLarge)
+    if(dumps.isEmpty()) Text("No manifests loaded")
+    dumps.forEach { d ->
+        OutlinedCard(Modifier.fillMaxWidth()) { Column(Modifier.padding(12.dp)) {
+            Text(d.dumpId.toString()+" · "+d.kind.name+" · "+d.source.name)
+            Text(d.status.name+" · Recorded verification: "+d.recordedVerification.name)
+            Text("Offset: "+d.offset+" · Bytes: "+d.actualBytes+"/"+d.requestedBytes)
+            Text("Capture SHA-256: "+(d.captureSha256 ?: "Unavailable"),fontFamily=FontFamily.Monospace)
+            Text("Readback SHA-256: "+(d.readbackSha256 ?: "Unavailable"),fontFamily=FontFamily.Monospace)
+        } }
+    }
+    Text("Full-text log search",style=MaterialTheme.typography.titleLarge)
+    OutlinedTextField(query,{query=it.filterNot { c->c.isISOControl() }.take(512)},label={Text("Search original local logs")},modifier=Modifier.fillMaxWidth(),singleLine=true)
+    Button(enabled=!busy && query.isNotBlank(),onClick={val q=query;val f=folder;work {
+        hits=withContext(Dispatchers.IO) { history.search(HistorySearchQuery(text=q,deviceFolder=f)) }
+        message="Found "+hits.size+" matches (bounded search; snippets sanitized)"
+    }}) { Text("Search logs") }
+    hits.forEach { h ->
+        Text(h.session.deviceFolder+" · "+h.session.sessionId+" · "+h.logKind.name+" #"+h.lineNumber)
+        Text(h.sanitizedText,fontFamily=FontFamily.Monospace)
+    }
+    Text("Sanitized export",style=MaterialTheme.typography.titleLarge)
+    Text("Selected sessions: "+selected.size+" (including other device filters)")
+    OutlinedButton(enabled=!busy && pendingSave==null,onClick={selected=emptySet()}) { Text("Clear selection") }
+    HistoryExportFormat.values().forEach { f ->
+        Row { RadioButton(selected=format==f,enabled=!busy && pendingSave==null,onClick={format=f});Text(f.name) }
+    }
+    listOf(HistoryLogKind.COMPLETE_SESSION,HistoryLogKind.OPERATIONS,HistoryLogKind.ERRORS).forEach { k ->
+        Row { Checkbox(checked=k in kinds,enabled=!busy && pendingSave==null,onCheckedChange={kinds=if(it) kinds+k else kinds-k});Text(k.name) }
+    }
+    Text("Includes sanitized profile/session summaries and dump manifests. Raw binaries and free-form payloads are excluded.")
+    Button(enabled=!busy && pendingSave==null && selected.isNotEmpty(),onClick={
+        val options=HistoryExportOptions(selected.toSet(),format,logKinds=kinds.toSet())
+        work { preview=withContext(Dispatchers.IO) { exporter.prepare(options) } }
+    }) { Text("Prepare export preview") }
+    saved?.let { (p,uri) ->
+        OutlinedButton(enabled=!busy && pendingSave==null,onClick={work {
+            val intent=withContext(Dispatchers.IO) { exporter.shareSavedDocument(context,p,p.preview.previewId,uri) }
+            context.startActivity(intent)
+        }}) { Text("Share previously approved saved export") }
+    }
+    preview?.let { p ->
+        AlertDialog(onDismissRequest={preview=null},title={Text("Review exact export snapshot")},text={
+            Column(Modifier.heightIn(max=420.dp).verticalScroll(rememberScrollState())) {
+                Text(p.preview.state.name+" · "+p.preview.entries.size+" entries · "+p.preview.totalBytes+" staged bytes")
+                p.preview.entries.forEach { e ->
+                    Text(e.archiveName+" · "+e.byteCount+" bytes")
+                    Text(e.sha256,fontFamily=FontFamily.Monospace)
+                }
+                p.preview.exclusions.forEach { Text("Excluded: "+it) }
+                p.preview.warnings.forEach { Text("Warning: "+it) }
+            }
+        },dismissButton={TextButton(onClick={preview=null}) { Text("Cancel") }},
+        confirmButton={Button(enabled=p.preview.state==HistoryPreviewState.READY && !busy && pendingSave==null,onClick={
+            try {
+                val intent=exporter.createDocumentIntent(p,p.preview.previewId)
+                pendingSave=p;preview=null;saved=null
+                picker.launch(intent)
+            } catch(e:Exception) { pendingSave=null;message="Document picker unavailable" }
+        }) { Text("Approve and choose destination") }})
     }
 }
