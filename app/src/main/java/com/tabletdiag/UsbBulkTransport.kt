@@ -102,7 +102,36 @@ class UsbBulkTransport(private val context: Context, private val connection: Usb
    else if(n<requested) journal.operation("$direction short transfer; requested=$requested actual=$n")
    return n
   }
-  fun performAuthorizedBulkTransfer(context:Context,device:UsbDevice,interfaceIndex:Int,endpointAddress:Int,isInbound:Boolean,byteCount:Int,hex:String,confirmationToken:String):ByteArray {
+  /** Compatibility entry point: existing callers retain their authorization and return contract. */
+  fun performAuthorizedBulkTransfer(context:Context,device:UsbDevice,interfaceIndex:Int,endpointAddress:Int,isInbound:Boolean,byteCount:Int,hex:String,confirmationToken:String):ByteArray =
+   rawBulkTransfer(context,device,interfaceIndex,endpointAddress,isInbound,byteCount,hex,confirmationToken,
+    journalFor(context,device),{true},{})
+
+  data class RawBulkResult(val snapshot:TransferSnapshot?,val failure:String?)
+  /** Uses the already-owned USB session, never attaches or arms a target implicitly.
+   * Unknown counts remain null if Android did not return a valid transfer length. */
+  fun performMeasuredBulkTransfer(context:Context,device:UsbDevice,interfaceIndex:Int,endpointAddress:Int,
+   isInbound:Boolean,byteCount:Int,hex:String,confirmationToken:String,
+   coordinator:StudioBox25Coordinator,binding:StudioBox25Coordinator.LiveBinding,
+   hardware:UsbHardwareManager):RawBulkResult {
+   var snapshot:TransferSnapshot?=null
+   fun current():Boolean = binding.transport==StudioBox25Coordinator.Transport.USB &&
+    coordinator.currentBinding(binding) && hardware.usb.hasPermission(device) &&
+    hardware.devices().any{WriteGate.identity(it)==WriteGate.identity(device)} &&
+    hardware.identify(device)==binding.scope.identity
+   return try {
+    check(current()){ "USB session disconnected or mismatched" }
+    rawBulkTransfer(context,device,interfaceIndex,endpointAddress,isInbound,byteCount,hex,confirmationToken,
+     binding.scope.logger,::current){snapshot=it}
+    coordinator.recordTransport(binding,true)
+    RawBulkResult(snapshot,null)
+   } catch(e:Exception) {
+    coordinator.recordTransport(binding,false)
+    RawBulkResult(snapshot?.copy(completed=false),e.javaClass.simpleName)
+   }
+  }
+
+  private fun rawBulkTransfer(context:Context,device:UsbDevice,interfaceIndex:Int,endpointAddress:Int,isInbound:Boolean,byteCount:Int,hex:String,confirmationToken:String, journal:PersistentLoggingEngine, current:()->Boolean, measured:(TransferSnapshot)->Unit):ByteArray {
    require(byteCount in 1..16384)
    require(interfaceIndex in 0 until device.interfaceCount && endpointAddress in 0..255)
    require(hex.length<=65536)
@@ -115,6 +144,7 @@ class UsbBulkTransport(private val context: Context, private val connection: Usb
    val iface=device.getInterface(interfaceIndex)
    val endpoint=(0 until iface.endpointCount).map{iface.getEndpoint(it)}.singleOrNull{it.address==endpointAddress && it.type==UsbConstants.USB_ENDPOINT_XFER_BULK && it.direction==(if(isInbound) UsbConstants.USB_DIR_IN else UsbConstants.USB_DIR_OUT)} ?: error("Invalid bulk endpoint")
    val usb=context.getSystemService(UsbManager::class.java)
+   check(current()){ "USB session disconnected" }
    WriteGate.checkDevice(context,device)
    check(Confirmation.consume(confirmationToken,WriteGate.identity(device),PayloadAction.bulk(interfaceIndex,endpointAddress,isInbound,byteCount,payload))){"Bulk confirmation required"}
    val conn=usb.openDevice(device) ?: error("Cannot open USB device")
@@ -123,12 +153,20 @@ class UsbBulkTransport(private val context: Context, private val connection: Usb
     try {
      WriteGate.checkDevice(context,device)
      val buffer=if(isInbound) ByteArray(byteCount) else payload
-     val journal=journalFor(context,device)
-     val sensitivity=if(iface.interfaceClass==255 && iface.interfaceSubclass==66 && iface.interfaceProtocol==1) PersistentLoggingEngine.Sensitivity.SECRET else PersistentLoggingEngine.Sensitivity.NORMAL
-     val n=tracked(journal,if(isInbound) PersistentLoggingEngine.Direction.RX else PersistentLoggingEngine.Direction.TX,buffer,0,byteCount,sensitivity){conn.bulkTransfer(endpoint,buffer,byteCount,5000)}
+     val sensitivity=if(iface.interfaceClass==255 && iface.interfaceSubclass==66 && iface.interfaceProtocol==1) PersistentLoggingEngine.Sensitivity.ADB_AUTH else PersistentLoggingEngine.Sensitivity.NORMAL
+     check(current()){ "USB session disconnected" }
+     val sensitive=sensitivity!=PersistentLoggingEngine.Sensitivity.NORMAL
+     val n=tracked(journal,if(isInbound) PersistentLoggingEngine.Direction.RX else PersistentLoggingEngine.Direction.TX,buffer,0,byteCount,sensitivity){conn.bulkTransfer(endpoint,buffer,byteCount,5000).also { actual ->
+      if(actual in 0..byteCount) measured(TransferSnapshot(
+       if(isInbound) 0L else actual.toLong(),if(isInbound) actual.toLong() else 0L,
+       if(isInbound && !sensitive) buffer.copyOf(actual) else byteArrayOf(),false,false,sensitive))
+     }}
+     check(current()){ "USB session disconnected" }
      WriteGate.checkDevice(context,device)
      check(n in 0..byteCount){"Bulk transfer failed"}
      if(!isInbound) check(n==byteCount){"Partial bulk write: $n bytes"}
+     measured(TransferSnapshot(if(isInbound) 0L else n.toLong(),if(isInbound) n.toLong() else 0L,
+      if(isInbound && !sensitive) buffer.copyOf(n) else byteArrayOf(),false,true,sensitive))
      return buffer.copyOf(n)
     } finally {conn.releaseInterface(iface)}
    } finally {conn.close()}
