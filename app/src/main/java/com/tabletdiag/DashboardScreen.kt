@@ -134,7 +134,7 @@ import kotlinx.coroutines.withContext
      }.getOrElse{listOf("Cannot read folder: "+it.message)}}
    }
  }
- val runner=remember{NativeBinaryRunner(context)}
+ val runner=remember(context,coordinator){NativeBinaryRunner(context,coordinator)}
  val outputLogger=remember{PersistentToolOutput(context)}
  var toolOutput by remember{mutableStateOf(outputLogger.read())}
  fun appendToolOutput(tool:String,line:String){
@@ -310,6 +310,7 @@ class PersistentToolOutput(context:android.content.Context) {
   OutlinedTextField(count,{count=it.take(5)},label={Text("Bytes (1–16384)")},enabled=!running)
   if(!inbound) OutlinedTextField(hex,{hex=it.take(65536)},label={Text("Outbound HEX")},enabled=!running)
   Button(enabled=ready && armed && !busy && !running && valid,onClick={confirm=true}){Text("Confirm bulk transfer")}
+  if(running) LinearProgressIndicator(Modifier.fillMaxWidth())
   Text(result,fontFamily=FontFamily.Monospace)
  }}
  if(confirm && ready && valid && n!=null) AlertDialog(onDismissRequest={confirm=false},title={Text("Confirm USB bulk transfer")},text={Text("Target: "+WriteGate.identity(d)+"\nInterface: "+index+" Endpoint: "+endpoint+"\nBytes: "+n+" "+if(inbound) "IN" else "OUT\n"+clean)},dismissButton={TextButton(onClick={confirm=false}){Text("Cancel")}},confirmButton={Button(onClick={
@@ -561,6 +562,7 @@ private fun UniversalCommandCenterWorkspace(hw:UsbHardwareManager,device:android
     OutlinedCard(Modifier.fillMaxWidth()) { Column(Modifier.padding(12.dp)) {
         Text("Device Response",style=MaterialTheme.typography.titleMedium)
         Text(status)
+        if(busy) LinearProgressIndicator(Modifier.fillMaxWidth())
         response?.takeIf { coordinator.activeBinding()?.scope?.sessionId==it.response.target.connectionSession }?.let { measured ->
             val result=measured.response
             Text("Transport result: "+result.state.name)
@@ -741,6 +743,10 @@ private fun FlashMemoryExplorerWorkspace(hw:UsbHardwareManager,device:android.ha
         }
     }
     var liveText by remember(device,revision) { mutableStateOf("") }
+    var inventoryResult by remember(device,revision) { mutableStateOf<MemoryExplorerEngine.HostInventoryResult?>(null) }
+    var liveRunning by remember { mutableStateOf(false) }
+    var hostReport by remember { mutableStateOf(MemoryExplorerEngine.CapabilityReport(MemoryExplorerEngine.LiveCapability.NO_TARGET)) }
+    var usbReport by remember(device,revision) { mutableStateOf(MemoryExplorerEngine.CapabilityReport(MemoryExplorerEngine.LiveCapability.NO_TARGET)) }
     var liveBinding by remember(device,revision) { mutableStateOf<StudioBox25Coordinator.LiveBinding?>(null) }
     var rootReady by remember { mutableStateOf(false) }
     var fastbootReady by remember(device,revision) { mutableStateOf(false) }
@@ -757,11 +763,20 @@ private fun FlashMemoryExplorerWorkspace(hw:UsbHardwareManager,device:android.ha
                 rootOk to fastbootOk
             }
             rootReady=readiness.first;fastbootReady=readiness.second
+            val b=coordinator.activeBinding()
+            val current=b!=null && coordinator.currentBinding(b)
+            hostReport=engine.liveCapability(StudioBox25Coordinator.Transport.ROOT,true,rootReady,
+                current && b?.transport==StudioBox25Coordinator.Transport.ROOT)
+            val d=device
+            val bridge=d!=null && (d.vendorId==0x10c4 && d.productId==0xea60 || hw.supportsSerial(d))
+            usbReport=engine.liveCapability(if(d==null) null else StudioBox25Coordinator.Transport.FASTBOOT,
+                capability!=MemoryAccessState.DISCONNECTED,d!=null && hw.usb.hasPermission(d),
+                current && b?.transport==StudioBox25Coordinator.Transport.FASTBOOT,fastbootReady,bridge)
             liveBinding?.let { b ->
                 if(!coordinator.currentBinding(b) ||
                     (b.transport==StudioBox25Coordinator.Transport.ROOT && !rootReady) ||
                     (b.transport==StudioBox25Coordinator.Transport.FASTBOOT && !fastbootReady)) {
-                    liveText="";liveBinding=null
+                    liveText="";inventoryResult=null;liveBinding=null
                 }
             }
             kotlinx.coroutines.delay(500)
@@ -778,9 +793,11 @@ private fun FlashMemoryExplorerWorkspace(hw:UsbHardwareManager,device:android.ha
                 b to engine.inspectHostInventory(coordinator,b,inventory,cancelled={liveCancel.get() || !active.get()})
             }
             if(active.get() && !liveCancel.get() && coordinator.currentBinding(binding)) {
-                liveBinding=binding;liveText=result.lines.joinToString("\n")
+                liveBinding=binding;inventoryResult=result
                 status="Host "+inventory.name+" metadata received (not a flash dump)"
-            }
+            } else status="Inspection cancelled or session changed"
+            } catch(e:java.util.concurrent.CancellationException) { if(!active.get()) throw e;status="Inspection cancelled" }
+            finally { liveRunning=false }
         }
     }
     fun inspectProduct() {
@@ -802,7 +819,9 @@ private fun FlashMemoryExplorerWorkspace(hw:UsbHardwareManager,device:android.ha
             if(active.get() && !liveCancel.get() && coordinator.currentBinding(binding)) {
                 liveBinding=binding;liveText=result.ascii ?: "No response payload available"
                 status="Fastboot product identification: "+result.response.sanitizedSummary
-            }
+            } else status="Inspection cancelled or session changed"
+            } catch(e:java.util.concurrent.CancellationException) { if(!active.get()) throw e;status="Inspection cancelled" }
+            finally { liveRunning=false }
         }
     }
     var importId by remember { mutableStateOf<String?>(null) }
@@ -843,7 +862,9 @@ private fun FlashMemoryExplorerWorkspace(hw:UsbHardwareManager,device:android.ha
     OutlinedCard(Modifier.fillMaxWidth()) { Column(Modifier.padding(12.dp)) {
         Text("READ-ONLY MODE",color=MaterialTheme.colorScheme.primary)
         Text("Selected USB target: "+(device?.let { "%04X:%04X".format(it.vendorId,it.productId) } ?: "None"))
-        Text("Hardware capability: "+capability.name)
+        Text("Raw flash access: "+capability.name)
+        Text("Host metadata capability: "+hostReport.capability.name)
+        Text("USB metadata capability: "+usbReport.capability.name)
         Text("Live flash reads unavailable. A serial bridge does not establish memory access.")
         Text("Host metadata requires root. Starting an inspection switches the active session.")
         Text(if(rootReady) "Root available" else "Root unavailable")
@@ -852,7 +873,14 @@ private fun FlashMemoryExplorerWorkspace(hw:UsbHardwareManager,device:android.ha
         Text("Fastboot product identification only — not partition enumeration or flash dumping.")
         OutlinedButton(enabled=!busy && fastbootReady,onClick={inspectProduct()}) { Text("Fastboot getvar product") }
         if(device?.vendorId==0x10c4 && device.productId==0xea60) Text("CP210x serial bridge: flash access blocked.")
-        if(busy) OutlinedButton(onClick={liveCancel.set(true)}) { Text("Cancel live inspection") }
+        if(liveRunning) { LinearProgressIndicator(Modifier.fillMaxWidth());OutlinedButton(onClick={liveCancel.set(true);status="Cancellation requested; waiting for transport"}) { Text("Cancel live inspection") } }
+        inventoryResult?.let { inventory ->
+            Text("Host "+inventory.inventory.name+" inventory: "+inventory.entries.size+" entries (metadata only)")
+            inventory.entries.take(100).forEach { entry ->
+                Text(entry.name+" · "+entry.sizeBytes+" bytes"+(entry.major?.let { " · "+it+":"+entry.minor } ?: "")+(entry.mtdIndex?.let { " · mtd"+it+" · erase "+entry.eraseSizeBytes+" bytes" } ?: ""),fontFamily=FontFamily.Monospace)
+            }
+            if(inventory.entries.size>100) Text("Showing first 100 entries")
+        }
         if(liveText.isNotEmpty()) Text(liveText,fontFamily=FontFamily.Monospace)
 
     } }
@@ -861,6 +889,7 @@ private fun FlashMemoryExplorerWorkspace(hw:UsbHardwareManager,device:android.ha
         catch(e:Exception) { importId?.let { activity?.finishSafOperation(it,false) };importId=null;status="Document picker unavailable" }
     }) { Text("Import firmware image") }
     if(progressText.isNotEmpty()) { Text(progressText);OutlinedButton(onClick={importCancel.set(true)}) { Text("Cancel import") } }
+    if(busy && !liveRunning) LinearProgressIndicator(Modifier.fillMaxWidth())
     Text(status)
     val f=file
     if(f!=null) {
