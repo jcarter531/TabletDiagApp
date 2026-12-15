@@ -6,17 +6,24 @@ import android.os.Build
 class UsbHardwareManager(private val context: Context, private val changed: () -> Unit): AutoCloseable {
  val usb = context.getSystemService(UsbManager::class.java)
  private val action = context.packageName + ".USB_PERMISSION"
- private val sessions = mutableMapOf<String,PersistentLoggingEngine>()
- @Synchronized private fun journal(d:UsbDevice) = sessions.getOrPut(WriteGate.identity(d)) { PersistentLoggingEngine(context.noBackupFilesDir,WriteGate.identity(d)) }
- @Synchronized private fun end(d:UsbDevice) { sessions.remove(WriteGate.identity(d))?.operation("USB session ended") }
+ internal class LifecycleSessions(private val root:java.io.File) {
+  private val sessions = mutableMapOf<String,PersistentLoggingEngine>()
+  @Synchronized fun journal(identity:String) = sessions.getOrPut(identity) { PersistentLoggingEngine(root,identity) }
+  @Synchronized fun end(identity:String) { sessions.remove(identity)?.operation("USB session ended") }
+  @Synchronized fun attached(identity:String) { end(identity); journal(identity).operation("USB attached") }
+  @Synchronized fun detached(identity:String) { journal(identity).operation("USB detached"); end(identity) }
+  @Synchronized fun close() { sessions.values.forEach { it.operation("USB manager closed") }; sessions.clear() }
+ }
+ private val sessions = LifecycleSessions(context.noBackupFilesDir)
+ private fun journal(d:UsbDevice) = sessions.journal(WriteGate.identity(d))
  private val receiver = object: BroadcastReceiver() {
   @Suppress("DEPRECATION")
   override fun onReceive(c:Context,i:Intent) {
    if(i.action==UsbManager.ACTION_USB_DEVICE_DETACHED) WriteGate.disarm()
    val d=i.getParcelableExtra<UsbDevice>(UsbManager.EXTRA_DEVICE)
    if(d!=null) when(i.action) {
-    UsbManager.ACTION_USB_DEVICE_ATTACHED -> { end(d); journal(d).operation("USB attached") }
-    UsbManager.ACTION_USB_DEVICE_DETACHED -> { journal(d).operation("USB detached"); end(d) }
+    UsbManager.ACTION_USB_DEVICE_ATTACHED -> sessions.attached(WriteGate.identity(d))
+    UsbManager.ACTION_USB_DEVICE_DETACHED -> sessions.detached(WriteGate.identity(d))
     action -> journal(d).operation("USB permission granted="+usb.hasPermission(d))
    }
    changed()
@@ -54,5 +61,5 @@ class UsbHardwareManager(private val context: Context, private val changed: () -
      finally { c.close(); j.operation("USB diagnostic connection closed") }
    }
  }
- @Synchronized override fun close() { context.unregisterReceiver(receiver); sessions.values.forEach { it.operation("USB manager closed") }; sessions.clear() }
+ @Synchronized override fun close() { context.unregisterReceiver(receiver); sessions.close() }
 }
