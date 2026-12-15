@@ -17,6 +17,7 @@ import org.json.JSONObject
 class SessionExportManager(private val history:SessionHistoryEngine) {
     class Prepared internal constructor(val preview:HistoryExportPreview, private val payload:ByteArray) {
         internal fun bytes()=payload.copyOf()
+        val byteCount:Int get()=payload.size
     }
     private fun sha(bytes:ByteArray)=MessageDigest.getInstance("SHA-256").digest(bytes)
         .joinToString("") { "%02x".format(java.util.Locale.ROOT,it.toInt() and 255) }
@@ -108,8 +109,69 @@ class SessionExportManager(private val history:SessionHistoryEngine) {
     fun saveToSaf(context:Context,p:Prepared,approvedPreviewId:UUID,uri:Uri) {
         approved(p,approvedPreviewId)
         require(uri.scheme=="content" && android.provider.DocumentsContract.isDocumentUri(context,uri))
-        context.contentResolver.openOutputStream(uri,"wt")?.use { it.write(p.bytes()) }
-            ?: error("Document output unavailable")
+        writeVerified(context,p,uri)
+    }
+    /** Folder picker is an alternative to CreateDocument; no filesystem paths are resolved. */
+    fun openDocumentTreeIntent(p:Prepared,approvedPreviewId:UUID):Intent {
+        approved(p,approvedPreviewId)
+        return Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+    }
+    fun saveToSafTree(context:Context,p:Prepared,approvedPreviewId:UUID,tree:Uri):Uri {
+        approved(p,approvedPreviewId)
+        require(tree.scheme=="content" && android.provider.DocumentsContract.isTreeUri(tree))
+        val resolver=context.contentResolver
+        var created:Uri?=null
+        try {
+            val parent=android.provider.DocumentsContract.buildDocumentUriUsingTree(tree,
+                android.provider.DocumentsContract.getTreeDocumentId(tree))
+            val document=android.provider.DocumentsContract.createDocument(resolver,parent,mimeType(p),suggestedName(p))
+                ?: error("Cannot create diagnostic document")
+            created=document
+            require(document.scheme=="content" && android.provider.DocumentsContract.isDocumentUri(context,document))
+            writeVerified(context,p,document)
+            return document
+        } catch(e:Exception) {
+            created?.let { runCatching { android.provider.DocumentsContract.deleteDocument(resolver,it) } }
+            if(e is SecurityException) throw java.io.IOException("Export permission denied or revoked")
+            throw java.io.IOException("Diagnostic folder export failed")
+        }
+    }
+    private fun writeVerified(context:Context,p:Prepared,uri:Uri) {
+        try {
+            val expected=p.bytes()
+            context.contentResolver.openOutputStream(uri,"wt")?.use { output ->
+                var offset=0
+                while(offset<expected.size) {
+                    val count=minOf(65536,expected.size-offset)
+                    output.write(expected,offset,count)
+                    offset+=count
+                }
+                output.flush()
+            } ?: error("Document output unavailable")
+            verifySaved(context,p,uri)
+        } catch(e:SecurityException) {
+            throw java.io.IOException("Export permission denied or revoked")
+        } catch(e:Exception) {
+            throw java.io.IOException("Diagnostic export could not be written and verified")
+        }
+    }
+    private fun verifySaved(context:Context,p:Prepared,uri:Uri) {
+        val expected=p.bytes()
+        val digest=MessageDigest.getInstance("SHA-256")
+        var total=0
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            val buffer=ByteArray(65536)
+            while(true) {
+                val count=input.read(buffer)
+                if(count<0) break
+                require(count>0 && count<=expected.size-total) { "Saved document length mismatch" }
+                digest.update(buffer,0,count)
+                total+=count
+            }
+        } ?: error("Document unavailable")
+        require(total==expected.size && MessageDigest.isEqual(digest.digest(),
+            MessageDigest.getInstance("SHA-256").digest(expected))) { "Saved document differs from approved preview" }
     }
     /** Share through a user-selected SAF document containing this exact snapshot.
      * No FileProvider manifest change, file:// URI or persistent grant is needed.
