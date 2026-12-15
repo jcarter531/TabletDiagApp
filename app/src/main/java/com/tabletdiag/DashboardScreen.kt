@@ -15,7 +15,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 @Composable fun DashboardScreen(hw:UsbHardwareManager,serial:SerialConsoleManager,revision:Int,log:String,hex:String,status:String,setStatus:(String)->Unit) {
- val rootManager=remember { RootHardwareManager() }
+ val rootContext=LocalContext.current.applicationContext
+ val rootManager=remember(rootContext) { RootHardwareManager(rootContext) }
  var rooted by remember { mutableStateOf<Boolean?>(null) }
  var rootEnabled by remember { mutableStateOf(false) }
  var rootOutput by remember { mutableStateOf("") }
