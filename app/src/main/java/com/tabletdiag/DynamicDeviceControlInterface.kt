@@ -43,7 +43,7 @@ object DynamicDeviceControlInterface {
             entries.forEach { entry ->
                 val op=entry.operation
                 val spec=op.control
-                key(snapshot?.record?.deviceFolder,snapshot?.record?.firmwareSha256,spec.operationId) {
+                key(snapshot?.record?.deviceFolder,snapshot?.record?.firmwareSha256,snapshot?.record?.runtimeIdentity,spec.operationId) {
                     Card(Modifier.fillMaxWidth()) {
                         Column(Modifier.padding(12.dp),verticalArrangement=Arrangement.spacedBy(6.dp)) {
                             Text(spec.label,style=MaterialTheme.typography.titleMedium)
@@ -53,11 +53,12 @@ object DynamicDeviceControlInterface {
                             val enabled=entry.available && !busy
                             val request: (String?) -> Unit = { choice ->
                                 val current=coordinator.refresh()?.record
-                                val latest=controls(current,executableIds).firstOrNull {
+                                val latest=controls(current,coordinator.executableOperationIds()).firstOrNull {
                                     it.operation.control.operationId==spec.operationId
                                 }
                                 if (current?.deviceFolder==snapshot?.record?.deviceFolder &&
                                     current?.firmwareSha256==snapshot?.record?.firmwareSha256 &&
+                                    current?.runtimeIdentity==snapshot?.record?.runtimeIdentity &&
                                     latest?.available==true && latest.operation==op &&
                                     (if(spec.kind==IntelligenceControlKind.BUTTON) choice==null
                                      else spec.choices.any { it.id==choice }))
@@ -152,36 +153,43 @@ class VerifiedOperationRegistry(
     data class Resolved internal constructor(
         val binding: StudioBox25Coordinator.LiveBinding,
         val selection: DynamicDeviceControlInterface.Selection,
-        val firmwareSha256: String,
+        val firmwareSha256: String?,
         val framing: SerialBleConnectionEngine.Framing?,
-        val preview: CommandPayloadPreview
+        val preview: CommandPayloadPreview,
+        val runtimeIdentity: VerifiedRuntimeIdentity? = null
     )
     private data class Entry(val operation: IntelligenceOperation, val resolved: Resolved)
     private val entries = mutableMapOf<DynamicDeviceControlInterface.Selection, Entry>()
     private var owner: StudioBox25Coordinator.LiveBinding? = null
     private var firmware: String? = null
+    private var runtimeIdentity: VerifiedRuntimeIdentity? = null
     private val formatter = CommandCenterEngine()
 
     @Synchronized fun clear() {
         entries.clear()
         owner = null
         firmware = null
+        runtimeIdentity = null
     }
 
     private fun synchronize(): Pair<StudioBox25Coordinator.LiveBinding, DeviceIntelligenceRecord>? {
         val binding = transport.activeBinding()
         val record = currentRecord()
         val digest = record?.firmwareSha256
-        if (binding == null || record == null || digest == null ||
+        val runtime = record?.runtimeIdentity
+        if (binding == null || record == null || (digest == null && runtime == null) ||
+            (runtime != null && runtime.sessionId != binding.scope.sessionId) ||
+            binding.transport !in setOf(StudioBox25Coordinator.Transport.USB_SERIAL, StudioBox25Coordinator.Transport.BLE) ||
             record.deviceFolder != binding.scope.identity.folderName ||
             !transport.currentBinding(binding)) {
             clear()
             return null
         }
-        if (owner !== binding || firmware != digest) {
+        if (owner !== binding || firmware != digest || runtimeIdentity != runtime) {
             clear()
             owner = binding
             firmware = digest
+            runtimeIdentity = runtime
         }
         entries.entries.removeAll { (_, entry) ->
             record.operations.none { it == entry.operation && it.hasExecutionEvidence } ||
@@ -197,7 +205,9 @@ class VerifiedOperationRegistry(
         selection: DynamicDeviceControlInterface.Selection, template: Template
     ) {
         val (binding, record) = checkNotNull(synchronize())
-        val digest = checkNotNull(record.firmwareSha256)
+        val digest = record.firmwareSha256
+        val runtime = record.runtimeIdentity
+        require(digest != null || runtime?.sessionId == binding.scope.sessionId)
         val operation = record.operations.single { it.control.operationId == selection.operationId }
         val spec = operation.control
         require(operation.hasExecutionEvidence && operation.firmwareSha256 == digest)
@@ -220,6 +230,9 @@ class VerifiedOperationRegistry(
         }
         val command = template.command
         require(command.transport == expected)
+        // Runtime-only verification is limited to known read-only operations.
+        if (digest == null) require(command.effect == CommandEffect.READ &&
+            spec.effect == IntelligenceEffect.READ_ONLY)
         require(when (spec.effect) {
             IntelligenceEffect.READ_ONLY -> command.effect == CommandEffect.READ
             IntelligenceEffect.MODIFICATION -> command.effect == CommandEffect.WRITE
@@ -244,7 +257,7 @@ class VerifiedOperationRegistry(
             lineEnding = template.lineEnding))
         check(transport.currentBinding(binding) && currentRecord() == record)
         require(entries.size < 4096 || selection in entries)
-        entries[selection] = Entry(operation, Resolved(binding, selection, digest, template.framing, preview))
+        entries[selection] = Entry(operation, Resolved(binding, selection, digest, template.framing, preview, runtime))
     }
 
     @Synchronized fun resolve(selection: DynamicDeviceControlInterface.Selection): Resolved? {
