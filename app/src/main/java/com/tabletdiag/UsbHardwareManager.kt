@@ -8,22 +8,40 @@ class UsbHardwareManager(private val context: Context, private val changed: () -
  private val action = context.packageName + ".USB_PERMISSION"
  internal class LifecycleSessions(private val root:java.io.File) {
   private val sessions = mutableMapOf<String,PersistentLoggingEngine>()
-  @Synchronized fun journal(identity:String) = sessions.getOrPut(identity) { PersistentLoggingEngine(root,identity) }
+  @Synchronized fun journal(identity:String, device:DeviceIdentity? = null) = sessions.getOrPut(identity) { PersistentLoggingEngine(root,identity,identity=device) }
   @Synchronized fun end(identity:String) { sessions.remove(identity)?.operation("USB session ended") }
-  @Synchronized fun attached(identity:String) { end(identity); journal(identity).operation("USB attached") }
+  @Synchronized fun attached(identity:String, device:DeviceIdentity? = null) { end(identity); journal(identity,device).operation("USB attached") }
   @Synchronized fun detached(identity:String) { journal(identity).operation("USB detached"); end(identity) }
   @Synchronized fun close() { sessions.values.forEach { it.operation("USB manager closed") }; sessions.clear() }
  }
  private val sessions = LifecycleSessions(context.noBackupFilesDir)
- private fun journal(d:UsbDevice) = sessions.journal(WriteGate.identity(d))
+ private val attachmentNonces = mutableMapOf<String,java.util.UUID>()
+ @Synchronized private fun nonce(d:UsbDevice) = attachmentNonces.getOrPut(WriteGate.identity(d)) { java.util.UUID.randomUUID() }
+ private fun serial(d:UsbDevice):String? = if(usb.hasPermission(d)) runCatching { d.serialNumber }.getOrNull() else null
+ internal fun identify(d:UsbDevice):DeviceIdentity {
+  val s=serial(d)
+  val peers=devices().filter { it.vendorId==d.vendorId && it.productId==d.productId }
+  val unique=s!=null && peers.all { usb.hasPermission(it) && serial(it)!=null } &&
+   peers.count { serial(it)?.trim()==s.trim() }==1
+  val manufacturer=runCatching { d.manufacturerName }.getOrNull()
+  val product=runCatching { d.productName }.getOrNull()
+  val classes=(0 until d.interfaceCount).map { d.getInterface(it).interfaceClass }
+  val label=listOfNotNull(manufacturer,product).joinToString(" ").ifBlank { "USB" }
+  val bridge=d.vendorId==0x10c4 && d.productId==0xea60 ||
+   d.vendorId==0x1a86 && d.productId in listOf(0x7523,0x5523) ||
+   d.vendorId==0x0403 && d.productId in listOf(0x6001,0x6010,0x6011,0x6014,0x6015) ||
+   (classes.contains(2) && classes.contains(10))
+  return DeviceIdentity.usb(d.vendorId,d.productId,label,s,unique,nonce(d),bridge=bridge)
+ }
+ private fun journal(d:UsbDevice) = sessions.journal(WriteGate.identity(d),identify(d))
  private val receiver = object: BroadcastReceiver() {
   @Suppress("DEPRECATION")
   override fun onReceive(c:Context,i:Intent) {
    if(i.action==UsbManager.ACTION_USB_DEVICE_DETACHED) WriteGate.disarm()
    val d=i.getParcelableExtra<UsbDevice>(UsbManager.EXTRA_DEVICE)
    if(d!=null) when(i.action) {
-    UsbManager.ACTION_USB_DEVICE_ATTACHED -> sessions.attached(WriteGate.identity(d))
-    UsbManager.ACTION_USB_DEVICE_DETACHED -> sessions.detached(WriteGate.identity(d))
+    UsbManager.ACTION_USB_DEVICE_ATTACHED -> { synchronized(this@UsbHardwareManager) { attachmentNonces.remove(WriteGate.identity(d)) }; sessions.attached(WriteGate.identity(d),identify(d)) }
+    UsbManager.ACTION_USB_DEVICE_DETACHED -> { sessions.detached(WriteGate.identity(d)); synchronized(this@UsbHardwareManager) { attachmentNonces.remove(WriteGate.identity(d)) } }
     action -> journal(d).operation("USB permission granted="+usb.hasPermission(d))
    }
    changed()
@@ -61,5 +79,5 @@ class UsbHardwareManager(private val context: Context, private val changed: () -
      finally { c.close(); j.operation("USB diagnostic connection closed") }
    }
  }
- @Synchronized override fun close() { context.unregisterReceiver(receiver); sessions.close() }
+ @Synchronized override fun close() { context.unregisterReceiver(receiver); sessions.close(); attachmentNonces.clear() }
 }
