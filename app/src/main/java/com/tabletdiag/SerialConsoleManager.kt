@@ -66,6 +66,15 @@ class SerialConsoleManager(private val context: Context, private val hardware: U
             return result
         } finally { payload.fill(0) }
     }
+    private var appliedSerialFraming: SerialBleConnectionEngine.Framing? = null
+
+    /** Last successfully applied USB port parameters, not downstream verification. */
+    @Synchronized fun activeSerialFraming(): SerialBleConnectionEngine.Framing? {
+        val p = port ?: return null
+        if (!p.isOpen || !transportPermitted()) return null
+        return appliedSerialFraming?.copy()
+    }
+
     private var framingCandidate: SerialFramingCandidate? = null
     @Synchronized internal fun serialFramingCandidate(): SerialFramingCandidate? = framingCandidate
 
@@ -244,6 +253,7 @@ class SerialConsoleManager(private val context: Context, private val hardware: U
                     })
                 port = p
                 serialDevice = d
+                appliedSerialFraming = framing.copy()
                 framingCandidate = if (d.vendorId == 0x10C4 && d.productId == 0xEA60)
                     SerialFramingCandidate.cp210x() else null
                 byteExchangeAdapter = SerialByteExchangeAdapter { data, timeoutMs ->
@@ -448,6 +458,7 @@ class SerialConsoleManager(private val context: Context, private val hardware: U
         bleAuthorization.reset()
         generation++
         serialDevice = null
+        appliedSerialFraming = null
         byteExchangeAdapter = null
         framingCandidate = null
         passiveProfile = null
