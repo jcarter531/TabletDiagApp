@@ -188,12 +188,6 @@ import kotlinx.coroutines.withContext
    onDispose{rootContext.unregisterReceiver(receiver)}
  }
  LaunchedEffect(armed){while(armed){kotlinx.coroutines.delay(250);val d=device;if(d==null || !WriteGate.allowed(WriteGate.identity(d),hw.devices().any{WriteGate.identity(it)==WriteGate.identity(d)} && hw.usb.hasPermission(d))){armed=false;pending=null}}}
- val export=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")){ uri ->
- if(uri!=null) {
- val snapshot=DiagnosticReport.collect(context,hw,serial,device,armed,address,rooted,rootEnabled,status,log,hex,rootOutput)
- task { context.contentResolver.openOutputStream(uri)?.use { it.write(snapshot.toByteArray(Charsets.UTF_8)) } ?: error("Cannot open export"); setStatus("Diagnostic report saved") }
- }
- }
  var serialConfirm by remember{mutableStateOf(false)}; var confirmedTarget by remember{mutableStateOf<String?>(null)}; var confirmedBle by remember{mutableStateOf(false)}; var confirmedInput by remember{mutableStateOf("")}; var confirmedRaw by remember{mutableStateOf(false)}; var controlSpec by remember{mutableStateOf("40 01 0000 0000")}
  var controlData by remember{mutableStateOf("")}
  var controlConfirm by remember{mutableStateOf(false)}
@@ -223,7 +217,7 @@ import kotlinx.coroutines.withContext
  Button(enabled=armed && device!=null && fileWriteUri!=null,onClick={fileWriteConfirm=true}){Text("Confirm file replacement")}
  if(fileWriteConfirm) AlertDialog(onDismissRequest={fileWriteConfirm=false},title={Text("Replace document contents?")},text={Text("Armed USB: "+device?.let{WriteGate.identity(it)}+"\nDestination: "+fileWriteUri+"\nExisting content will be replaced. Provider destination is independently selected.")},dismissButton={TextButton(onClick={fileWriteConfirm=false}){Text("Cancel")}},confirmButton={Button(onClick={fileWriteConfirm=false;val d=device;val uri=fileWriteUri;val bytes=fileWriteText.toByteArray();task{check(d!=null && uri!=null);val writer=DocumentWriter(context);val token=Confirmation.issue(WriteGate.identity(d),writer.action(uri,bytes));writer.replace(d,uri,bytes,token);setStatus("Document written")}}){Text("Replace")}})
  ; Button(onClick={fileTree.launch(null)}){Text("Choose accessible device folder")}; Text(fileLocation); fileEntries.forEach{entry->Text(entry)}}
-  "Export","Reports" -> {Text("Diagnostic export");Button(onClick={export.launch("StudioBox-diagnostics.txt")}){Text("Save diagnostic report")};Text(log.takeLast(12000),fontFamily=FontFamily.Monospace)}
+  "Export","Reports" -> { SessionHistoryWorkspace(coordinator) }
   "Discovery" -> { CommandDiscoveryWorkspace(hw,device,revision,log,coordinator,shared) }
   "Command Center" -> { UniversalCommandCenterWorkspace(hw,device,revision,armed,coordinator,shared) }
   "W960T" -> { W960ControlCenterWorkspace(hw,device,revision,armed,coordinator,shared) }
@@ -661,6 +655,7 @@ private fun W960ControlCenterWorkspace(hw:UsbHardwareManager,device:android.hard
 
 @Composable
 private fun FlashMemoryExplorerWorkspace(hw:UsbHardwareManager,device:android.hardware.usb.UsbDevice?,revision:Int,coordinator:StudioBox25Coordinator) {
+    val activity=LocalContext.current as? MainActivity
     val context=LocalContext.current.applicationContext
     val scope=rememberCoroutineScope()
     val root=context.noBackupFilesDir
@@ -708,17 +703,37 @@ private fun FlashMemoryExplorerWorkspace(hw:UsbHardwareManager,device:android.ha
             finally { busy=false }
         }
     }
+    var importId by remember { mutableStateOf<String?>(null) }
+    var importName by remember { mutableStateOf("") }
+    var progressText by remember { mutableStateOf("") }
+    val importCancel=remember { java.util.concurrent.atomic.AtomicBoolean(false) }
     val picker=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if(uri!=null && !busy) work {
-            val imported=withContext(Dispatchers.IO) {
-                context.contentResolver.openInputStream(uri)?.use { input ->
-                    coordinator.importWorkingFile(input,512L*1024*1024).also {
-                        if(!active.get()){it.delete();throw kotlinx.coroutines.CancellationException("Workspace closed")}
-                    }
-                } ?: error("Cannot open image")
-            }
-            file?.delete();file=imported;analysis=null;slice=null;offset="0"
-            status="Imported "+imported.length()+" bytes"
+        val id=importId
+        importId=null
+        if(id==null) { status="Select firmware again"; return@rememberLauncherForActivityResult }
+        if(activity?.acceptSafResult(id,uri,false)!=true || uri==null) { status="Import cancelled or document access unavailable"; return@rememberLauncherForActivityResult }
+        if(!busy) work {
+            importCancel.set(false)
+            val pendingFile=java.util.concurrent.atomic.AtomicReference<java.io.File?>(null)
+            try {
+                val imported=withContext(Dispatchers.IO) {
+                    engine.importFromSaf(context,uri,cancelled={ !active.get() || importCancel.get() },
+                        progress={ count,total -> android.os.Handler(android.os.Looper.getMainLooper()).post {
+                            if(active.get()) progressText="$count / "+(total?.toString() ?: "unknown")+" bytes"
+                        } }).also { pendingFile.set(it.file) }
+                }
+                file?.delete();file=imported.file;pendingFile.set(null)
+                importName=imported.metadata.displayName;analysis=null;slice=null;offset="0"
+                status="Imported "+imported.actualSize+" bytes"
+                activity?.finishSafOperation(id,true)
+            } catch(e:MemoryExplorerEngine.ImportAccessException) {
+                activity.finishSafOperation(id,false,true);status="Document access revoked; select again"
+            } catch(e:java.util.concurrent.CancellationException) {
+                activity.finishSafOperation(id,false);status="Import cancelled"
+                if(!active.get()) throw e
+            } catch(e:Exception) {
+                activity.finishSafOperation(id,false);status="Firmware import failed"
+            } finally { pendingFile.getAndSet(null)?.delete();progressText="" }
         }
     }
     LaunchedEffect(Unit) { dumps=withContext(Dispatchers.IO) { refreshDumps() } }
@@ -729,11 +744,15 @@ private fun FlashMemoryExplorerWorkspace(hw:UsbHardwareManager,device:android.ha
         Text("Hardware capability: "+capability.name)
         Text("Live flash reads unavailable. A serial bridge does not establish memory access.")
     } }
-    Button(enabled=!busy,onClick={picker.launch(arrayOf("*/*"))}) { Text("Import firmware image") }
+    Button(enabled=!busy && importId==null,onClick={
+        try { importId=activity?.beginSafOperation("firmware-import") ?: error("Activity unavailable");picker.launch(arrayOf("*/*")) }
+        catch(e:Exception) { importId?.let { activity?.finishSafOperation(it,false) };importId=null;status="Document picker unavailable" }
+    }) { Text("Import firmware image") }
+    if(progressText.isNotEmpty()) { Text(progressText);OutlinedButton(onClick={importCancel.set(true)}) { Text("Cancel import") } }
     Text(status)
     val f=file
     if(f!=null) {
-        Text("Local image: "+f.length()+" bytes")
+        Text("Local image: "+importName+" · "+f.length()+" bytes")
         Button(enabled=!busy,onClick={work {
             analysis=withContext(Dispatchers.IO) { engine.inspect(f) }
             status="Offline analysis completed"
@@ -815,6 +834,9 @@ private fun SessionHistoryWorkspace(coordinator:StudioBox25Coordinator) {
     val context=LocalContext.current
     val history=coordinator.history
     val exporter=coordinator.exports
+    val activity=context as? MainActivity
+    var exportId by remember { mutableStateOf<String?>(null) }
+    var treeMode by remember { mutableStateOf(false) }
     val scope=rememberCoroutineScope()
     var profiles by remember { mutableStateOf<List<HistoryDeviceProfile>>(emptyList()) }
     var sessions by remember { mutableStateOf<List<HistorySessionEntry>>(emptyList()) }
@@ -853,11 +875,16 @@ private fun SessionHistoryWorkspace(coordinator:StudioBox25Coordinator) {
         val p=pendingSave
         pendingSave=null
         val uri=result.data?.data
-        if(result.resultCode==android.app.Activity.RESULT_OK && p!=null && uri!=null) {
+        val id=exportId;exportId=null
+        val tree=treeMode
+        if(id!=null && activity?.acceptSafResult(id,if(result.resultCode==android.app.Activity.RESULT_OK) uri else null,true)==true && p!=null && uri!=null) {
             work {
-                withContext(Dispatchers.IO) { exporter.saveToSaf(context,p,p.preview.previewId,uri) }
-                saved=p to uri
-                message="Approved sanitized snapshot saved"
+                try {
+                    val destination=withContext(Dispatchers.IO) { if(tree) exporter.saveToSafTree(context,p,p.preview.previewId,uri) else { exporter.saveToSaf(context,p,p.preview.previewId,uri);uri } }
+                    saved=p to destination
+                    activity?.finishSafOperation(id,true)
+                    message="Approved sanitized snapshot saved and verified"
+                } catch(e:Exception) { activity?.finishSafOperation(id,false);throw e }
             }
         } else message="Export cancelled"
     }
@@ -944,6 +971,7 @@ private fun SessionHistoryWorkspace(coordinator:StudioBox25Coordinator) {
     preview?.let { p ->
         AlertDialog(onDismissRequest={preview=null},title={Text("Review exact export snapshot")},text={
             Column(Modifier.heightIn(max=420.dp).verticalScroll(rememberScrollState())) {
+                Row { Checkbox(checked=treeMode,onCheckedChange={treeMode=it});Text("Choose destination folder instead of file") }
                 Text(p.preview.state.name+" · "+p.preview.entries.size+" entries · "+p.preview.totalBytes+" staged bytes")
                 p.preview.entries.forEach { e ->
                     Text(e.archiveName+" · "+e.byteCount+" bytes")
@@ -955,10 +983,11 @@ private fun SessionHistoryWorkspace(coordinator:StudioBox25Coordinator) {
         },dismissButton={TextButton(onClick={preview=null}) { Text("Cancel") }},
         confirmButton={Button(enabled=p.preview.state==HistoryPreviewState.READY && !busy && pendingSave==null,onClick={
             try {
-                val intent=exporter.createDocumentIntent(p,p.preview.previewId)
+                val intent=if(treeMode) exporter.openDocumentTreeIntent(p,p.preview.previewId) else exporter.createDocumentIntent(p,p.preview.previewId)
+                exportId=activity?.beginSafOperation("diagnostic-export") ?: error("Activity unavailable")
                 pendingSave=p;preview=null;saved=null
                 picker.launch(intent)
-            } catch(e:Exception) { pendingSave=null;message="Document picker unavailable" }
+            } catch(e:Exception) { exportId?.let { activity?.finishSafOperation(it,false) };exportId=null;pendingSave=null;message="Document picker unavailable" }
         }) { Text("Approve and choose destination") }})
     }
 }
