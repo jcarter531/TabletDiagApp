@@ -1,0 +1,135 @@
+package com.tabletdiag
+
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+
+/** UI selections are opaque identifiers, never raw commands or authorization tokens. */
+object DynamicDeviceControlInterface {
+    data class Selection(val operationId: String, val choiceId: String? = null)
+    data class Control(val operation: IntelligenceOperation, val available: Boolean, val notice: String)
+
+    fun controls(record: DeviceIntelligenceRecord?, executableIds: Set<String>): List<Control> =
+        record?.operations.orEmpty().map { op ->
+            val verified = op.hasExecutionEvidence
+            val available = verified && op.control.operationId in executableIds &&
+                op.control.effect != IntelligenceEffect.UNKNOWN
+            Control(op,available,when {
+                op.needsRevalidation -> "Current-session revalidation required"
+                !verified -> "Passive or unverified candidate — execution unavailable"
+                !available -> "Execution evidence recorded; live capability unavailable"
+                op.control.requiresConfirmation -> "Verified operation; explicit confirmation required"
+                else -> "Execution verified; existing transport guards still apply"
+            })
+        }
+
+    /** Caller supplies only currently bound, policy-approved executable IDs.
+     * onRequest must resolve opaque IDs against the current session and obtain any
+     * required confirmation before I/O. UI availability is not authorization. */
+    @Composable
+    fun Render(coordinator: StudioBox26Coordinator,
+        snapshot: DeviceIntelligenceDatabase.Snapshot?,
+        executableIds: Set<String>,
+        response: AutomaticResponseDecoder.Result?,
+        busy: Boolean,
+        onRequest: (Selection) -> Unit,
+        modifier: Modifier = Modifier) {
+        Column(modifier,verticalArrangement=Arrangement.spacedBy(8.dp)) {
+            Text("Device intelligence",style=MaterialTheme.typography.titleLarge)
+            val entries = controls(snapshot?.record,executableIds)
+            if (entries.isEmpty()) Text("No verified device operations available. Connect a supported device and establish its capabilities.")
+            entries.forEach { entry ->
+                val op=entry.operation
+                val spec=op.control
+                key(snapshot?.record?.deviceFolder,snapshot?.record?.firmwareSha256,spec.operationId) {
+                    Card(Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(12.dp),verticalArrangement=Arrangement.spacedBy(6.dp)) {
+                            Text(spec.label,style=MaterialTheme.typography.titleMedium)
+                            Text(spec.description)
+                            Text(entry.notice,style=MaterialTheme.typography.bodySmall)
+                            Text("Evidence: "+op.evidence.map { it.tier.name }.distinct().joinToString())
+                            val enabled=entry.available && !busy
+                            val request: (String?) -> Unit = { choice ->
+                                val current=coordinator.refresh()?.record
+                                val latest=controls(current,executableIds).firstOrNull {
+                                    it.operation.control.operationId==spec.operationId
+                                }
+                                if (current?.deviceFolder==snapshot?.record?.deviceFolder &&
+                                    current?.firmwareSha256==snapshot?.record?.firmwareSha256 &&
+                                    latest?.available==true && latest.operation==op &&
+                                    (if(spec.kind==IntelligenceControlKind.BUTTON) choice==null
+                                     else spec.choices.any { it.id==choice }))
+                                    onRequest(Selection(spec.operationId,choice))
+                            }
+                            when(spec.kind) {
+                                IntelligenceControlKind.BUTTON ->
+                                    Button(enabled=enabled,onClick={ request(null) }) { Text(spec.label) }
+                                IntelligenceControlKind.DROPDOWN -> {
+                                    var expanded by remember { mutableStateOf(false) }
+                                    var selected by remember { mutableStateOf<String?>(null) }
+                                    Box {
+                                        OutlinedButton(enabled=enabled,onClick={ expanded=true }) {
+                                            Text(spec.choices.firstOrNull { it.id==selected }?.label ?: "Select value")
+                                        }
+                                        DropdownMenu(expanded=expanded && enabled,onDismissRequest={ expanded=false }) {
+                                            spec.choices.forEach { choice ->
+                                                DropdownMenuItem(text={ Text(choice.label) },onClick={
+                                                    selected=choice.id; expanded=false
+                                                })
+                                            }
+                                        }
+                                    }
+                                    Button(enabled=enabled && selected!=null,onClick={ request(selected) }) { Text("Apply selection") }
+                                }
+                                IntelligenceControlKind.SWITCH -> {
+                                    // This is a pending selection, not a claim about actual device state.
+                                    var selected by remember { mutableStateOf<Boolean?>(null) }
+                                    Text("Current device state not established")
+                                    Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                                        Text(spec.choices[0].label)
+                                        Switch(checked=selected==true,enabled=enabled,onCheckedChange={ selected=it })
+                                        Text(spec.choices[1].label)
+                                    }
+                                    Button(enabled=enabled && selected!=null,onClick={
+                                        selected?.let { request(spec.choices[if(it) 1 else 0].id) }
+                                    }) { Text("Apply selected state") }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            response?.let { ResponseCard(it) }
+        }
+    }
+
+    @Composable
+    fun ResponseCard(response: AutomaticResponseDecoder.Result) {
+        var showRaw by remember(response) { mutableStateOf(false) }
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(12.dp),verticalArrangement=Arrangement.spacedBy(6.dp)) {
+                Text("Device response",style=MaterialTheme.typography.titleMedium)
+                Text("Format: "+response.format.name+" · "+response.record.state.name)
+                Text("Received: "+response.record.receivedBytes+" bytes; unknown: "+response.record.unknownBytes)
+                if(response.record.truncated) Text("Incomplete response")
+                response.record.fields.forEach { field ->
+                    Text(field.label,style=MaterialTheme.typography.labelMedium)
+                    Text(listOfNotNull(field.value,field.unit).joinToString(" "))
+                    Text("Confidence: "+field.confidence.name,style=MaterialTheme.typography.bodySmall)
+                }
+                response.record.limitations.forEach { Text(it,style=MaterialTheme.typography.bodySmall) }
+                if(response.rawViewSuppressed) Text("Raw response suppressed")
+                else {
+                    OutlinedButton(onClick={ showRaw=!showRaw }) { Text(if(showRaw) "Hide raw bytes" else "View raw bytes") }
+                    if(showRaw) {
+                        val bytes=response.rawBytes()
+                        Text(bytes.take(256).joinToString(" ") { "%02X".format(it.toInt() and 255) })
+                        if(bytes.size>256) Text("Showing first 256 of "+bytes.size+" bytes")
+                    }
+                }
+            }
+        }
+    }
+}
