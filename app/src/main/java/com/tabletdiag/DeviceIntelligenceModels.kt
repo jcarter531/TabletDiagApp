@@ -167,13 +167,33 @@ data class IntelligenceOperation(
         evidence.any { it.tier == IntelligenceEvidenceTier.ExecutionVerified }
 }
 
+/** Runtime identity from validated live responses, not a firmware image checksum.
+ * Persisted identity is historical until independently revalidated in a new session.
+ * Store a fingerprint of the serial/node ID rather than the raw identifier. */
+data class VerifiedRuntimeIdentity(
+    val targetModel: String,
+    val firmwareVersion: String,
+    val serialOrNodeFingerprint: String,
+    val verifiedAt: Instant,
+    val sessionId: UUID
+) {
+    init {
+        require(targetModel.isNotBlank() && targetModel.length <= 256 &&
+            targetModel.none { it.isISOControl() })
+        require(firmwareVersion.isNotBlank() && firmwareVersion.length <= 256 &&
+            firmwareVersion.none { it.isISOControl() })
+        require(serialOrNodeFingerprint.matches(Regex("[a-f0-9]{64}")))
+    }
+}
+
 data class DeviceIntelligenceRecord(
     val deviceFolder: String,
     val firmwareSha256: String?,
     val hardware: HardwareIntelligenceProfile,
     val operations: List<IntelligenceOperation>,
     val updatedAt: Instant,
-    val schemaVersion: Int = CURRENT_SCHEMA
+    val schemaVersion: Int = CURRENT_SCHEMA,
+    val runtimeIdentity: VerifiedRuntimeIdentity? = null
 ) {
     companion object {
         const val FILE_NAME = "Device_Intelligence.json"
