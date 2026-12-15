@@ -133,3 +133,138 @@ object DynamicDeviceControlInterface {
         }
     }
 }
+
+
+/** Runtime-only mapping. The trusted backend must supply actual execution evidence
+ * for each exact selection; this registry neither probes nor grants authorization.
+ * Live state is checked on every access, including after formatting. */
+class VerifiedOperationRegistry(
+    private val transport: StudioBox25Coordinator,
+    private val currentRecord: () -> DeviceIntelligenceRecord?
+) {
+    data class Template(
+        val command: DiscoveredCommand,
+        val parameters: Map<String, String>,
+        val lineEnding: CommandLineEnding,
+        val framing: SerialBleConnectionEngine.Framing?,
+        val evidence: IntelligenceEvidence
+    )
+    data class Resolved internal constructor(
+        val binding: StudioBox25Coordinator.LiveBinding,
+        val selection: DynamicDeviceControlInterface.Selection,
+        val firmwareSha256: String,
+        val framing: SerialBleConnectionEngine.Framing?,
+        val preview: CommandPayloadPreview
+    )
+    private data class Entry(val operation: IntelligenceOperation, val resolved: Resolved)
+    private val entries = mutableMapOf<DynamicDeviceControlInterface.Selection, Entry>()
+    private var owner: StudioBox25Coordinator.LiveBinding? = null
+    private var firmware: String? = null
+    private val formatter = CommandCenterEngine()
+
+    @Synchronized fun clear() {
+        entries.clear()
+        owner = null
+        firmware = null
+    }
+
+    private fun synchronize(): Pair<StudioBox25Coordinator.LiveBinding, DeviceIntelligenceRecord>? {
+        val binding = transport.activeBinding()
+        val record = currentRecord()
+        val digest = record?.firmwareSha256
+        if (binding == null || record == null || digest == null ||
+            record.deviceFolder != binding.scope.identity.folderName ||
+            !transport.currentBinding(binding)) {
+            clear()
+            return null
+        }
+        if (owner !== binding || firmware != digest) {
+            clear()
+            owner = binding
+            firmware = digest
+        }
+        entries.entries.removeAll { (_, entry) ->
+            record.operations.none { it == entry.operation && it.hasExecutionEvidence } ||
+                (binding.transport == StudioBox25Coordinator.Transport.USB_SERIAL &&
+                    record.hardware.framing.framing != entry.resolved.framing)
+        }
+        return binding to record
+    }
+
+    /** Only a trusted verifier may register a template. Evidence must describe
+     * this exact parameter selection and framing, not just a usage listing. */
+    @Synchronized internal fun register(
+        selection: DynamicDeviceControlInterface.Selection, template: Template
+    ) {
+        val (binding, record) = checkNotNull(synchronize())
+        val digest = checkNotNull(record.firmwareSha256)
+        val operation = record.operations.single { it.control.operationId == selection.operationId }
+        val spec = operation.control
+        require(operation.hasExecutionEvidence && operation.firmwareSha256 == digest)
+        require(if (spec.kind == IntelligenceControlKind.BUTTON) selection.choiceId == null
+            else spec.choices.any { it.id == selection.choiceId })
+        val expected = when (binding.transport) {
+            StudioBox25Coordinator.Transport.USB_SERIAL -> {
+                require(operation.transport == IntelligenceTransport.USB_SERIAL)
+                require(template.framing != null &&
+                    record.hardware.framing.confidence == IntelligenceConfidence.Verified &&
+                    record.hardware.framing.framing == template.framing)
+                template.framing.validate()
+                DiscoveryTransport.USB_SERIAL
+            }
+            StudioBox25Coordinator.Transport.BLE -> {
+                require(operation.transport == IntelligenceTransport.BLE && template.framing == null)
+                DiscoveryTransport.BLE_UART
+            }
+            else -> error("Unsupported registry transport")
+        }
+        val command = template.command
+        require(command.transport == expected)
+        require(when (spec.effect) {
+            IntelligenceEffect.READ_ONLY -> command.effect == CommandEffect.READ
+            IntelligenceEffect.MODIFICATION -> command.effect == CommandEffect.WRITE
+            IntelligenceEffect.UNKNOWN -> false
+        })
+        val evidence = template.evidence
+        require(evidence in operation.evidence &&
+            evidence.tier == IntelligenceEvidenceTier.ExecutionVerified &&
+            evidence.sessionId == binding.scope.sessionId && evidence.firmwareSha256 == digest)
+        require(command.evidence.any {
+            it.tier == EvidenceTier.EXECUTION_VERIFIED &&
+                it.sessionId == binding.scope.sessionId &&
+                it.responseDigest == evidence.responseSha256
+        })
+        require(template.parameters.keys == command.parameters.map { it.name }.toSet())
+        require(command.parameters.none { it.type == ParameterType.UNKNOWN })
+        val inputs = command.parameters.map {
+            formatter.validate(it, template.parameters.getValue(it.name))
+        }
+        require(inputs.all { it.state == CommandInputState.VALID && it.value.isNotEmpty() })
+        val preview = formatter.preview(CommandCenterSelection(command, inputs,
+            lineEnding = template.lineEnding))
+        check(transport.currentBinding(binding) && currentRecord() == record)
+        require(entries.size < 4096 || selection in entries)
+        entries[selection] = Entry(operation, Resolved(binding, selection, digest, template.framing, preview))
+    }
+
+    @Synchronized fun resolve(selection: DynamicDeviceControlInterface.Selection): Resolved? {
+        val (binding, record) = synchronize() ?: return null
+        val entry = entries[selection] ?: return null
+        if (!transport.currentBinding(binding) || currentRecord() != record) {
+            clear()
+            return null
+        }
+        return entry.resolved
+    }
+
+    @Synchronized fun executableIds(): Set<String> {
+        val (_, record) = synchronize() ?: return emptySet()
+        return record.operations.filter { op ->
+            val spec = op.control
+            val selections = if (spec.kind == IntelligenceControlKind.BUTTON)
+                listOf(DynamicDeviceControlInterface.Selection(spec.operationId))
+            else spec.choices.map { DynamicDeviceControlInterface.Selection(spec.operationId, it.id) }
+            selections.all { resolve(it) != null }
+        }.map { it.control.operationId }.toSet()
+    }
+}
