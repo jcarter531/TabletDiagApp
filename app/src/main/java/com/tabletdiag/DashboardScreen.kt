@@ -16,7 +16,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 @Composable fun DashboardScreen(hw:UsbHardwareManager,serial:SerialConsoleManager,revision:Int,log:String,hex:String,status:String,setStatus:(String)->Unit) {
  val rootContext=LocalContext.current.applicationContext
- val rootManager=remember(rootContext) { RootHardwareManager(rootContext) }
+ val coordinator=remember(rootContext){StudioBox25Coordinator(rootContext)}
+ val rootManager=remember(rootContext,coordinator) { RootHardwareManager(rootContext,coordinator) }
  var rooted by remember { mutableStateOf<Boolean?>(null) }
  var rootEnabled by remember { mutableStateOf(false) }
  var rootOutput by remember { mutableStateOf("") }
@@ -29,7 +30,6 @@ import kotlinx.coroutines.withContext
    }
  }
  val context=LocalContext.current; val scope=rememberCoroutineScope(); var refresh by remember { mutableIntStateOf(0) }; val devices=remember(revision,refresh){hw.devices()}; var selected by remember { mutableStateOf("") }; val device=devices.firstOrNull{it.deviceName==selected}; var baud by remember { mutableStateOf("115200") }; var input by remember { mutableStateOf("") }; var raw by remember { mutableStateOf(false) }; var address by remember { mutableStateOf("") }; var page by remember { mutableStateOf("Dashboard") }
- val coordinator=remember(rootContext){StudioBox25Coordinator(rootContext)}
  var shared by remember { mutableStateOf<StudioBox25Coordinator.Scope?>(null) }
  var capabilityStatus by remember { mutableStateOf("OFFLINE_ONLY") }
  var attachmentKey by remember { mutableStateOf<String?>(null) }
@@ -722,6 +722,71 @@ private fun FlashMemoryExplorerWorkspace(hw:UsbHardwareManager,device:android.ha
             finally { busy=false }
         }
     }
+    var liveText by remember(device,revision) { mutableStateOf("") }
+    var liveBinding by remember(device,revision) { mutableStateOf<StudioBox25Coordinator.LiveBinding?>(null) }
+    var rootReady by remember { mutableStateOf(false) }
+    var fastbootReady by remember(device,revision) { mutableStateOf(false) }
+    val liveCancel=remember(device,revision) { java.util.concurrent.atomic.AtomicBoolean(false) }
+    DisposableEffect(device,revision) { onDispose { liveCancel.set(true) } }
+    LaunchedEffect(device,revision) {
+        while(true) {
+            val readiness=withContext(Dispatchers.IO) {
+                val d=device
+                val rootOk=runCatching { com.topjohnwu.superuser.Shell.getShell().isRoot }.getOrDefault(false)
+                val fastbootOk=d!=null && !(d.vendorId==0x10c4 && d.productId==0xea60) &&
+                    hw.devices().any { WriteGate.identity(it)==WriteGate.identity(d) } &&
+                    hw.usb.hasPermission(d) && hw.supportsFastboot(d)
+                rootOk to fastbootOk
+            }
+            rootReady=readiness.first;fastbootReady=readiness.second
+            liveBinding?.let { b ->
+                if(!coordinator.currentBinding(b) ||
+                    (b.transport==StudioBox25Coordinator.Transport.ROOT && !rootReady) ||
+                    (b.transport==StudioBox25Coordinator.Transport.FASTBOOT && !fastbootReady)) {
+                    liveText="";liveBinding=null
+                }
+            }
+            kotlinx.coroutines.delay(500)
+        }
+    }
+    fun inspectHost(inventory:MemoryExplorerEngine.HostInventory) {
+        work {
+            liveCancel.set(false);liveText="";liveBinding=null
+            status="Reading host kernel metadata"
+            val (binding,result)=withContext(Dispatchers.IO) {
+                val available={com.topjohnwu.superuser.Shell.getShell().isRoot}
+                check(available()) { "Root permission unavailable" }
+                val b=coordinator.attachRoot(DeviceIdentity.usb(0,0,"Tablet_Host_Root",null,false,java.util.UUID.randomUUID()),available)
+                b to engine.inspectHostInventory(coordinator,b,inventory,cancelled={liveCancel.get() || !active.get()})
+            }
+            if(active.get() && !liveCancel.get() && coordinator.currentBinding(binding)) {
+                liveBinding=binding;liveText=result.lines.joinToString("\n")
+                status="Host "+inventory.name+" metadata received (not a flash dump)"
+            }
+        }
+    }
+    fun inspectProduct() {
+        val d=device ?: return
+        work {
+            liveCancel.set(false);liveText="";liveBinding=null
+            status="Querying Fastboot product"
+            val (binding,result)=withContext(Dispatchers.IO) {
+                check(!(d.vendorId==0x10c4 && d.productId==0xea60) && hw.usb.hasPermission(d) && hw.supportsFastboot(d))
+                val command=coordinator.commandDiscovery.load(context).flatMap { it.commands }.firstOrNull {
+                    it.transport==DiscoveryTransport.FASTBOOT && it.effect==CommandEffect.READ &&
+                    it.parameters.isEmpty() && it.syntax in setOf("getvar product","getvar:product")
+                } ?: error("Approved product command unavailable")
+                val payload=coordinator.commandCenter.preview(CommandCenterSelection(command,emptyList(),lineEnding=CommandLineEnding.NONE))
+                val b=coordinator.attachNative(d,hw.identify(d),hw,StudioBox25Coordinator.Transport.FASTBOOT)
+                val target=CommandTargetBinding(b.scope.identity.folderName,WriteGate.identity(d),b.scope.sessionId,command.transport)
+                b to engine.inspectFastbootMetadata(coordinator,b,context,hw,d,CommandExecutionRequest(target,command,payload),cancelled={liveCancel.get() || !active.get()})
+            }
+            if(active.get() && !liveCancel.get() && coordinator.currentBinding(binding)) {
+                liveBinding=binding;liveText=result.ascii ?: "No response payload available"
+                status="Fastboot product identification: "+result.response.sanitizedSummary
+            }
+        }
+    }
     var importId by remember { mutableStateOf<String?>(null) }
     var importName by remember { mutableStateOf("") }
     var progressText by remember { mutableStateOf("") }
@@ -762,6 +827,16 @@ private fun FlashMemoryExplorerWorkspace(hw:UsbHardwareManager,device:android.ha
         Text("Selected USB target: "+(device?.let { "%04X:%04X".format(it.vendorId,it.productId) } ?: "None"))
         Text("Hardware capability: "+capability.name)
         Text("Live flash reads unavailable. A serial bridge does not establish memory access.")
+        Text("Host metadata requires root. Starting an inspection switches the active session.")
+        Text(if(rootReady) "Root available" else "Root unavailable")
+        OutlinedButton(enabled=!busy && rootReady,onClick={inspectHost(MemoryExplorerEngine.HostInventory.BLOCK)}) { Text("Inspect /proc/partitions") }
+        OutlinedButton(enabled=!busy && rootReady,onClick={inspectHost(MemoryExplorerEngine.HostInventory.MTD)}) { Text("Inspect /proc/mtd") }
+        Text("Fastboot product identification only — not partition enumeration or flash dumping.")
+        OutlinedButton(enabled=!busy && fastbootReady,onClick={inspectProduct()}) { Text("Fastboot getvar product") }
+        if(device?.vendorId==0x10c4 && device.productId==0xea60) Text("CP210x serial bridge: flash access blocked.")
+        if(busy) OutlinedButton(onClick={liveCancel.set(true)}) { Text("Cancel live inspection") }
+        if(liveText.isNotEmpty()) Text(liveText,fontFamily=FontFamily.Monospace)
+
     } }
     Button(enabled=!busy && importId==null,onClick={
         try { importId=activity?.beginSafOperation("firmware-import") ?: error("Activity unavailable");picker.launch(arrayOf("*/*")) }
