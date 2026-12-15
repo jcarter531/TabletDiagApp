@@ -18,7 +18,10 @@ dependencies {
  implementation("com.github.mik3y:usb-serial-for-android:3.8.1")
 }
 
-dependencies { testImplementation("junit:junit:4.13.2") }
+dependencies {
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
+}
 android {
     val persistentKey = System.getenv("STUDIOBOX_KEYSTORE")
     if (!persistentKey.isNullOrBlank()) {
