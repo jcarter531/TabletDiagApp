@@ -8,6 +8,73 @@ import java.util.UUID
 /** Read-only coordinator. No hardware transport is enabled by this class. */
 class MemoryExplorerEngine(private val storage:DumpStorageManager) {
     private val analyzer=FirmwareAnalyzerEngine()
+    companion object { const val MAX_IMPORT_BYTES=512L*1024*1024 }
+    data class ImportMetadata(val displayName:String,val declaredSize:Long?)
+    data class ImportedFirmware(val file:File,val metadata:ImportMetadata,val actualSize:Long)
+    class ImportAccessException(cause:SecurityException):java.io.IOException("Document access denied or revoked; select the document again",cause)
+    private fun requireContentUri(uri:android.net.Uri) {
+        require(uri.scheme=="content" && !uri.authority.isNullOrBlank()) { "SAF content URI required" }
+    }
+    fun resolveImportMetadata(resolver:android.content.ContentResolver,uri:android.net.Uri):ImportMetadata {
+        requireContentUri(uri)
+        try {
+            var name="Imported firmware"
+            var size:Long?=null
+            resolver.query(uri,arrayOf(android.provider.OpenableColumns.DISPLAY_NAME,android.provider.OpenableColumns.SIZE),null,null,null)?.use { cursor ->
+                if(cursor.moveToFirst()) {
+                    val n=cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                    val z=cursor.getColumnIndex(android.provider.OpenableColumns.SIZE)
+                    if(n>=0 && !cursor.isNull(n)) name=SecurityPolicy.displayName(cursor.getString(n)).take(255).ifBlank { "Imported firmware" }
+                    if(z>=0 && !cursor.isNull(z)) size=cursor.getLong(z).takeIf { it>=0 }
+                }
+            }
+            return ImportMetadata(name,size)
+        } catch(e:SecurityException) { throw ImportAccessException(e) }
+    }
+    /** Worker-thread only. Copies into private cache; never opens a hardware transport. */
+    fun importFromSaf(context:android.content.Context,uri:android.net.Uri,
+                      cancelled:()->Boolean={false},progress:(Long,Long?)->Unit={_,_->}):ImportedFirmware {
+        requireContentUri(uri)
+        fun checkCancelled() { if(cancelled() || Thread.currentThread().isInterrupted) throw java.util.concurrent.CancellationException("Firmware import cancelled") }
+        checkCancelled()
+        val resolver=context.contentResolver
+        val metadata=resolveImportMetadata(resolver,uri)
+        require(metadata.declaredSize==null || metadata.declaredSize<=MAX_IMPORT_BYTES) { "Firmware exceeds 512 MiB limit" }
+        checkCancelled()
+        val directory=File(context.cacheDir,"firmware-imports")
+        check(directory.isDirectory || directory.mkdirs()) { "Cannot create import directory" }
+        val file=File.createTempFile("firmware-",".img",directory)
+        var complete=false
+        try {
+            var total=0L
+            progress(0,metadata.declaredSize)
+            checkCancelled()
+            val input=resolver.openInputStream(uri) ?: throw java.io.IOException("Document input unavailable")
+            input.use { source ->
+                file.outputStream().buffered().use { destination ->
+                    val buffer=ByteArray(64*1024)
+                    while(true) {
+                        checkCancelled()
+                        val count=source.read(buffer)
+                        if(count<0) break
+                        if(count==0) throw java.io.IOException("Document provider returned an empty read")
+                        require(count.toLong()<=MAX_IMPORT_BYTES-total) { "Firmware exceeds 512 MiB limit" }
+                        checkCancelled()
+                        destination.write(buffer,0,count)
+                        total+=count
+                        progress(total,metadata.declaredSize)
+                    }
+                }
+            }
+            checkCancelled()
+            require(total>0) { "Firmware image is empty" }
+            require(metadata.declaredSize==null || metadata.declaredSize==total) { "Document size changed or import incomplete" }
+            check(file.length()==total) { "Imported file length mismatch" }
+            complete=true
+            return ImportedFirmware(file,metadata,total)
+        } catch(e:SecurityException) { throw ImportAccessException(e) }
+        finally { if(!complete) file.delete() }
+    }
     data class Analysis(val checksum:Sha256ChecksumRecord,val signatures:List<FirmwareSignature>,
                         val partitions:MemoryPartitionTable?,val partitionError:String?)
     fun hardwareState(target:CommandTargetBinding?,connected:Boolean,permission:Boolean):MemoryExplorerState =
