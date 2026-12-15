@@ -94,6 +94,13 @@ jobs:
                   'app/src/main/java/com/tabletdiag/IntelligenceWorkspaceScreen.kt',
                   'app/src/test/java/com/tabletdiag/AutonomousDiscoveryRegressionTest.kt',
               ]
+              required += [
+                  'app/src/main/java/com/tabletdiag/ProtocolResponseValidator.kt',
+                  'app/src/main/java/com/tabletdiag/SerialByteExchangeAdapter.kt',
+                  'app/src/main/java/com/tabletdiag/GuardedSerialTransportCore.kt',
+                  'app/src/main/java/com/tabletdiag/GuardedTransportSession.kt',
+              ]
+              assert len(protected) == 82, f'Expected 82 protected overlays, found {len(protected)}'
               assert all(root / p in protected and (root / p).is_file() for p in required), 'Missing 2.6 overlay'
               assert sum(p.suffix == '.kt' for p in protected) >= 60, 'Missing Kotlin overlays'
           saved = {p: p.read_bytes() for p in protected} if branch in ('2.5-beta','2.6-beta') else {}
@@ -175,7 +182,7 @@ jobs:
           roots=[ET.parse(p).getroot() for p in glob.glob('app/build/test-results/testDebugUnitTest/TEST-*.xml')]
           assert roots, 'No JUnit XML results'
           counts={k:sum(int(r.get(k,0)) for r in roots) for k in ('tests','failures','errors','skipped')}
-          assert counts['tests']=={'2.6-beta':819,'2.5-beta':539,'main':25}[os.environ['GITHUB_REF_NAME']] and all(counts[k]==0 for k in ('failures','errors','skipped')), counts
+          assert counts['tests']=={'2.6-beta':821,'2.5-beta':539,'main':25}[os.environ['GITHUB_REF_NAME']] and all(counts[k]==0 for k in ('failures','errors','skipped')), counts
           if os.environ['GITHUB_REF_NAME']=='2.5-beta':
               memory_ui=[r for r in roots if r.get('name')=='com.tabletdiag.MemoryExplorerUiIntegrationTest']
               assert len(memory_ui)==1 and int(memory_ui[0].get('tests',0))==30, 'MemoryExplorerUiIntegrationTest must run all 30 tests'
@@ -193,7 +200,7 @@ jobs:
               assert len(saf)==1 and int(saf[0].get('tests',0))==26, 'SafAndWorkspaceRecoveryTest must run all 26 tests'
           if os.environ['GITHUB_REF_NAME']=='2.6-beta':
               autonomous=[r for r in roots if r.get('name')=='com.tabletdiag.AutonomousDiscoveryRegressionTest']
-              assert len(autonomous)==1 and int(autonomous[0].get('tests',0))==40, 'All 40 autonomous regression tests required'
+              assert len(autonomous)==1 and int(autonomous[0].get('tests',0))==42, 'All 42 autonomous regression tests required'
           print('JUNIT:',counts,'passed=',counts['tests']-counts['failures']-counts['errors']-counts['skipped'])
           PY
       - name: Upload JUnit XML
