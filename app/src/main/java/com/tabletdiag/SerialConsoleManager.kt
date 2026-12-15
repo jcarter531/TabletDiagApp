@@ -22,6 +22,14 @@ class SerialConsoleManager(private val context: Context, private val hardware: U
     private val engine = SerialBleConnectionEngine(bleAuthorization)
     private var generation = 0L
     private var logger: PersistentLoggingEngine? = null
+    private var ownerScope: StudioBox25Coordinator.Scope? = null
+    private var ownerInvalidated: (() -> Unit)? = null
+    /** Bind before connecting; callback is dispatched outside the manager lock. */
+    @Synchronized fun bindSession(scope: StudioBox25Coordinator.Scope, onInvalidated: () -> Unit) {
+        check(port == null && gatt == null && exchange == null)
+        ownerScope = scope
+        ownerInvalidated = onInvalidated
+    }
     private var active: SerialBleConnectionEngine.ActiveWrite? = null
     private var chunk: ByteArray? = null
     enum class ResponseEnd { IDLE, DELIMITER, TIMEOUT, CANCELLED, DISCONNECTED, FAILED, LIMIT }
@@ -29,7 +37,7 @@ class SerialConsoleManager(private val context: Context, private val hardware: U
         val end: ResponseEnd, val deliveryUncertain: Boolean) {
         val rxBytes: Int get() = rx.size
     }
-    private class Exchange(val generation: Long, val limit: Int, val delimiter: ByteArray?) {
+    private class Exchange(val generation: Long, val limit: Int, val delimiter: ByteArray?, val deadline: Long) {
         val rx = ByteArrayOutputStream()
         var txBytes = 0
         var txSucceeded = false
@@ -76,16 +84,17 @@ class SerialConsoleManager(private val context: Context, private val hardware: U
         require(delimiter == null || delimiter.size in 1..256)
         val payload = bytes.copyOf()
         val deadline = System.nanoTime() + timeoutMillis * 1000000L
+        check(!cancelled()) { "Cancelled" }
         val e = synchronized(this) {
             check(exchange == null && active == null) { "Transport busy" }
-            check(!cancelled()) { "Cancelled" }
             check((serialDevice?.let { WriteGate.identity(it) } ?: bleIdentity) == expectedIdentity) 
-            Exchange(generation,maxRxBytes,delimiter?.copyOf()).also { exchange = it }
+            Exchange(generation,maxRxBytes,delimiter?.copyOf(),deadline).also { exchange = it }
         }
         try {
+            val cancelledBeforeSend = cancelled()
             synchronized(this) {
                 if (e.generation != generation || e.end != null) e.end = ResponseEnd.DISCONNECTED
-                else if (cancelled()) e.end = ResponseEnd.CANCELLED
+                else if (cancelledBeforeSend) e.end = ResponseEnd.CANCELLED
                 else try { sendInternal(payload,token) } catch (_: Exception) {
                     e.end = ResponseEnd.FAILED
                 }
@@ -94,10 +103,10 @@ class SerialConsoleManager(private val context: Context, private val hardware: U
                 val stop = cancelled()
                 val result = synchronized(this) {
                     val now = System.nanoTime()
-                    if (e.generation != generation) e.end = ResponseEnd.DISCONNECTED
-                    else if (stop) e.end = ResponseEnd.CANCELLED
-                    else if (now >= deadline) e.end = ResponseEnd.TIMEOUT
-                    else if (gatt != null && (!hasBlePermission() || !bleAuthorization.allowed(bleAddress ?: ""))) e.end = ResponseEnd.DISCONNECTED
+                    if (e.generation != generation) { if(e.end == null) e.end = ResponseEnd.DISCONNECTED }
+                    else if (!transportPermitted()) { e.end = ResponseEnd.DISCONNECTED; event("Transport detached or permission revoked", true); close() }
+                    else if (stop && (e.end == null || active != null)) e.end = ResponseEnd.CANCELLED
+                    else if (now >= deadline && (e.end == null || active != null)) e.end = ResponseEnd.TIMEOUT
                     else if (e.txSucceeded && e.end == null && e.rx.size() > 0 && now-e.lastRx >= idleMillis*1000000L) e.end = ResponseEnd.IDLE
                     if (e.end != null && (!e.txSucceeded && active != null)) {
                         if (e.end != ResponseEnd.DELIMITER && e.end != ResponseEnd.LIMIT) { e.uncertain = true; close() }
@@ -116,6 +125,11 @@ class SerialConsoleManager(private val context: Context, private val hardware: U
             }
             payload.fill(0)
         }
+    }
+    private fun transportPermitted(): Boolean {
+        val d = serialDevice
+        return if(d != null) hardware.usb.hasPermission(d) && hardware.devices().any { WriteGate.identity(it)==WriteGate.identity(d) }
+        else gatt != null && hasBlePermission() && bleAuthorization.allowed(bleAddress ?: "")
     }
     private var bleAddress: String? = null
     private val bleIdentity: String? get() = bleAddress?.let { BluetoothAuthorization.identity(it) }
@@ -146,9 +160,9 @@ class SerialConsoleManager(private val context: Context, private val hardware: U
     @Synchronized fun connect(d: UsbDevice, framing: SerialBleConnectionEngine.Framing) {
         framing.validate()
         check(exchange == null) { "Command exchange busy" }
-        close()
+        closeTransport(false)
         val driver = UsbSerialProber.getDefaultProber().probeDevice(d) ?: error("Unsupported serial device")
-        logger = PersistentLoggingEngine(context.filesDir, WriteGate.identity(d))
+        logger = ownerScope?.logger ?: PersistentLoggingEngine(context.filesDir, WriteGate.identity(d))
         val token = engine.detectUsbSerial(WriteGate.identity(d))
         generation = token
         event("USB device detected")
@@ -173,6 +187,7 @@ class SerialConsoleManager(private val context: Context, private val hardware: U
                     override fun onNewData(data: ByteArray) {
                         synchronized(this@SerialConsoleManager) {
                             if (generation == token && port === p) {
+                                if (!transportPermitted()) { event("USB permission lost or device detached",true); close(); return }
                                 record(PersistentLoggingEngine.Direction.RX, data)
                                 acceptRx(data)
                                 receive(data)
@@ -207,9 +222,9 @@ class SerialConsoleManager(private val context: Context, private val hardware: U
             throw SecurityException("Bluetooth connect permission required")
         }
         check(exchange == null) { "Command exchange busy" }
-        close()
+        closeTransport(false)
         val adapter = context.getSystemService(BluetoothManager::class.java).adapter ?: error("Bluetooth unavailable")
-        logger = PersistentLoggingEngine(context.filesDir, BluetoothAuthorization.identity(normalized))
+        logger = ownerScope?.logger ?: PersistentLoggingEngine(context.filesDir, BluetoothAuthorization.identity(normalized))
         bleAddress = normalized
         val token = engine.detect(normalized)
         generation = token
@@ -221,7 +236,7 @@ class SerialConsoleManager(private val context: Context, private val hardware: U
                 override fun onConnectionStateChange(g: BluetoothGatt, s: Int, n: Int) {
                     synchronized(this@SerialConsoleManager) {
                         if (g !== gatt || token != generation) return
-                        if (!hasBlePermission()) { close(); return }
+                        if (!hasBlePermission()) { event("BLE permission revoked",true); close(); return }
                         try {
                         if (s != 0 || n != BluetoothProfile.STATE_CONNECTED || !g.discoverServices()) {
                             event("BLE connection lost or discovery failed", true)
@@ -265,6 +280,7 @@ class SerialConsoleManager(private val context: Context, private val hardware: U
                         if (g !== gatt || token != generation || c.uuid != SerialBleConnectionEngine.TX ||
                             c.service.uuid != SerialBleConnectionEngine.SERVICE) return
                         if (engine.currentState() !in setOf(SerialBleConnectionEngine.State.TransportReady, SerialBleConnectionEngine.State.UserAuthorized)) return
+                        if (!hasBlePermission()) { event("BLE permission revoked",true); close(); return }
                         val data = c.value.copyOf()
                         record(PersistentLoggingEngine.Direction.RX, data)
                         acceptRx(data)
@@ -307,7 +323,9 @@ class SerialConsoleManager(private val context: Context, private val hardware: U
             check(engine.authorizeUsbSerial(generation, true))
             try {
                 exchange?.uncertain = true
-                p.write(bytes, 1000)
+                val remaining = exchange?.let { (it.deadline-System.nanoTime())/1000000L } ?: 1000L
+                check(remaining > 0) { "Request deadline expired" }
+                p.write(bytes, remaining.coerceIn(1,1000).toInt())
                 exchange?.let { it.txBytes = bytes.size; it.txSucceeded = true; it.uncertain = false }
                 record(PersistentLoggingEngine.Direction.TX, bytes)
             } catch (e: Exception) {
@@ -333,17 +351,19 @@ class SerialConsoleManager(private val context: Context, private val hardware: U
                     c.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
                     try { requireBlePermission(); g.writeCharacteristic(c) } catch (_: SecurityException) { false }
                 }
-            }, { success -> exchange?.let { it.txSucceeded = success; it.uncertain = !success; if (!success) it.end = ResponseEnd.FAILED }; event(if (success) "BLE write completed" else "BLE write stopped; delivery uncertain", !success) }))
+            }, { success -> exchange?.let { it.txSucceeded = success; it.uncertain = !success; if (!success && it.end == null) it.end = ResponseEnd.FAILED }; event(if (success) "BLE write completed" else "BLE write stopped; delivery uncertain", !success) }))
         }
         if (engine.currentState() == SerialBleConnectionEngine.State.Disconnected) close()
     }
-    @Synchronized override fun close() {
+    @Synchronized override fun close() { closeTransport(true) }
+    private fun closeTransport(invalidateOwner: Boolean) {
         exchange?.let { if (it.end == null) it.end = ResponseEnd.DISCONNECTED; if (active != null) it.uncertain = true }
         val oldGatt = gatt
         bleAddress = null
         gatt = null
         tx = null
         active = null
+        chunk?.fill(0)
         chunk = null
         engine.invalidateOutstandingWrites(generation)
         bleAuthorization.reset()
@@ -360,5 +380,11 @@ class SerialConsoleManager(private val context: Context, private val hardware: U
         try { oldGatt?.close() } catch (_: SecurityException) { }
         logger?.operation("Transport disconnected")
         logger = null
+        if(invalidateOwner) {
+            val callback = ownerInvalidated
+            ownerScope = null
+            ownerInvalidated = null
+            if(callback != null) android.os.Handler(android.os.Looper.getMainLooper()).post { callback() }
+        }
     }
 }
