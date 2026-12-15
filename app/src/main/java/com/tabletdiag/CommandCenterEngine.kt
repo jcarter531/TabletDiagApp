@@ -152,12 +152,15 @@ class CommandCenterEngine {
         return result
     }
 
-    /** Native bulk transport currently exposes decoded messages, not aggregate
-     * wire counters or raw response buffers. Null means unavailable, never zero.
-     * The existing bulk journal remains the source of actual packet counts. */
+    /** Wire counts include protocol framing; display bytes are bounded response
+     * payloads, not a wire dump. Null means no transport measurement available. */
     data class NativeCommandResult(val response: CommandDeviceResponse,
         val transmittedByteCount: Int?=null, val receivedByteCount: Int?=null,
-        val ascii: String?=null, val hex: String?=null)
+        val ascii: String?=null, val hex: String?=null,
+        val exactTransmittedByteCount: Long?=transmittedByteCount?.toLong(),
+        val exactReceivedByteCount: Long?=receivedByteCount?.toLong(),
+        val responseTruncated: Boolean=false,
+        val authenticationBytesExcluded: Boolean=false)
 
     fun executeActiveNative(coordinator: StudioBox25Coordinator,
         active: StudioBox25Coordinator.LiveBinding, context: Context,
@@ -176,11 +179,11 @@ class CommandCenterEngine {
         check(if(expected==DiscoveryTransport.ADB) hw.supportsAdb(device) else hw.supportsFastboot(device)) {
             "Requested native interface unavailable"
         }
-        val response=execute(context,hw,device,request,
+        val result=executeMeasured(context,hw,device,request,
             { if(coordinator.currentBinding(active)) request.target else null },cancelled,
             active.scope.logger)
-        coordinator.recordTransport(active,response.state==CommandResponseState.COMPLETED)
-        return NativeCommandResult(response)
+        coordinator.recordTransport(active,result.response.state==CommandResponseState.COMPLETED)
+        return result
     }
 
     /** Only existing policy-approved USB diagnostics are enabled here.
@@ -188,7 +191,13 @@ class CommandCenterEngine {
      * No generic write, serial, BLE or programming path is introduced. */
     fun execute(context:Context,hw:UsbHardwareManager,device:UsbDevice,
                 request:CommandExecutionRequest,currentBinding:()->CommandTargetBinding?,
-                cancelled:()->Boolean={false}, sharedJournal:PersistentLoggingEngine?=null):CommandDeviceResponse {
+                cancelled:()->Boolean={false}, sharedJournal:PersistentLoggingEngine?=null):CommandDeviceResponse =
+        executeMeasured(context,hw,device,request,currentBinding,cancelled,sharedJournal).response
+
+    private fun executeMeasured(context:Context,hw:UsbHardwareManager,device:UsbDevice,
+                request:CommandExecutionRequest,currentBinding:()->CommandTargetBinding?,
+                cancelled:()->Boolean, sharedJournal:PersistentLoggingEngine?):NativeCommandResult {
+        var snapshot:UsbBulkTransport.TransferSnapshot?=null
         check(running.compareAndSet(false,true)) { "Command already running" }
         val start=Instant.now()
         var state=CommandResponseState.FAILED
@@ -241,8 +250,10 @@ class CommandCenterEngine {
                                     // Raw bytes are logged by UsbBulkTransport, not reconstructed
                                     // from decoded strings. Do not duplicate secret-bearing output.
                                 }
-                                if(protocol==1) transport.adbShell(wire,output)
-                                else transport.fastboot(wire,log=output)
+                                try {
+                                    if(protocol==1) transport.adbShell(wire,output)
+                                    else transport.fastboot(wire,log=output)
+                                } finally { snapshot=transport.transferSnapshot() }
                             }
                         } finally { connection.close() }
                         state=when {
@@ -257,9 +268,24 @@ class CommandCenterEngine {
         } catch(e:Exception) {
             state=when { cancelled() -> CommandResponseState.CANCELLED; currentBinding()!=request.target -> CommandResponseState.DISCONNECTED; e is SecurityException -> CommandResponseState.AUTHORIZATION_DENIED; else -> CommandResponseState.FAILED }
         } finally { running.set(false) }
-        // Existing backend does not expose exact aggregate RX count or digest.
-        // Zero here means no response bytes captured by this engine, not zero wire bytes.
-        return CommandDeviceResponse(request.requestId,request.target,start,maxOf(start,Instant.now()),state,0,
-            sanitizedSummary="Command Center: "+state.name+"; raw transport journal separate")
+        val measured=snapshot
+        val bytes=measured?.response ?: byteArrayOf()
+        val digest=if(bytes.isEmpty()) null else java.security.MessageDigest.getInstance("SHA-256")
+            .digest(bytes).joinToString("") { "%02x".format(Locale.ROOT,it.toInt() and 255) }
+        val summary="Command Center: "+state.name+
+            (measured?.let { "; wire TX="+it.transmittedByteCount+"; wire RX="+it.receivedByteCount+
+                "; captured response="+bytes.size+(if(it.responseTruncated) " (truncated)" else "") } ?: "; wire counts unavailable")
+        val response=CommandDeviceResponse(request.requestId,request.target,start,maxOf(start,Instant.now()),
+            state,bytes.size,digest,summary,measured?.responseTruncated==true)
+        fun legacyCount(n:Long?)=n?.takeIf { it in 0..Int.MAX_VALUE.toLong() }?.toInt()
+        val display=measured?.let { buildString {
+            for(b in bytes) { val n=b.toInt() and 255
+                append(if(n==9 || n==10 || n==13 || n in 32..126) n.toChar() else '.')
+            }
+        } }
+        return NativeCommandResult(response,legacyCount(measured?.transmittedByteCount),
+            legacyCount(measured?.receivedByteCount),display,measured?.let { hex(bytes) },
+            measured?.transmittedByteCount,measured?.receivedByteCount,
+            measured?.responseTruncated==true,measured?.authenticationBytesExcluded==true)
     }
 }
