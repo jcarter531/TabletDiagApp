@@ -20,17 +20,99 @@ class StudioBox26Coordinator(
     private var attachment: Attachment? = null
     private var saved: DeviceIntelligenceDatabase.Snapshot? = null
 
+    private val registry = VerifiedOperationRegistry(transport) { saved?.record }
+    private var target: CommandTargetBinding? = null
+    private data class Pending(val resolved: VerifiedOperationRegistry.Resolved,
+        val target: CommandTargetBinding, val token: String)
+    private var pending: Pending? = null
+
+    private fun clearOperations() {
+        registry.clear()
+        target = null
+        pending = null
+    }
+
+    /** Trusted backend registration only; never promote learned usage text.
+     * The live authorization identity is supplied by the existing transport owner. */
+    @Synchronized internal fun registerVerifiedOperation(
+        selection: DynamicDeviceControlInterface.Selection,
+        template: VerifiedOperationRegistry.Template,
+        liveTarget: CommandTargetBinding
+    ) {
+        val a = current()
+        require(liveTarget.deviceFolder == a.binding.scope.identity.folderName &&
+            liveTarget.connectionSession == a.binding.scope.sessionId &&
+            liveTarget.transport == template.command.transport)
+        if (target != null && target != liveTarget) clearOperations()
+        registry.register(selection, template)
+        target = liveTarget
+        pending = null
+    }
+
+    @Synchronized fun executableOperationIds(): Set<String> {
+        refresh()
+        if (target == null || transport.state().authorization !=
+            StudioBox25Coordinator.Authorization.EXTERNAL_GATE_ARMED) return emptySet()
+        return registry.executableIds()
+    }
+
+    /** Call only after explicit user approval of the exact selection.
+     * Parameters are opaque choice IDs, never arbitrary wire bytes. */
+    @Synchronized fun prepareOperationConfirmation(operationId: String, parameters: String? = null): String {
+        pending = null
+        val a = current()
+        val resolved = checkNotNull(registry.resolve(
+            DynamicDeviceControlInterface.Selection(operationId, parameters)))
+        val t = checkNotNull(target)
+        check(resolved.binding === a.binding && t.connectionSession == a.binding.scope.sessionId)
+        check(transport.state().authorization == StudioBox25Coordinator.Authorization.EXTERNAL_GATE_ARMED)
+        check(valid(a))
+        val token = Confirmation.issue(t.authorizationIdentity, PayloadAction.serial(resolved.preview.bytes()))
+        pending = Pending(resolved, t, token)
+        return token
+    }
+
+    /** Worker-thread execution. The existing manager consumes the actual grant;
+     * this layer additionally binds it to the original registry entry and session. */
+    fun requestOperationExecution(operationId: String, parameters: String? = null,
+        confirmationToken: String, cancelled: () -> Boolean = { false },
+        observed: (SerialConsoleManager.IntelligenceObservation) -> Unit
+    ): SerialConsoleManager.ExchangeResult {
+        val grant = synchronized(this) {
+            val p = checkNotNull(pending)
+            pending = null
+            val a = current()
+            val resolved = registry.resolve(DynamicDeviceControlInterface.Selection(operationId, parameters))
+            check(p.token == confirmationToken && resolved === p.resolved &&
+                p.target == target && p.resolved.binding === a.binding && valid(a))
+            check(transport.state().authorization == StudioBox25Coordinator.Authorization.EXTERNAL_GATE_ARMED)
+            p
+        }
+        val stop = {
+            cancelled() || synchronized(this) {
+                refresh()
+                target != grant.target || registry.resolve(grant.resolved.selection) !== grant.resolved ||
+                    !transport.currentBinding(grant.resolved.binding)
+            }
+        }
+        check(!stop())
+        return confirmedSerialRequest(grant.target.authorizationIdentity, grant.resolved.preview.bytes(),
+            confirmationToken, cancelled = stop, observed = observed)
+    }
+
     /** Invoke on attachment and before rendering controls. Reconnects reload metadata,
      * never authorization. Missing or corrupt records cannot enable an operation. */
     @Synchronized fun refresh(): DeviceIntelligenceDatabase.Snapshot? {
         val binding = transport.activeBinding()
         if (binding == null || !transport.currentBinding(binding)) {
+            clearOperations()
             attachment?.cancelled?.set(true)
             attachment = null
             saved = null
             return null
         }
         if (attachment?.binding !== binding) {
+            clearOperations()
             attachment?.cancelled?.set(true)
             attachment = Attachment(binding)
             saved = try { database.load(binding.scope.identity) }
@@ -63,6 +145,7 @@ class StudioBox26Coordinator(
     /** Fresh firmware metadata must be supplied by a trusted observation, not guessed from a string. */
     @Synchronized fun reconcileFirmware(version: String?, sha256: String?): DeviceIntelligenceDatabase.Snapshot? {
         val a = current()
+        clearOperations()
         val next = database.reconcile(a.binding.scope.identity,version,sha256)
         check(valid(a))
         saved = next
@@ -73,6 +156,7 @@ class StudioBox26Coordinator(
         val a = current()
         require(snapshot.record.deviceFolder == a.binding.scope.identity.folderName)
         check(valid(a))
+        clearOperations()
         database.save(a.binding.scope.identity,snapshot)
         check(valid(a))
         saved = database.load(a.binding.scope.identity)
@@ -112,6 +196,7 @@ class StudioBox26Coordinator(
     @Synchronized private fun cancelAttachment(a: Attachment) {
         a.cancelled.set(true)
         if (attachment === a) {
+            clearOperations()
             attachment = null
             saved = null
             if (transport.currentBinding(a.binding)) transport.reset()
@@ -121,9 +206,10 @@ class StudioBox26Coordinator(
     @Synchronized fun cancel() {
         val a = attachment
         if (a != null) cancelAttachment(a)
-        else { saved = null; transport.reset() }
+        else { clearOperations(); saved = null; transport.reset() }
     }
     @Synchronized fun onDisconnected() {
+        clearOperations()
         attachment?.cancelled?.set(true)
         attachment = null
         saved = null
