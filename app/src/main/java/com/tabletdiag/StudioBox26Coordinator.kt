@@ -79,6 +79,8 @@ class StudioBox26Coordinator(
     }
 
     private val protocolValidator = ProtocolResponseValidator()
+    private fun validateRuntimeResponse(query: String, rx: ByteArray, protocol: DiscoveryTransport) =
+        protocolValidator.validate(query,rx,protocol)
     private data class IdentityCapture(val binding: StudioBox25Coordinator.LiveBinding,
         val target: CommandTargetBinding, val version: String, val serialFingerprint: String? = null)
     private var identityCapture: IdentityCapture? = null
@@ -112,7 +114,7 @@ class StudioBox26Coordinator(
             val exchange = confirmedSerialRequest(liveTarget.authorizationIdentity,payload,
                 confirmationToken,cancelled=stop) {}
             val digest = TransportEvidenceVerifier(binding,manager,liveTarget).validate(profile,payload,exchange)
-            val match = checkNotNull(protocolValidator.validate(query,exchange.rx,liveTarget.transport))
+            val match = checkNotNull(validateRuntimeResponse(query,exchange.rx,liveTarget.transport))
             check(match.responseSha256 == digest && !stop())
             if (query == "Custom CheckVersion") {
                 identityCapture = IdentityCapture(binding,liveTarget,checkNotNull(match.value))
@@ -142,10 +144,28 @@ class StudioBox26Coordinator(
                 else IntelligenceTransport.USB_SERIAL,listOf(evidence),needsRevalidation=false)
             val item = DeviceIntelligenceDatabase.StoredTemplate(DynamicDeviceControlInterface.Selection(id),
                 VerifiedOperationRegistry.Template(command,emptyMap(),lineEnding,profile.framing.framing,evidence))
-            val record = DeviceIntelligenceRecord(binding.scope.identity.folderName,null,profile,listOf(op),
-                Instant.now(),runtimeIdentity=runtime)
+            val prior = saved
+            val priorRuntime = prior?.record?.runtimeIdentity
+            val sameIdentity = priorRuntime != null &&
+                priorRuntime.sessionId == runtime.sessionId &&
+                priorRuntime.targetModel == runtime.targetModel &&
+                priorRuntime.firmwareVersion == runtime.firmwareVersion &&
+                priorRuntime.serialOrNodeFingerprint == runtime.serialOrNodeFingerprint &&
+                prior?.record?.hardware == profile && target == liveTarget
+            val retained = if (sameIdentity) prior?.templates.orEmpty().filter {
+                it.selection.operationId != id &&
+                    it.template.evidence.sessionId == binding.scope.sessionId &&
+                    it.template.evidence.firmwareSha256 == null &&
+                    it.template.command.effect == CommandEffect.READ
+            } else emptyList()
+            val retainedIds = retained.map { it.selection.operationId }.toSet()
+            val operations = prior?.record?.operations.orEmpty().filter {
+                it.control.operationId in retainedIds && it.hasExecutionEvidence
+            } + op
+            val record = DeviceIntelligenceRecord(binding.scope.identity.folderName,null,profile,operations,
+                Instant.now(),runtimeIdentity=if(sameIdentity) priorRuntime else runtime)
             check(!stop())
-            acceptVerifiedProfile(binding,DeviceIntelligenceDatabase.Snapshot(record,runtime.firmwareVersion,listOf(item)),liveTarget)
+            acceptVerifiedProfile(binding,DeviceIntelligenceDatabase.Snapshot(record,runtime.firmwareVersion,retained + item),liveTarget)
             HardwareVerificationResult.VERIFIED
         } catch (_: Exception) {
             identityCapture = null
@@ -200,6 +220,7 @@ class StudioBox26Coordinator(
             if (binding.transport == StudioBox25Coordinator.Transport.USB_SERIAL)
                 check(profile.framing.confidence == IntelligenceConfidence.Verified &&
                     profile.framing.framing != null)
+            checkNotNull(validateRuntimeResponse(command.syntax,result.rx,liveTarget.transport))
             val verified = checkNotNull(verifier.verify(binding.scope.identity,profile,payload.copyOf(),result.rx.copyOf()))
             val item = verified.templates.single()
             check(item.selection == selection && item.template.command.copy(evidence=emptyList()) ==
