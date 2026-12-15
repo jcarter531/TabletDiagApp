@@ -231,6 +231,85 @@ class StudioBox25Coordinator(context: Context) : AutoCloseable {
         return checkNotNull(serialOwner)
     }
 
+    /** A session view is permanently bound to one attachment, never to the
+     * coordinator's next connection. The manager remains the sole I/O owner. */
+    @Synchronized internal fun guardedSession(expected: LiveBinding): GuardedTransportSession {
+        val manager = serialManager(expected)
+        return object : GuardedTransportSession {
+            override val sessionId = expected.scope.sessionId
+            override val protocol = if (expected.transport == Transport.USB_SERIAL)
+                DiscoveryTransport.USB_SERIAL else DiscoveryTransport.BLE_UART
+
+            override fun isSessionActive(): Boolean = synchronized(this@StudioBox25Coordinator) {
+                currentBinding(expected) && serialOwner === manager
+            }
+
+            override fun activeDeviceIdentity(): DeviceIdentity? =
+                if (isSessionActive()) expected.scope.identity else null
+
+            override fun activePortFraming(): SerialBleConnectionEngine.Framing? =
+                if (isSessionActive()) manager.activeSerialFraming() else null
+
+            override fun candidateFraming(): SerialFramingCandidate? =
+                if (isSessionActive()) manager.serialFramingCandidate() else null
+
+            override fun isAuthorized(expectedIdentity: String): Boolean =
+                synchronized(this@StudioBox25Coordinator) {
+                    if (!isSessionActive()) return@synchronized false
+                    val actual = device?.let { WriteGate.identity(it) }
+                        ?: bleAddress?.let { BluetoothAuthorization.identity(it) }
+                    actual == expectedIdentity &&
+                        state().authorization == Authorization.EXTERNAL_GATE_ARMED &&
+                        WriteGate.allowed(expectedIdentity, true)
+                }
+
+            override fun confirmedSerialRequest(expectedIdentity: String, payload: ByteArray,
+                token: String, timeoutMillis: Long, maxRxBytes: Int, usageQuery: Boolean,
+                sensitivePayload: Boolean, cancelled: () -> Boolean,
+                observed: (SerialConsoleManager.IntelligenceObservation) -> Unit
+            ): SerialConsoleManager.ExchangeResult {
+                val stop = { cancelled() || !isSessionActive() }
+                check(!stop() && isAuthorized(expectedIdentity))
+                return manager.executeIntelligenceRequest(expectedIdentity, payload, token,
+                    usageQuery=usageQuery, sensitivePayload=sensitivePayload,
+                    timeoutMillis=timeoutMillis, maxRxBytes=maxRxBytes, cancelled=stop) {
+                    if (!stop()) observed(it)
+                }
+            }
+
+            override fun addRevocationListener(listener: () -> Unit): AutoCloseable {
+                val removed = java.util.concurrent.atomic.AtomicBoolean(false)
+                val watch = object : Runnable {
+                    override fun run() {
+                        if (removed.get()) return
+                        val active = isSessionActive()
+                        val authorized = synchronized(this@StudioBox25Coordinator) {
+                            val id = device?.let { WriteGate.identity(it) }
+                                ?: bleAddress?.let { BluetoothAuthorization.identity(it) }
+                            active && id != null && isAuthorized(id)
+                        }
+                        if (!active || (wasAuthorized && !authorized)) {
+                            if (removed.compareAndSet(false,true)) listener()
+                        } else {
+                            wasAuthorized = authorized
+                            if (!removed.get()) handler.postDelayed(this, 100)
+                        }
+                    }
+                    private var wasAuthorized = synchronized(this@StudioBox25Coordinator) {
+                        val id = device?.let { WriteGate.identity(it) }
+                            ?: bleAddress?.let { BluetoothAuthorization.identity(it) }
+                        id != null && isAuthorized(id)
+                    }
+                }
+                handler.post(watch)
+                return AutoCloseable { removed.set(true); handler.removeCallbacks(watch) }
+            }
+
+            override fun revoke() { revokeTransport(expected) }
+            override fun close() { revoke() }
+        }
+    }
+
     @Synchronized fun state(): State {
         if (liveBinding?.transport == Transport.ROOT) {
             if (runCatching { rootAvailable?.invoke() == true }.getOrDefault(false).not()) reset()
