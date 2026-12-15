@@ -24,6 +24,10 @@ import java.util.UUID
 class StudioBox25Coordinator(context: Context) : AutoCloseable {
     enum class Workspace { COMMAND_DISCOVERY, COMMAND_CENTER, W960_THERMOSTAT, MEMORY_EXPLORER, SESSION_HISTORY_EXPORT }
     enum class Capability { OFFLINE_ONLY, USB_PERMISSION_MISSING, USB_CONNECTED_UNVERIFIED, USB_SERIAL_READY, BLE_CONNECTING, BLE_READY, BLE_PERMISSION_MISSING }
+    enum class Transport { USB, USB_SERIAL, BLE, ADB, FASTBOOT, ROOT }
+    data class LiveBinding(val scope: Scope, val transport: Transport, val generation: UUID)
+    private var liveBinding: LiveBinding? = null
+    private var rootAvailable: (() -> Boolean)? = null
     enum class Authorization { LOCKED, EXTERNAL_GATE_ARMED }
     data class Scope internal constructor(
         val identity: DeviceIdentity,
@@ -46,9 +50,9 @@ class StudioBox25Coordinator(context: Context) : AutoCloseable {
     private val monitor = object : Runnable {
         override fun run() {
             synchronized(this@StudioBox25Coordinator) {
-                if (closed || serialOwner == null) return
+                if (closed || scope == null) return
                 state()
-                if (serialOwner != null) handler.postDelayed(this, 500)
+                if (scope != null) handler.postDelayed(this, 500)
             }
         }
     }
@@ -61,9 +65,11 @@ class StudioBox25Coordinator(context: Context) : AutoCloseable {
         receive: (ByteArray)->Unit, status: (String)->Unit): Scope {
         check(hardware.supportsSerial(d)) { "USB serial interface unavailable" }
         val next = attach(d, identity)
+        liveBinding = LiveBinding(next, Transport.USB_SERIAL, UUID.randomUUID())
         val manager = ownedManager(next, hardware, receive, status)
         try {
             manager.connect(d, framing)
+            handler.removeCallbacks(monitor)
             handler.postDelayed(monitor, 500)
             return next
         } catch (e: Exception) { reset(); throw e }
@@ -78,9 +84,10 @@ class StudioBox25Coordinator(context: Context) : AutoCloseable {
         check(!cleanupPending)
         val session = UUID.randomUUID()
         val next = Scope(identity, session, PersistentLoggingEngine(root,
-            BluetoothAuthorization.identity(normalized), session), UUID.randomUUID())
+            BluetoothAuthorization.identity(normalized), session, identity = identity), UUID.randomUUID())
         scope = next
         bleAddress = normalized
+        liveBinding = LiveBinding(next, Transport.BLE, UUID.randomUUID())
         val manager = ownedManager(next, hardware, receive, status)
         try {
             manager.connectBle(normalized)
@@ -94,7 +101,7 @@ class StudioBox25Coordinator(context: Context) : AutoCloseable {
         receive: (ByteArray)->Unit, status: (String)->Unit): SerialConsoleManager {
         val manager = SerialConsoleManager(app, hardware, { bytes ->
             val copy = bytes.copyOf()
-            handler.post { if (current(expected)) receive(copy) }
+            handler.post { if (current(expected)) receive(copy) else copy.fill(0) }
         }, { message ->
             handler.post { if (current(expected)) status(message) }
         })
@@ -145,11 +152,73 @@ class StudioBox25Coordinator(context: Context) : AutoCloseable {
         val next = Scope(identity, session, logger, UUID.randomUUID())
         device = d
         scope = next
+        liveBinding = LiveBinding(next, Transport.USB, UUID.randomUUID())
+        handler.removeCallbacks(monitor)
+        handler.postDelayed(monitor, 500)
         logger.operation("Attachment session opened")
         return next
     }
 
+    /** Select a native transport only after descriptor and permission checks.
+     * This binds ownership, not authorization or a successful protocol handshake.
+     */
+    @Synchronized fun attachNative(d: UsbDevice, identity: DeviceIdentity,
+        hardware: UsbHardwareManager, transport: Transport): LiveBinding {
+        require(transport == Transport.ADB || transport == Transport.FASTBOOT)
+        check(if (transport == Transport.ADB) hardware.supportsAdb(d) else hardware.supportsFastboot(d)) {
+            "Requested native interface unavailable"
+        }
+        val next = attach(d, identity)
+        return LiveBinding(next, transport, UUID.randomUUID()).also {
+            liveBinding = it
+            next.logger.operation("Native interface selected: "+transport.name)
+        }
+    }
+
+    /** Root is a local diagnostic session, not evidence of downstream access. */
+    @Synchronized fun attachRoot(identity: DeviceIdentity, available: () -> Boolean): LiveBinding {
+        check(!closed && available()) { "Root access unavailable" }
+        reset()
+        check(!cleanupPending)
+        val session = UUID.randomUUID()
+        val next = Scope(identity, session, PersistentLoggingEngine(root, "local-root", session, identity = identity), UUID.randomUUID())
+        scope = next
+        rootAvailable = available
+        return LiveBinding(next, Transport.ROOT, UUID.randomUUID()).also {
+            liveBinding = it
+            next.logger.operation("Local root diagnostic session opened")
+            handler.postDelayed(monitor, 500)
+        }
+    }
+
+    @Synchronized fun activeBinding(): LiveBinding? {
+        state()
+        return liveBinding
+    }
+    @Synchronized fun currentBinding(expected: LiveBinding): Boolean {
+        state()
+        return !closed && liveBinding === expected && scope === expected.scope
+    }
+    @Synchronized fun recordTransport(expected: LiveBinding, success: Boolean): Boolean {
+        if (!currentBinding(expected)) return false
+        val label = "Transport "+expected.transport.name+" operation "+if(success) "completed" else "failed"
+        return if(success) expected.scope.logger.operation(label) else expected.scope.logger.error(label)
+    }
+    @Synchronized fun revokeTransport(expected: LiveBinding) {
+        if (liveBinding === expected) reset()
+    }
+    @Synchronized fun serialManager(expected: LiveBinding): SerialConsoleManager {
+        check(currentBinding(expected))
+        check(expected.transport == Transport.USB_SERIAL || expected.transport == Transport.BLE)
+        return checkNotNull(serialOwner)
+    }
+
     @Synchronized fun state(): State {
+        if (liveBinding?.transport == Transport.ROOT) {
+            if (runCatching { rootAvailable?.invoke() == true }.getOrDefault(false).not()) reset()
+            return State(Capability.OFFLINE_ONLY, Authorization.LOCKED, scope, workspace,
+                cleanupPending, scope?.logger?.storageFailure == false)
+        }
         val d = device
         val owner = serialOwner
         val address = bleAddress
@@ -243,6 +312,8 @@ class StudioBox25Coordinator(context: Context) : AutoCloseable {
         WriteGate.disarm()
         val old = scope
         scope = null
+        liveBinding = null
+        rootAvailable = null
         val owner = serialOwner
         serialOwner = null
         bleAddress = null
