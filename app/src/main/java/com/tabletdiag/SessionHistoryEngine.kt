@@ -11,8 +11,9 @@ import java.util.UUID
 import org.json.JSONObject
 
 /** Read-only history index. Never opens hardware or changes original records. */
-class SessionHistoryEngine(root:File) {
-    private val base=File(root,"hardware-logs").absoluteFile
+class SessionHistoryEngine(root:File, additionalRoots:List<File> = emptyList()) {
+    /** Explicit app-private storage roots only; never discover arbitrary external paths. */
+    private val bases=(listOf(root)+additionalRoots).map { File(it,"hardware-logs").absoluteFile }.distinct()
     private val folderPattern=Regex("[A-Za-z0-9_-]{1,128}")
     private val dated=Regex("(\\d{2}-\\d{2}-\\d{2})_UTC\\+0000_([0-9a-fA-F-]{36})")
     private val dayPattern=Regex("\\d{4}-\\d{2}-\\d{2}")
@@ -20,8 +21,7 @@ class SessionHistoryEngine(root:File) {
         HistoryLogKind.OPERATIONS to "Operations.txt",HistoryLogKind.ERRORS to "Errors.txt")
     private fun safe(f:File):Boolean = runCatching {
         val p=f.absoluteFile.toPath().normalize()
-        val b=base.toPath()
-        if(!p.startsWith(b) || f.absoluteFile.toPath()!=p || f.canonicalFile!=f.absoluteFile) return@runCatching false
+        if(bases.none { p.startsWith(it.toPath()) } || f.absoluteFile.toPath()!=p || f.canonicalFile!=f.absoluteFile) return@runCatching false
         var current:java.nio.file.Path?=p
         while(current!=null) {
             if(Files.isSymbolicLink(current)) return@runCatching false
@@ -49,17 +49,35 @@ class SessionHistoryEngine(root:File) {
         folder.matches(Regex("[0-9a-f]{64}"))->HistoryDeviceKind.LEGACY
         else->runCatching { HistoryDeviceKind.valueOf(str(j,"kind").orEmpty()) }.getOrDefault(HistoryDeviceKind.UNKNOWN)
     }
-    fun profiles():List<HistoryDeviceProfile> = children(base).filter { it.isDirectory && folderPattern.matches(it.name) }.mapNotNull { d ->
+    private fun profileDirectories()=bases.flatMap { children(it) }.filter { it.isDirectory && folderPattern.matches(it.name) }
+    private fun profile(d:File):HistoryDeviceProfile? {
+        if(!safe(d)) return null
         val j=json(File(d,"Device_Profile.json"))?.takeIf { str(it,"deviceFolder")==d.name }
-        runCatching { HistoryDeviceProfile(d.name,kind(d.name,j),str(j,"model"),
+        return runCatching { HistoryDeviceProfile(d.name,kind(d.name,j),str(j,"model"),
             (j?.opt("vendorId") as? Int),(j?.opt("productId") as? Int),j?.opt("stable") as? Boolean,
             time(j,"firstDetectedUtc"),time(j,"lastConnectedUtc"),str(j,"downstreamModel"),str(j,"firmwareVersion")) }.getOrNull()
+    }
+    fun profiles():List<HistoryDeviceProfile> = profileDirectories().mapNotNull(::profile)
+        .groupBy { it.deviceFolder }.values.map { group ->
+            // Conflicting metadata is not merged or used to establish identity.
+            if(group.distinct().size==1) group.first()
+            else HistoryDeviceProfile(group.first().deviceFolder,kind(group.first().deviceFolder,null))
+        }.sortedBy { it.deviceFolder }
+
+    private fun connectionType(folder:String,j:JSONObject?):String? {
+        val recorded=str(j,"connectionType")?.takeIf { it.length<=64 }
+        if(recorded!=null && recorded!="UNKNOWN") return recorded
+        return when(folder) {
+            "Tablet_Host_Root" -> "HOST_ROOT"
+            "Tablet_Host_Native" -> "HOST_NATIVE"
+            else -> recorded
+        }
     }
     private data class Located(val entry:HistorySessionEntry,val dir:File)
     private fun located():List<Located> {
         val result=mutableListOf<Located>()
-        for(profile in profiles()) {
-            val device=File(base,profile.deviceFolder)
+        for(device in profileDirectories()) {
+            val profile=profile(device) ?: continue
             fun add(dir:File,id:UUID,layout:HistorySessionLayout,start:Instant?) {
                 val ref=HistorySessionRef(profile.deviceFolder,id)
                 val j=json(File(dir,"Session_Metadata.json"))?.takeIf {
@@ -69,7 +87,8 @@ class SessionHistoryEngine(root:File) {
                 val ended=time(j,"endedUtc")?.takeIf { began==null || !it.isBefore(began) }
                 val logs=logNames.filterValues { regular(File(dir,it)) }.keys.toMutableSet()
                 if(diagnosticFiles(dir).isNotEmpty()) logs.add(HistoryLogKind.DIAGNOSTICS)
-                result.add(Located(HistorySessionEntry(ref,layout,profile.kind,began,ended,str(j,"connectionType"),logs,
+                if(!safe(dir)) return
+                result.add(Located(HistorySessionEntry(ref,layout,profile.kind,began,ended,connectionType(profile.deviceFolder,j),logs,
                     manifestFiles(dir).size,j!=null),dir))
             }
             for(d in children(device).filter { it.isDirectory }) {
