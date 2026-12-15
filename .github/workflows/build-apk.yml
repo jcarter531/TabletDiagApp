@@ -126,8 +126,11 @@ jobs:
                       'app/src/main/java/com/tabletdiag/StudioBox30EngineAdapters.kt',
                       'app/src/main/java/com/tabletdiag/StudioBox30ShellController.kt',
                       'app/src/test/java/com/tabletdiag/StudioBox30BackendIntegrationTest.kt',
+                      'app/src/main/java/com/tabletdiag/HardwareTopologyModels.kt',
+                      'app/src/main/java/com/tabletdiag/HardwareTopologyEngine.kt',
+                      'app/src/test/java/com/tabletdiag/HardwareTopologyEngineTest.kt',
                   ]
-              expected_overlays = 106 if branch == '3.0-dev' else 82
+              expected_overlays = 109 if branch == '3.0-dev' else 82
               assert len(protected) == expected_overlays, f'Expected {expected_overlays} protected overlays, found {len(protected)}'
               assert all(root / p in protected and (root / p).is_file() for p in required), 'Missing 2.6 overlay'
               assert sum(p.suffix == '.kt' for p in protected) >= 60, 'Missing Kotlin overlays'
@@ -158,7 +161,7 @@ jobs:
               assert (root / 'app/src/main/assets/studiobox/workspaces.json').is_file()
               assert (root / 'app/src/test/java/com/tabletdiag/Phase4AssetsTest.kt').is_file()
           if branch == '3.0-dev':
-              assert len(saved) == 106 and all(root / p in saved for p in required), 'Missing protected overlay byte snapshots'
+              assert len(saved) == 109 and all(root / p in saved for p in required), 'Missing protected overlay byte snapshots'
           for p, data in saved.items():
               p.parent.mkdir(parents=True, exist_ok=True)
               assert p.read_bytes() == data, f'Protected overlay changed: {p}'
@@ -215,7 +218,7 @@ jobs:
           roots=[ET.parse(p).getroot() for p in glob.glob('app/build/test-results/testDebugUnitTest/TEST-*.xml')]
           assert roots, 'No JUnit XML results'
           counts={k:sum(int(r.get(k,0)) for r in roots) for k in ('tests','failures','errors','skipped')}
-          assert counts['tests']=={'3.0-dev':1002,'2.6-beta':821,'2.5-beta':539,'main':25}[os.environ['GITHUB_REF_NAME']] and all(counts[k]==0 for k in ('failures','errors','skipped')), counts
+          assert counts['tests']=={'3.0-dev':1027,'2.6-beta':821,'2.5-beta':539,'main':25}[os.environ['GITHUB_REF_NAME']] and all(counts[k]==0 for k in ('failures','errors','skipped')), counts
           if os.environ['GITHUB_REF_NAME']=='2.5-beta':
               memory_ui=[r for r in roots if r.get('name')=='com.tabletdiag.MemoryExplorerUiIntegrationTest']
               assert len(memory_ui)==1 and int(memory_ui[0].get('tests',0))==30, 'MemoryExplorerUiIntegrationTest must run all 30 tests'
@@ -251,6 +254,8 @@ jobs:
               assert len(navigation)==1 and int(navigation[0].get('tests',0))==25, 'All 25 navigation tests required'
               backend=[r for r in roots if r.get('name')=='com.tabletdiag.StudioBox30BackendIntegrationTest']
               assert len(backend)==1 and int(backend[0].get('tests',0))==25, 'All 25 backend integration tests required'
+              topology=[r for r in roots if r.get('name')=='com.tabletdiag.HardwareTopologyEngineTest']
+              assert len(topology)==1 and int(topology[0].get('tests',0))==25, 'All 25 topology tests required'
           print('JUNIT:',counts,'passed=',counts['tests']-counts['failures']-counts['errors']-counts['skipped'])
           PY
       - name: Upload JUnit XML
