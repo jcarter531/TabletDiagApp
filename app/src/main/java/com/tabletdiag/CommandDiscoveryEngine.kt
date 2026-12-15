@@ -142,6 +142,58 @@ class CommandDiscoveryEngine {
             return results
         } finally { running.set(false) }
     }
+    data class SerialProbe(val command: DiscoveredCommand, val confirmationToken: String)
+    data class SerialDiscoveryResult(val exchange: SerialConsoleManager.ExchangeResult,
+        val commands: List<DiscoveredCommand>)
+    /** Only explicit, individually confirmed usage queries. Never execute discovered syntax
+     * automatically or infer permission from a catalog's READ label. The manager consumes
+     * the payload-specific token and enforces the existing USB/BLE authorization guards. */
+    fun probeSerial(manager: SerialConsoleManager, target: CommandTargetBinding,
+        currentBinding: () -> CommandTargetBinding?, probes: List<SerialProbe>,
+        lineEnding: CommandLineEnding, limits: DiscoveryLimits = DiscoveryLimits(),
+        cancelled: () -> Boolean = { false }): List<SerialDiscoveryResult> {
+        require(target.transport in setOf(DiscoveryTransport.USB_SERIAL, DiscoveryTransport.BLE_UART))
+        check(running.compareAndSet(false,true)) { "Discovery already running" }
+        try {
+            val end = System.nanoTime() + limits.sessionTimeoutMillis * 1000000L
+            val results = mutableListOf<SerialDiscoveryResult>()
+            val stop = { cancelled() || currentBinding() != target || System.nanoTime() >= end }
+            for (probe in probes.take(limits.maxProbes)) {
+                if (stop()) break
+                val c = probe.command
+                if (c.transport != target.transport || c.effect != CommandEffect.READ ||
+                    c.parameters.isNotEmpty() || c.syntax !in setOf("help", "?", "custom ?")) continue
+                val remaining = (end-System.nanoTime()) / 1000000L
+                if (remaining <= 0) break
+                val timeout = minOf(remaining, limits.probeTimeoutMillis)
+                val payload = CommandPayloadPreview.fromAscii(c.syntax,lineEnding).bytes()
+                val result = manager.executeRequest(target.authorizationIdentity,payload,
+                    probe.confirmationToken,timeoutMillis=timeout,idleMillis=minOf(250L,timeout),
+                    maxRxBytes=limits.maxResponseBytes,cancelled=stop)
+                val complete = result.txSucceeded && result.rxBytes > 0 && !stop() &&
+                    result.end in setOf(SerialConsoleManager.ResponseEnd.IDLE,SerialConsoleManager.ResponseEnd.DELIMITER)
+                val detected = if (complete) {
+                    val digest = java.security.MessageDigest.getInstance("SHA-256").digest(result.rx)
+                        .joinToString("") { "%02x".format(Locale.ROOT,it.toInt() and 255) }
+                    parseUsage(result.rx.toString(Charsets.US_ASCII),target.connectionSession,target.transport)
+                        .map { it.copy(evidence=it.evidence.map { evidence -> evidence.copy(responseDigest=digest) }) }
+                } else emptyList()
+                results.add(SerialDiscoveryResult(result,detected))
+                if (!complete) break
+            }
+            return results
+        } finally { running.set(false) }
+    }
+    /** Build bounded nested groups from parsed usage paths; unknown effects stay unknown. */
+    fun groupUsage(commands: List<DiscoveredCommand>): List<CommandGroup> {
+        fun children(path: List<String>, entries: List<DiscoveredCommand>): List<CommandGroup> =
+            entries.filter { it.groupPath.size > path.size && it.groupPath.take(path.size)==path }
+                .groupBy { it.groupPath[path.size] }.entries.take(128).map { (name,items) ->
+                    val next=path+name
+                    CommandGroup(name,next,items.filter { it.groupPath==next }.take(512),children(next,items))
+                }
+        return children(emptyList(),commands.take(512))
+    }
     private fun encode(c:DiscoveredCommand):JSONObject=JSONObject()
         .put("syntax",c.syntax).put("groupPath",JSONArray(c.groupPath)).put("effect",c.effect.name)
         .put("easyEnglish",c.easyEnglish).put("transport",c.transport.name)
