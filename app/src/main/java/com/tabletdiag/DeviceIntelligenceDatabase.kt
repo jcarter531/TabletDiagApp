@@ -12,8 +12,16 @@ import java.util.UUID
 
 /** Private offline metadata. Reloaded evidence never grants hardware authorization. */
 class DeviceIntelligenceDatabase(private val root: File) {
-    data class Snapshot(val record: DeviceIntelligenceRecord, val firmwareVersion: String?)
-    companion object { private const val MAX_BYTES = 4 * 1024 * 1024 }
+    /** Historical definition only. No tokens, live target addresses or execution grants. */
+    data class StoredTemplate(
+        val selection: DynamicDeviceControlInterface.Selection,
+        val template: VerifiedOperationRegistry.Template
+    ) {
+        val requiresCurrentSessionRevalidation: Boolean get() = true
+    }
+    data class Snapshot(val record: DeviceIntelligenceRecord, val firmwareVersion: String?,
+        val templates: List<StoredTemplate> = emptyList())
+    companion object { private const val MAX_BYTES = 4 * 1024 * 1024; private const val TEMPLATE_SCHEMA = 1 }
     private fun JSONObject.optional(key: String): String? = if (isNull(key)) null else getString(key)
     private fun <T> JSONArray.items(max: Int, decode: (JSONObject)->T): List<T> {
         require(length() <= max)
@@ -97,6 +105,86 @@ class DeviceIntelligenceDatabase(private val root: File) {
             j.getJSONArray("choices").items(128) { IntelligenceChoice(it.getString("id"),it.getString("label")) }),
         IntelligenceTransport.valueOf(j.getString("transport")),j.getJSONArray("evidence").items(64) { evidence(it) },
         j.optional("firmwareSha256"),true) // Persisted records must be revalidated in the current session.
+    private fun parameter(p: CommandParameter) = JSONObject()
+        .put("name",p.name).put("type",p.type.name).put("required",p.required)
+        .put("minimum",p.minimum).put("maximum",p.maximum).put("choices",JSONArray(p.choices))
+        .put("easyEnglish",p.easyEnglish).put("originalSignature",p.originalSignature)
+    private fun parameter(j: JSONObject) = CommandParameter(j.getString("name"),
+        ParameterType.valueOf(j.getString("type")),j.getBoolean("required"),
+        if(j.isNull("minimum")) null else j.getLong("minimum"),
+        if(j.isNull("maximum")) null else j.getLong("maximum"),
+        j.getJSONArray("choices").strings(128),j.getString("easyEnglish"),j.getString("originalSignature"))
+    private fun commandEvidence(e: CommandEvidence) = JSONObject()
+        .put("tier",e.tier.name).put("source",e.source).put("observedAt",e.observedAtUtc?.toString())
+        .put("sessionId",e.sessionId?.toString()).put("responseDigest",e.responseDigest)
+    private fun commandEvidence(j: JSONObject) = CommandEvidence(EvidenceTier.valueOf(j.getString("tier")),
+        j.getString("source"),j.optional("observedAt")?.let { Instant.parse(it) },
+        j.optional("sessionId")?.let { UUID.fromString(it) },j.optional("responseDigest"))
+    private fun template(t: StoredTemplate): JSONObject {
+        val v = t.template
+        val c = v.command
+        return JSONObject().put("operationId",t.selection.operationId).put("choiceId",t.selection.choiceId)
+            .put("requiresCurrentSessionRevalidation",true)
+            .put("syntax",c.syntax).put("groupPath",JSONArray(c.groupPath))
+            .put("easyEnglish",c.easyEnglish).put("effect",c.effect.name).put("transport",c.transport.name)
+            .put("parameterRules",JSONArray(c.parameters.map { parameter(it) }))
+            .put("parameterMappings",JSONObject(v.parameters))
+            .put("commandEvidence",JSONArray(c.evidence.map { commandEvidence(it) }))
+            .put("evidence",evidence(v.evidence)).put("lineEnding",v.lineEnding.name)
+            .put("framing",v.framing?.let { JSONObject().put("baud",it.baud).put("bits",it.bits)
+                .put("parity",it.parity.name).put("stops",it.stops) })
+    }
+    private fun template(j: JSONObject): StoredTemplate {
+        val command = DiscoveredCommand(j.getString("syntax"),j.getJSONArray("groupPath").strings(8),
+            j.getJSONArray("parameterRules").items(32) { parameter(it) },j.getString("easyEnglish"),
+            CommandEffect.valueOf(j.getString("effect")),
+            j.getJSONArray("commandEvidence").items(64) { commandEvidence(it) },
+            DiscoveryTransport.valueOf(j.getString("transport")))
+        val mappings = j.getJSONObject("parameterMappings")
+        require(mappings.length() <= 32)
+        val values = mappings.keys().asSequence().associateWith { mappings.getString(it) }
+        val settings = j.optJSONObject("framing")?.let {
+            SerialBleConnectionEngine.Framing(it.getInt("baud"),it.getInt("bits"),
+                SerialBleConnectionEngine.Parity.valueOf(it.getString("parity")),it.getInt("stops"))
+        }
+        return StoredTemplate(DynamicDeviceControlInterface.Selection(j.getString("operationId"),j.optional("choiceId")),
+            VerifiedOperationRegistry.Template(command,values,CommandLineEnding.valueOf(j.getString("lineEnding")),
+                settings,evidence(j.getJSONObject("evidence"))))
+    }
+    private fun validateTemplates(record: DeviceIntelligenceRecord, templates: List<StoredTemplate>) {
+        require(templates.size <= 4096 && templates.map { it.selection }.distinct().size == templates.size)
+        val formatter = CommandCenterEngine()
+        for (stored in templates) {
+            val v = stored.template
+            val c = v.command
+            val op = record.operations.single { it.control.operationId == stored.selection.operationId }
+            val digest = requireNotNull(record.firmwareSha256)
+            require(op.firmwareSha256 == digest && v.evidence.firmwareSha256 == digest &&
+                v.evidence in op.evidence && v.evidence.tier == IntelligenceEvidenceTier.ExecutionVerified)
+            require(c.evidence.any { it.tier == EvidenceTier.EXECUTION_VERIFIED &&
+                it.sessionId == v.evidence.sessionId && it.responseDigest == v.evidence.responseSha256 })
+            require(when(op.control.effect) {
+                IntelligenceEffect.READ_ONLY -> c.effect == CommandEffect.READ
+                IntelligenceEffect.MODIFICATION -> c.effect == CommandEffect.WRITE
+                IntelligenceEffect.UNKNOWN -> false
+            })
+            require(if(op.control.kind == IntelligenceControlKind.BUTTON) stored.selection.choiceId == null
+                else op.control.choices.any { it.id == stored.selection.choiceId })
+            require(when(op.transport) {
+                IntelligenceTransport.USB_SERIAL -> c.transport == DiscoveryTransport.USB_SERIAL &&
+                    v.framing != null && v.framing == record.hardware.framing.framing &&
+                    record.hardware.framing.confidence == IntelligenceConfidence.Verified
+                IntelligenceTransport.BLE -> c.transport == DiscoveryTransport.BLE_UART && v.framing == null
+                else -> false
+            })
+            v.framing?.validate()
+            require(v.parameters.keys == c.parameters.map { it.name }.toSet())
+            require(c.parameters.none { it.type == ParameterType.UNKNOWN })
+            val inputs = c.parameters.map { formatter.validate(it,v.parameters.getValue(it.name)) }
+            require(inputs.all { it.state == CommandInputState.VALID && it.value.isNotEmpty() })
+            formatter.preview(CommandCenterSelection(c,inputs,lineEnding=v.lineEnding))
+        }
+    }
     private fun validateVersion(version: String?) {
         require(version == null || (version.length in 1..128 && version.none { it.isISOControl() }))
     }
@@ -104,10 +192,13 @@ class DeviceIntelligenceDatabase(private val root: File) {
         val r = snapshot.record
         require(r.deviceFolder == identity.folderName)
         validateVersion(snapshot.firmwareVersion)
+        validateTemplates(r,snapshot.templates)
         val bytes = JSONObject().put("schemaVersion",r.schemaVersion).put("deviceFolder",r.deviceFolder)
             .put("firmwareVersion",snapshot.firmwareVersion).put("firmwareSha256",r.firmwareSha256)
             .put("updatedAt",r.updatedAt.toString()).put("hardware",hardware(r.hardware))
-            .put("operations",JSONArray(r.operations.map { operation(it) })).toString().toByteArray(Charsets.UTF_8)
+            .put("operations",JSONArray(r.operations.map { operation(it) }))
+            .put("templateSchemaVersion",TEMPLATE_SCHEMA)
+            .put("verifiedTemplates",JSONArray(snapshot.templates.map { template(it) })).toString().toByteArray(Charsets.UTF_8)
         require(bytes.size <= MAX_BYTES)
         val dest = target(identity)
         val tmp = File.createTempFile("intelligence-",".tmp",dest.parentFile)
@@ -136,9 +227,18 @@ class DeviceIntelligenceDatabase(private val root: File) {
         require(j.getString("deviceFolder") == identity.folderName)
         val version = j.optional("firmwareVersion")
         validateVersion(version)
-        return Snapshot(DeviceIntelligenceRecord(identity.folderName,j.optional("firmwareSha256"),
+        val record = DeviceIntelligenceRecord(identity.folderName,j.optional("firmwareSha256"),
             hardware(j.getJSONObject("hardware")),j.getJSONArray("operations").items(512) { operation(it) },
-            Instant.parse(j.getString("updatedAt"))),version)
+            Instant.parse(j.getString("updatedAt")))
+        val templates = if(j.has("templateSchemaVersion")) {
+            require(j.getInt("templateSchemaVersion") == TEMPLATE_SCHEMA)
+            j.getJSONArray("verifiedTemplates").items(4096) { template(it) }
+        } else {
+            require(!j.has("verifiedTemplates"))
+            emptyList()
+        }
+        validateTemplates(record,templates)
+        return Snapshot(record,version,templates)
     }
     /** Call with freshly observed firmware metadata; missing evidence fails closed. */
     @Synchronized fun reconcile(identity: DeviceIdentity, observedVersion: String?,
@@ -153,6 +253,6 @@ class DeviceIntelligenceDatabase(private val root: File) {
             operations=record.operations.map { it.copy(needsRevalidation=true) },
             hardware=record.hardware.copy(framing=IntelligenceFraming(null,IntelligenceConfidence.Unknown,
                 limitations=listOf("Firmware changed or could not be verified; framing requires revalidation."))))
-        return Snapshot(record,observedVersion).also { save(identity,it) }
+        return Snapshot(record,observedVersion,if(changed) emptyList() else old.templates).also { save(identity,it) }
     }
 }
