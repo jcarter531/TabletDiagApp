@@ -15,6 +15,29 @@ class UsbHardwareManager(private val context: Context, private val changed: () -
   @Synchronized fun close() { sessions.values.forEach { it.operation("USB manager closed") }; sessions.clear() }
  }
  private val sessions = LifecycleSessions(context.noBackupFilesDir)
+ private val intelligence = AutomaticHardwareDiscoveryEngine()
+ /** Fresh descriptor snapshot; no connection is opened and no downstream identity is inferred. */
+ fun passiveIntelligence(d:UsbDevice):HardwareIntelligenceProfile {
+  check(devices().any { it.deviceName==d.deviceName && it.deviceId==d.deviceId })
+  return intelligence.inspectUsb(d,identify(d))
+ }
+ /** Explicitly confirmed downstream identity and previously verified profiles only.
+  * Caller must establish downstream identity independently; this does not authorize I/O. */
+ fun passiveIntelligence(d:UsbDevice, downstream:DeviceIdentity,
+     profiles:List<AutomaticHardwareDiscoveryEngine.VerifiedSerialProfile>):HardwareIntelligenceProfile {
+  check(devices().any { it.deviceName==d.deviceName && it.deviceId==d.deviceId })
+  val adapter=identify(d)
+  require(downstream.kind==DeviceIdentity.Kind.CONFIRMED_DOWNSTREAM)
+  return intelligence.inspectUsb(d,downstream,adapter,profiles)
+ }
+ private fun recordPassive(d:UsbDevice) {
+  try {
+   val p=passiveIntelligence(d)
+   journal(d).operation("Passive USB discovery: "+p.transportCandidates.joinToString()+
+    "; adapter="+(p.adapter!=null)+"; downstream="+(p.downstream!=null)+
+    "; framing="+p.framing.confidence.name)
+  } catch(e:Exception) { journal(d).error("Passive USB discovery unavailable: "+e.javaClass.simpleName) }
+ }
  private val attachmentNonces = mutableMapOf<String,java.util.UUID>()
  @Synchronized private fun nonce(d:UsbDevice) = attachmentNonces.getOrPut(WriteGate.identity(d)) { java.util.UUID.randomUUID() }
  private fun serial(d:UsbDevice):String? = if(usb.hasPermission(d)) runCatching { d.serialNumber }.getOrNull() else null
@@ -26,7 +49,7 @@ class UsbHardwareManager(private val context: Context, private val changed: () -
   val manufacturer=runCatching { d.manufacturerName }.getOrNull()
   val product=runCatching { d.productName }.getOrNull()
   val label=listOfNotNull(manufacturer,product).joinToString(" ").ifBlank { "USB" }
-  val bridge=supportsSerial(d)
+  val bridge=intelligence.isKnownBridge(d.vendorId,d.productId) || supportsSerial(d)
   return DeviceIdentity.usb(d.vendorId,d.productId,label,s,unique,nonce(d),bridge=bridge)
  }
  private fun journal(d:UsbDevice) = sessions.journal(WriteGate.identity(d),identify(d))
@@ -36,9 +59,9 @@ class UsbHardwareManager(private val context: Context, private val changed: () -
    if(i.action==UsbManager.ACTION_USB_DEVICE_DETACHED) WriteGate.disarm()
    val d=i.getParcelableExtra<UsbDevice>(UsbManager.EXTRA_DEVICE)
    if(d!=null) when(i.action) {
-    UsbManager.ACTION_USB_DEVICE_ATTACHED -> { synchronized(this@UsbHardwareManager) { attachmentNonces.remove(WriteGate.identity(d)) }; sessions.attached(WriteGate.identity(d),identify(d)) }
+    UsbManager.ACTION_USB_DEVICE_ATTACHED -> { synchronized(this@UsbHardwareManager) { attachmentNonces.remove(WriteGate.identity(d)) }; sessions.attached(WriteGate.identity(d),identify(d)); recordPassive(d) }
     UsbManager.ACTION_USB_DEVICE_DETACHED -> { sessions.detached(WriteGate.identity(d)); synchronized(this@UsbHardwareManager) { attachmentNonces.remove(WriteGate.identity(d)) } }
-    action -> journal(d).operation("USB permission granted="+usb.hasPermission(d))
+    action -> { journal(d).operation("USB permission granted="+usb.hasPermission(d)); recordPassive(d) }
    }
    changed()
   }
@@ -92,6 +115,13 @@ class UsbHardwareManager(private val context: Context, private val changed: () -
  fun inspect(d: UsbDevice) = buildString {
  appendLine("VID %04X  PID %04X".format(d.vendorId,d.productId)); appendLine("Class ${d.deviceClass} / ${d.deviceSubclass} / ${d.deviceProtocol}")
  appendLine("Capabilities: "+capabilities(d).joinToString())
+ runCatching { passiveIntelligence(d) }.onSuccess { p ->
+  appendLine("Passive transport candidates: "+p.transportCandidates.joinToString())
+  appendLine("Adapter: "+(p.adapter?.model ?: "Not classified as bridge"))
+  appendLine("Downstream: "+(p.downstream?.model ?: "Not established"))
+  appendLine("Framing confidence: "+p.framing.confidence.name)
+  (p.limitations+p.framing.limitations).forEach { appendLine(it) }
+ }.onFailure { appendLine("Passive discovery unavailable: "+it.javaClass.simpleName) }
  for(cap in interfaceCapabilities(d)) appendLine("Interface ${cap.interfaceId} alt ${cap.alternateSetting}: ${cap.capabilities.joinToString()}")
  appendLine(runCatching { "${d.manufacturerName} ${d.productName}" }.getOrDefault("Strings unavailable")); appendLine("Permission: ${usb.hasPermission(d)}")
  for(i in 0 until d.interfaceCount) { val a=d.getInterface(i); appendLine("Interface ${a.id}: class ${a.interfaceClass}, subclass ${a.interfaceSubclass}, protocol ${a.interfaceProtocol}"); for(j in 0 until a.endpointCount) { val e=a.getEndpoint(j); appendLine("  EP %02X type %d packet %d".format(e.address,e.type,e.maxPacketSize)) } }
