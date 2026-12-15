@@ -784,7 +784,9 @@ private fun FlashMemoryExplorerWorkspace(hw:UsbHardwareManager,device:android.ha
     }
     fun inspectHost(inventory:MemoryExplorerEngine.HostInventory) {
         work {
-            liveCancel.set(false);liveText="";liveBinding=null
+            liveCancel.set(false);liveText="";inventoryResult=null;liveBinding=null
+            liveRunning=true
+            try {
             status="Reading host kernel metadata"
             val (binding,result)=withContext(Dispatchers.IO) {
                 val available={com.topjohnwu.superuser.Shell.getShell().isRoot}
@@ -803,7 +805,9 @@ private fun FlashMemoryExplorerWorkspace(hw:UsbHardwareManager,device:android.ha
     fun inspectProduct() {
         val d=device ?: return
         work {
-            liveCancel.set(false);liveText="";liveBinding=null
+            liveCancel.set(false);liveText="";inventoryResult=null;liveBinding=null
+            liveRunning=true
+            try {
             status="Querying Fastboot product"
             val (binding,result)=withContext(Dispatchers.IO) {
                 check(!(d.vendorId==0x10c4 && d.productId==0xea60) && hw.usb.hasPermission(d) && hw.supportsFastboot(d))
