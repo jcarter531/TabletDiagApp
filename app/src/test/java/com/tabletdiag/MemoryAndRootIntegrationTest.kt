@@ -54,7 +54,8 @@ class MemoryAndRootIntegrationTest {
     @Test fun rawPartialSnapshotRetained() {
         val s=UsbBulkTransport.TransferSnapshot(3L,0L,byteArrayOf(),false,false,false)
         val r=UsbBulkTransport.Companion.RawBulkResult(s,"IllegalStateException")
-        assertEquals(3L,r.snapshot!!.transmittedByteCount); assertFalse(r.snapshot.completed)
+        val snapshot=requireNotNull(r.snapshot)
+        assertEquals(3L,snapshot.transmittedByteCount); assertFalse(snapshot.completed)
     }
     @Test fun rawSessionContract() = contract("UsbBulkTransport","binding.scope.logger,::current","coordinator.currentBinding(binding)","Confirmation.consume")
     @Test fun rawCaptureContract() = contract("UsbBulkTransport","if(actual in 0..byteCount) measured","if(isInbound && !sensitive) buffer.copyOf(actual)","snapshot?.copy(completed=false)")
