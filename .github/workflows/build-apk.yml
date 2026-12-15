@@ -1,13 +1,13 @@
 name: Build APK
 on:
   push:
-    branches: [main, 2.5-beta]
+    branches: [main, 2.5-beta, 2.6-beta]
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   build:
-    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/2.5-beta'
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/2.5-beta' || github.ref == 'refs/heads/2.6-beta'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -19,7 +19,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import os, pathlib, shutil, tempfile, zipfile, stat
+          import os, pathlib, shutil, tempfile, zipfile, stat, subprocess
           root = pathlib.Path.cwd()
           archive = root / 'StudioBox-Android-2.4-Beta-Source.zip'
           protected = [
@@ -73,8 +73,30 @@ jobs:
               root / 'app/src/test/java/com/tabletdiag/MemoryAndRootIntegrationTest.kt',
               root / 'app/src/test/java/com/tabletdiag/MemoryExplorerUiIntegrationTest.kt',
           ]
-          saved = {p: p.read_bytes() for p in protected} if os.environ['GITHUB_REF_NAME'] == '2.5-beta' else {}
           assert len(protected) == len(set(protected)) == 49
+          branch = os.environ['GITHUB_REF_NAME']
+          if branch == '2.6-beta':
+              tracked = subprocess.check_output(['git','ls-files','-z']).decode().split('\0')
+              protected = sorted(set(protected) | {root / p for p in tracked if p.endswith('.kt')})
+              required = [
+                  'app/src/main/java/com/tabletdiag/DeviceIntelligenceModels.kt',
+                  'app/src/main/java/com/tabletdiag/AutomaticHardwareDiscoveryEngine.kt',
+                  'app/src/main/java/com/tabletdiag/FirmwareIntelligenceEngine.kt',
+                  'app/src/test/java/com/tabletdiag/HardwareAndFirmwareIntelligenceTest.kt',
+                  'app/src/main/java/com/tabletdiag/AdaptiveCommandLearningEngine.kt',
+                  'app/src/main/java/com/tabletdiag/AutomaticResponseDecoder.kt',
+                  'app/src/main/java/com/tabletdiag/DeviceIntelligenceDatabase.kt',
+                  'app/src/test/java/com/tabletdiag/CommandLearningAndDecoderTest.kt',
+                  'app/src/main/java/com/tabletdiag/StudioBox26Coordinator.kt',
+                  'app/src/main/java/com/tabletdiag/DynamicDeviceControlInterface.kt',
+                  'app/src/test/java/com/tabletdiag/CrossTransportIntelligenceTest.kt',
+                  'app/src/test/java/com/tabletdiag/DynamicDeviceControlsTest.kt',
+                  'app/src/main/java/com/tabletdiag/IntelligenceWorkspaceScreen.kt',
+                  'app/src/test/java/com/tabletdiag/AutonomousDiscoveryRegressionTest.kt',
+              ]
+              assert all(root / p in protected and (root / p).is_file() for p in required), 'Missing 2.6 overlay'
+              assert sum(p.suffix == '.kt' for p in protected) >= 60, 'Missing Kotlin overlays'
+          saved = {p: p.read_bytes() for p in protected} if branch in ('2.5-beta','2.6-beta') else {}
           with tempfile.TemporaryDirectory() as temp:
               stage = pathlib.Path(temp)
               with zipfile.ZipFile(archive) as z:
@@ -153,7 +175,7 @@ jobs:
           roots=[ET.parse(p).getroot() for p in glob.glob('app/build/test-results/testDebugUnitTest/TEST-*.xml')]
           assert roots, 'No JUnit XML results'
           counts={k:sum(int(r.get(k,0)) for r in roots) for k in ('tests','failures','errors','skipped')}
-          assert counts['tests']==(539 if os.environ['GITHUB_REF_NAME']=='2.5-beta' else 25) and all(counts[k]==0 for k in ('failures','errors','skipped')), counts
+          assert counts['tests']=={'2.6-beta':819,'2.5-beta':539,'main':25}[os.environ['GITHUB_REF_NAME']] and all(counts[k]==0 for k in ('failures','errors','skipped')), counts
           if os.environ['GITHUB_REF_NAME']=='2.5-beta':
               memory_ui=[r for r in roots if r.get('name')=='com.tabletdiag.MemoryExplorerUiIntegrationTest']
               assert len(memory_ui)==1 and int(memory_ui[0].get('tests',0))==30, 'MemoryExplorerUiIntegrationTest must run all 30 tests'
@@ -169,6 +191,9 @@ jobs:
               assert len(live)==1 and int(live[0].get('tests',0))==34, 'LiveCommandExecutionTest must run all 34 tests'
               saf=[r for r in roots if r.get('name')=='com.tabletdiag.SafAndWorkspaceRecoveryTest']
               assert len(saf)==1 and int(saf[0].get('tests',0))==26, 'SafAndWorkspaceRecoveryTest must run all 26 tests'
+          if os.environ['GITHUB_REF_NAME']=='2.6-beta':
+              autonomous=[r for r in roots if r.get('name')=='com.tabletdiag.AutonomousDiscoveryRegressionTest']
+              assert len(autonomous)==1 and int(autonomous[0].get('tests',0))==40, 'All 40 autonomous regression tests required'
           print('JUNIT:',counts,'passed=',counts['tests']-counts['failures']-counts['errors']-counts['skipped'])
           PY
       - name: Upload JUnit XML
@@ -180,11 +205,19 @@ jobs:
       - run: ./gradlew assembleDebug --stacktrace
       - name: Verify APK
         run: '"$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose app/build/outputs/apk/debug/app-debug.apk'
-      - run: cp app/build/outputs/apk/debug/app-debug.apk StudioBox-Android-2.5-Beta.apk
+      - name: Name signed APK
+        run: |
+          if [[ "$GITHUB_REF_NAME" == "2.6-beta" ]]; then
+            name=StudioBox-Android-2.6-Beta
+          else
+            name=StudioBox-Android-2.5-Beta
+          fi
+          cp app/build/outputs/apk/debug/app-debug.apk "$name.apk"
+          echo "APK_NAME=$name" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@v4
         with:
-          name: StudioBox-Android-2.5-Beta
-          path: StudioBox-Android-2.5-Beta.apk
+          name: ${{ env.APK_NAME }}
+          path: ${{ env.APK_NAME }}.apk
           if-no-files-found: error
       - name: Remove temporary signing key
         if: always()
