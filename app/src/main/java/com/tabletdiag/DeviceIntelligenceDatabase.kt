@@ -9,6 +9,8 @@ import java.nio.file.StandardCopyOption
 import java.nio.file.LinkOption
 import java.time.Instant
 import java.util.UUID
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.withLock
 
 /** Private offline metadata. Reloaded evidence never grants hardware authorization. */
 class DeviceIntelligenceDatabase(private val root: File) {
@@ -277,5 +279,264 @@ class DeviceIntelligenceDatabase(private val root: File) {
             hardware=record.hardware.copy(framing=IntelligenceFraming(null,IntelligenceConfidence.Unknown,
                 limitations=listOf("Firmware changed or could not be verified; framing requires revalidation."))))
         return Snapshot(record,observedVersion,if(changed) emptyList() else old.templates).also { save(identity,it) }
+    }
+
+    // Separate v3 store: legacy per-device files and their API remain unchanged.
+    private val offlineMutex = kotlinx.coroutines.sync.Mutex()
+    private val offlineRecords = LinkedHashMap<String, DeviceFingerprintRecord>()
+    private var quarantined = 0
+    private var loadedOffline = false
+    private var offlineBlocked = false
+    private var activeProfile: SessionRevalidatedProfile? = null
+    private var currentSession: CentralSessionSnapshot? = null
+    private var currentEpoch = -1L
+    private val offlineState = kotlinx.coroutines.flow.MutableStateFlow(
+        OfflineIntelligenceSnapshot(emptyList(),null,0,3,System.currentTimeMillis()))
+    val intelligenceSnapshot: kotlinx.coroutines.flow.StateFlow<OfflineIntelligenceSnapshot> = offlineState.asStateFlow()
+    private val offlineLimit = 5 * 1024 * 1024
+    private val offlineCountLimit = 500
+
+    private fun publishOffline() {
+        offlineState.value = OfflineIntelligenceSnapshot(offlineRecords.values.toList(),activeProfile,
+            quarantined,OFFLINE_INTELLIGENCE_SCHEMA_VERSION,System.currentTimeMillis())
+    }
+    private fun offlineFile(): File {
+        val base=root.canonicalFile
+        require(base.isDirectory || base.mkdirs())
+        return File(base,"Offline_Intelligence_v3.json").also {
+            require(!Files.isSymbolicLink(it.toPath()))
+            require(!it.exists() || Files.isRegularFile(it.toPath(),LinkOption.NOFOLLOW_LINKS))
+        }
+    }
+    private fun encodeFingerprint(r:DeviceFingerprintRecord)=JSONObject()
+        .put("fingerprintId",r.fingerprintId).put("schemaVersion",r.schemaVersion)
+        .put("vidPid",r.vidPid).put("adapterIdentity",r.adapterIdentity)
+        .put("downstreamTargetFamily",r.downstreamTargetFamily).put("firmwareVersion",r.firmwareVersion)
+        .put("verifiedProtocolName",r.verifiedProtocolName).put("candidateFraming",r.candidateFraming)
+        .put("verifiedFraming",r.verifiedFraming).put("verifiedCommandIds",JSONArray(r.verifiedCommandIds.sorted()))
+        .put("capabilities",JSONArray(r.capabilities.sorted())).put("knownErrorSignatures",JSONArray(r.knownErrorSignatures))
+        .put("recoveryProcedures",JSONArray(r.recoveryProcedures)).put("evidenceProvenance",r.evidenceProvenance)
+        .put("limitations",JSONArray(r.limitations)).put("recordSha256",r.recordSha256)
+        .put("updatedEpochMs",r.updatedEpochMs).put("requiresCurrentSessionRevalidation",r.requiresCurrentSessionRevalidation)
+    private fun decodeFingerprint(j:JSONObject)=DeviceFingerprintRecord(
+        j.getString("fingerprintId"),j.getInt("schemaVersion"),j.optional("vidPid"),j.optional("adapterIdentity"),
+        j.optional("downstreamTargetFamily"),j.optional("firmwareVersion"),j.optional("verifiedProtocolName"),
+        j.optional("candidateFraming"),j.optional("verifiedFraming"),j.getJSONArray("verifiedCommandIds").strings(128).toSet(),
+        j.getJSONArray("capabilities").strings(128).toSet(),j.getJSONArray("knownErrorSignatures").strings(128),
+        j.getJSONArray("recoveryProcedures").strings(128),j.getString("evidenceProvenance"),
+        j.getJSONArray("limitations").strings(128),j.getString("recordSha256"),j.getLong("updatedEpochMs"),
+        j.getBoolean("requiresCurrentSessionRevalidation"))
+    private fun boundedFingerprint(r:DeviceFingerprintRecord):Boolean {
+        val scalars=listOf(r.fingerprintId,r.vidPid,r.adapterIdentity,r.downstreamTargetFamily,r.firmwareVersion,
+            r.verifiedProtocolName,r.candidateFraming,r.verifiedFraming,r.evidenceProvenance)
+        val lists=listOf(r.verifiedCommandIds,r.capabilities,r.knownErrorSignatures,r.recoveryProcedures,r.limitations)
+        return scalars.all { it==null || (it.length<=512 && it.none { c->c.isISOControl() }) } &&
+            lists.all { it.size<=128 && it.all { s->s.length<=512 && s.none { c->c.isISOControl() } } }
+    }
+    private fun validFingerprint(r:DeviceFingerprintRecord)=boundedFingerprint(r) &&
+        r.recordSha256.matches(Regex("[a-fA-F0-9]{64}")) &&
+        r.recordSha256.equals(r.computeCanonicalSha256(),ignoreCase=true)
+    private fun digestOffline(bytes:ByteArray)=java.security.MessageDigest.getInstance("SHA-256")
+        .digest(bytes).joinToString("") { "%02x".format(java.util.Locale.ROOT,it.toInt() and 255) }
+    private fun signedFingerprint(r:DeviceFingerprintRecord):DeviceFingerprintRecord {
+        val j=encodeFingerprint(r)
+        j.put("recordSha256",r.computeCanonicalSha256())
+        return decodeFingerprint(j)
+    }
+    private fun migrateFingerprint(r:DeviceFingerprintRecord):DeviceFingerprintRecord =
+        signedFingerprint(DeviceFingerprintRecord(r.fingerprintId,3,r.vidPid,r.adapterIdentity,
+            r.downstreamTargetFamily,r.firmwareVersion,null,r.candidateFraming,null,emptySet(),emptySet(),
+            emptyList(),emptyList(),"Migrated legacy metadata; fresh evidence required",
+            listOf("Legacy verification discarded"),"",r.updatedEpochMs,true))
+    private fun persistOffline(records:Collection<DeviceFingerprintRecord>, quarantineCount:Int=quarantined) {
+        require(!offlineBlocked && records.size<=offlineCountLimit)
+        val bytes=JSONObject().put("schemaVersion",3).put("quarantinedCount",quarantineCount)
+            .put("records",JSONArray(records.map { encodeFingerprint(it) })).toString().toByteArray(Charsets.UTF_8)
+        require(bytes.size<=offlineLimit)
+        val dest=offlineFile()
+        val tmp=File.createTempFile("offline-intelligence-",".tmp",dest.parentFile)
+        try {
+            FileOutputStream(tmp).use { it.write(bytes); it.fd.sync() }
+            Files.move(tmp.toPath(),dest.toPath(),StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING)
+        } finally { tmp.delete() }
+    }
+    private fun readOfflineBounded(file:File):ByteArray = file.inputStream().use { input ->
+        val out=java.io.ByteArrayOutputStream()
+        val buffer=ByteArray(8192)
+        while(true) {
+            val n=input.read(buffer)
+            if(n<0) break
+            require(n>0 && n<=offlineLimit-out.size())
+            out.write(buffer,0,n)
+        }
+        out.toByteArray()
+    }
+    /** Quarantine excludes invalid entries from the usable store. A malformed
+     * or future-schema container is left untouched and blocks further writes.
+     */
+    private fun ensureOfflineLoaded():List<IntelligenceIntegrityStatus> {
+        if(loadedOffline) return emptyList()
+        loadedOffline=true
+        val statuses=ArrayList<IntelligenceIntegrityStatus>()
+        try {
+            val file=offlineFile()
+            if(file.exists()) {
+                val j=JSONObject(readOfflineBounded(file).toString(Charsets.UTF_8))
+                if(j.getInt("schemaVersion") !in 1..3) {
+                    offlineBlocked=true
+                    statuses.add(IntelligenceIntegrityStatus.REJECTED_SCHEMA_UNSUPPORTED)
+                } else {
+                    quarantined=j.optInt("quarantinedCount",0).coerceAtLeast(0)
+                    val entries=j.getJSONArray("records")
+                    require(entries.length()<=offlineCountLimit)
+                    for(i in 0 until entries.length()) {
+                        try {
+                            val entry=entries.getJSONObject(i)
+                            val schema=entry.getInt("schemaVersion")
+                            if(schema !in 1..3) {
+                                statuses.add(IntelligenceIntegrityStatus.REJECTED_SCHEMA_UNSUPPORTED)
+                                offlineBlocked=true
+                                continue
+                            }
+                            val r=decodeFingerprint(entry)
+                            require(validFingerprint(r) && r.fingerprintId !in offlineRecords)
+                            val migrated=if(schema<3) migrateFingerprint(r) else r
+                            offlineRecords[migrated.fingerprintId]=migrated
+                            statuses.add(if(schema<3) IntelligenceIntegrityStatus.MIGRATED_LEGACY else IntelligenceIntegrityStatus.VALID_VERIFIED)
+                        } catch(_:Exception) {
+                            if(quarantined<Int.MAX_VALUE) quarantined++
+                            statuses.add(IntelligenceIntegrityStatus.QUARANTINED_CHECKSUM_MISMATCH)
+                        }
+                    }
+                    // Keep original bytes for forensic inspection; do not overwrite
+                    // a file containing corrupt or unsupported entries.
+                    if(statuses.contains(IntelligenceIntegrityStatus.QUARANTINED_CHECKSUM_MISMATCH)) offlineBlocked=true
+                    if(!offlineBlocked && (j.getInt("schemaVersion")<3 ||
+                        statuses.contains(IntelligenceIntegrityStatus.MIGRATED_LEGACY))) persistOffline(offlineRecords.values)
+                }
+            }
+        } catch(_:Exception) {
+            offlineRecords.clear()
+            offlineBlocked=true
+            if(quarantined<Int.MAX_VALUE) quarantined++
+            statuses.add(IntelligenceIntegrityStatus.QUARANTINED_CHECKSUM_MISMATCH)
+        }
+        publishOffline()
+        return statuses
+    }
+    suspend fun loadOfflineRecords():List<IntelligenceIntegrityStatus> = offlineMutex.withLock {
+        ensureOfflineLoaded()
+    }
+    suspend fun saveFingerprint(record:DeviceFingerprintRecord):IntelligenceIntegrityStatus = offlineMutex.withLock {
+        ensureOfflineLoaded()
+        if(record.schemaVersion !in 1..3) return@withLock IntelligenceIntegrityStatus.REJECTED_SCHEMA_UNSUPPORTED
+        if(!validFingerprint(record)) {
+            if(quarantined<Int.MAX_VALUE) quarantined++
+            publishOffline()
+            return@withLock IntelligenceIntegrityStatus.QUARANTINED_CHECKSUM_MISMATCH
+        }
+        val r=if(record.schemaVersion<3) migrateFingerprint(record) else record
+        val next=LinkedHashMap(offlineRecords)
+        next[r.fingerprintId]=r
+        persistOffline(next.values)
+        offlineRecords.clear(); offlineRecords.putAll(next)
+        activeProfile=null
+        publishOffline()
+        if(record.schemaVersion<3) IntelligenceIntegrityStatus.MIGRATED_LEGACY else IntelligenceIntegrityStatus.VALID_VERIFIED
+    }
+
+    /** Host must forward authoritative session and authorization epoch transitions. */
+    suspend fun onOfflineSessionTransition(session:CentralSessionSnapshot,authorizationEpoch:Long):Boolean = offlineMutex.withLock {
+        val old=currentSession
+        if(authorizationEpoch<0 || session.generation<0 || (old!=null &&
+            (session.generation<old.generation || authorizationEpoch<currentEpoch ||
+                (session.generation==old.generation && (session.lastUpdatedEpochMs<old.lastUpdatedEpochMs ||
+                    session.sessionId!=old.sessionId || session.targetDeviceId!=old.targetDeviceId ||
+                    (old.connectionState!=CentralConnectionState.CONNECTED &&
+                        old.connectionState!=CentralConnectionState.ATTACHING &&
+                        session.connectionState==CentralConnectionState.CONNECTED)))))) return@withLock false
+        if(old==null || old.generation!=session.generation || currentEpoch!=authorizationEpoch ||
+            old.authorizationState!=session.authorizationState || session.authorizationState!=CentralAuthorizationState.ARMED ||
+            session.connectionState!=CentralConnectionState.CONNECTED || session.uncertainInFlightOperationId!=null)
+            activeProfile=null
+        currentSession=session
+        currentEpoch=authorizationEpoch
+        publishOffline()
+        true
+    }
+
+    /** Evidence is supplied by a trusted live backend, not derived from disk. */
+    data class OfflineRevalidationEvidence(
+        val fingerprintId:String,val sessionId:String,val generation:Long,val authorizationEpoch:Long,
+        val targetDeviceId:String,val vidPid:String?,val adapterIdentity:String?,
+        val downstreamTargetFamily:String,val firmwareVersion:String,val protocolName:String?,
+        val verifiedFraming:String?,val verifiedCommandIds:Set<String>,val responseSha256:String,
+        val responseStructureValidated:Boolean,val observedEpochMs:Long
+    )
+    suspend fun revalidateForSession(evidence:OfflineRevalidationEvidence,responseBytes:ByteArray,
+        nowEpochMs:Long=System.currentTimeMillis()):SessionRevalidatedProfile? = offlineMutex.withLock {
+        ensureOfflineLoaded()
+        val s=currentSession ?: return@withLock null
+        val r=offlineRecords[evidence.fingerprintId] ?: return@withLock null
+        if(s.connectionState!=CentralConnectionState.CONNECTED || s.authorizationState!=CentralAuthorizationState.ARMED ||
+            s.uncertainInFlightOperationId!=null || s.sessionId.isBlank() || s.targetDeviceId.isNullOrBlank() ||
+            evidence.sessionId!=s.sessionId || evidence.generation!=s.generation || evidence.authorizationEpoch!=currentEpoch ||
+            evidence.targetDeviceId!=s.targetDeviceId || !validFingerprint(r) ||
+            r.downstreamTargetFamily.isNullOrBlank() || r.firmwareVersion.isNullOrBlank() ||
+            r.downstreamTargetFamily!=evidence.downstreamTargetFamily || r.firmwareVersion!=evidence.firmwareVersion ||
+            r.vidPid!=evidence.vidPid || r.adapterIdentity!=evidence.adapterIdentity ||
+            r.verifiedProtocolName!=evidence.protocolName || r.verifiedFraming!=evidence.verifiedFraming ||
+            !evidence.verifiedCommandIds.containsAll(r.verifiedCommandIds) ||
+            !evidence.responseStructureValidated || responseBytes.size !in 1..65536 ||
+            !digestOffline(responseBytes.copyOf()).equals(evidence.responseSha256,ignoreCase=true) ||
+            evidence.observedEpochMs<0 || nowEpochMs<evidence.observedEpochMs ||
+            nowEpochMs-evidence.observedEpochMs>30000) return@withLock null
+        SessionRevalidatedProfile(r,s.sessionId,s.generation,currentEpoch,nowEpochMs,false).also {
+            activeProfile=it
+            publishOffline()
+        }
+    }
+
+    /** Strict backup projection: discard all free-form and device-specific fields.
+     * Keep only pseudonymous record IDs, standardized VID/PID and framing hints.
+     * No raw response, command syntax, credentials or recovery text is exported.
+     */
+    private fun sanitizedFingerprint(r:DeviceFingerprintRecord):DeviceFingerprintRecord {
+        val id=if(r.fingerprintId.matches(Regex("backup-[a-f0-9]{64}"))) r.fingerprintId
+            else "backup-"+digestOffline(r.fingerprintId.toByteArray(Charsets.UTF_8))
+        return signedFingerprint(DeviceFingerprintRecord(id,3,
+            r.vidPid?.takeIf { it.matches(Regex("[a-fA-F0-9]{4}:[a-fA-F0-9]{4}")) },
+            null,null,null,null,r.candidateFraming?.takeIf { it.matches(Regex("[0-9]{1,8} [5-8][NEOMS][12]")) },
+            null,emptySet(),emptySet(),emptyList(),emptyList(),"Sanitized offline backup",
+            listOf("Fresh hardware and response evidence required"),"",r.updatedEpochMs,true))
+    }
+    private fun backupDigest(schema:Int,epoch:Long,records:List<DeviceFingerprintRecord>):String {
+        val canonical="StudioBox.Backup.v1\n"+schema+"\n"+epoch+"\ntrue\n"+
+            records.map { it.computeCanonicalSha256() }.sorted().joinToString("\n")
+        return digestOffline(canonical.toByteArray(Charsets.UTF_8))
+    }
+    suspend fun exportSanitizedBackup(exportedEpochMs:Long=System.currentTimeMillis()):IntelligenceBackupBundle = offlineMutex.withLock {
+        ensureOfflineLoaded()
+        val records=offlineRecords.values.map { sanitizedFingerprint(it) }.distinctBy { it.fingerprintId }
+        IntelligenceBackupBundle(3,exportedEpochMs,records,backupDigest(3,exportedEpochMs,records),true)
+    }
+    suspend fun importValidatedBackup(bundle:IntelligenceBackupBundle):Boolean = offlineMutex.withLock {
+        ensureOfflineLoaded()
+        if(offlineBlocked || bundle.schemaVersion!=3 || !bundle.sanitized || bundle.records.size>offlineCountLimit ||
+            bundle.records.any { it.schemaVersion!=3 || !validFingerprint(it) ||
+                sanitizedFingerprint(it).computeCanonicalSha256()!=it.computeCanonicalSha256() } ||
+            !backupDigest(bundle.schemaVersion,bundle.exportedEpochMs,bundle.records).equals(bundle.bundleSha256,ignoreCase=true))
+            return@withLock false
+        val next=LinkedHashMap(offlineRecords)
+        for(r in bundle.records) {
+            val existing=next[r.fingerprintId]
+            if(existing==null || r.updatedEpochMs>existing.updatedEpochMs) next[r.fingerprintId]=r
+        }
+        if(next.size>offlineCountLimit) return@withLock false
+        try { persistOffline(next.values) } catch(_:Exception) { return@withLock false }
+        offlineRecords.clear(); offlineRecords.putAll(next)
+        activeProfile=null
+        publishOffline()
+        true
     }
 }
