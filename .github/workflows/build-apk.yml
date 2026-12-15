@@ -1,12 +1,13 @@
 name: Build APK
 on:
   push:
+    branches: [main, 2.5-beta]
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   build:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/2.5-beta'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -21,6 +22,8 @@ jobs:
           import os, pathlib, shutil, tempfile, zipfile, stat
           root = pathlib.Path.cwd()
           archive = root / 'StudioBox-Android-2.4-Beta-Source.zip'
+          protected = [root / 'app/src/main/java/com/tabletdiag/PersistentLoggingEngine.kt', root / 'app/src/test/java/com/tabletdiag/PersistentLoggingEngineTest.kt']
+          saved = {p: p.read_bytes() for p in protected} if os.environ['GITHUB_REF_NAME'] == '2.5-beta' else {}
           with tempfile.TemporaryDirectory() as temp:
               stage = pathlib.Path(temp)
               with zipfile.ZipFile(archive) as z:
@@ -43,6 +46,10 @@ jobs:
                       shutil.copy2(item, target)
               assert (root / 'app/src/main/assets/studiobox/workspaces.json').is_file()
               assert (root / 'app/src/test/java/com/tabletdiag/Phase4AssetsTest.kt').is_file()
+          for p, data in saved.items():
+              p.parent.mkdir(parents=True, exist_ok=True)
+              p.write_bytes(data)
+              assert p.read_bytes() == data
           archive.unlink()
           PY
       - uses: actions/setup-java@v4
@@ -88,11 +95,11 @@ jobs:
         run: |
           ./gradlew testDebugUnitTest lintDebug --stacktrace
           python3 - <<'PY'
-          import glob, xml.etree.ElementTree as ET
+          import os, glob, xml.etree.ElementTree as ET
           roots=[ET.parse(p).getroot() for p in glob.glob('app/build/test-results/testDebugUnitTest/TEST-*.xml')]
           assert roots, 'No JUnit XML results'
           counts={k:sum(int(r.get(k,0)) for r in roots) for k in ('tests','failures','errors','skipped')}
-          assert counts['tests']==25 and all(counts[k]==0 for k in ('failures','errors','skipped')), counts
+          assert counts['tests']==(34 if os.environ['GITHUB_REF_NAME']=='2.5-beta' else 25) and all(counts[k]==0 for k in ('failures','errors','skipped')), counts
           print('JUNIT:',counts,'passed=',counts['tests']-counts['failures']-counts['errors']-counts['skipped'])
           PY
       - name: Upload JUnit XML
@@ -104,11 +111,11 @@ jobs:
       - run: ./gradlew assembleDebug --stacktrace
       - name: Verify APK
         run: '"$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose app/build/outputs/apk/debug/app-debug.apk'
-      - run: cp app/build/outputs/apk/debug/app-debug.apk StudioBox-Android-2.4-Beta.apk
+      - run: cp app/build/outputs/apk/debug/app-debug.apk StudioBox-Android-2.5-Beta.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: StudioBox-Android-2.4-Beta
-          path: StudioBox-Android-2.4-Beta.apk
+          name: StudioBox-Android-2.5-Beta
+          path: StudioBox-Android-2.5-Beta.apk
           if-no-files-found: error
       - name: Remove temporary signing key
         if: always()
