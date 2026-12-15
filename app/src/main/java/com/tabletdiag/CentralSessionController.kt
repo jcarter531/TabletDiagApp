@@ -5,6 +5,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -18,7 +22,7 @@ import kotlinx.coroutines.sync.withLock
  * until integration. Never use snapshot authorization as a hardware write grant.
  */
 class CentralSessionController(
-    private val disarmHook: () -> Unit = { WriteGate.disarm() },
+    private val disarmHook: () -> Unit = {},
     private val revokeHook: () -> Unit = {}
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -26,7 +30,13 @@ class CentralSessionController(
     private val mutableState = MutableStateFlow(CentralSessionSnapshot())
     val state: StateFlow<CentralSessionSnapshot> = mutableState.asStateFlow()
     private var closed = false
-    private var revoking = false
+    @Volatile private var revoking = false
+    private var revocationDone: CompletableDeferred<Unit>? = null
+    private var pendingDisconnect = false
+    private var pendingShutdown = false
+    private var revokingGeneration: Long? = null
+    private val taskLock = Any()
+    private var generationJob = SupervisorJob(scope.coroutineContext[Job])
     private var operationId: String? = null
     private val listeners = linkedSetOf<() -> Unit>()
 
@@ -107,40 +117,78 @@ class CentralSessionController(
         revoke(reason, CentralConnectionState.DISCONNECTED, false, generation)
     }
 
+    fun launchSupervised(block: suspend CoroutineScope.() -> Unit): Job = synchronized(taskLock) {
+        val generation = state.value.generation
+        val job = scope.launch(generationJob, start = CoroutineStart.LAZY) {
+            if (!revoking && state.value.isGenerationCurrent(generation)) block()
+        }
+        if (revoking || !state.value.isGenerationCurrent(generation)) job.cancel() else job.start()
+        job
+    }
+
     private suspend fun revoke(reason: String, destination: CentralConnectionState?,
         shuttingDown: Boolean, expectedGeneration: Long?) = withContext(NonCancellable) {
-        val callbacks = mutex.withLock {
-            if (closed || revoking || (expectedGeneration != null &&
-                    !state.value.isGenerationCurrent(expectedGeneration))) return@withLock null
-            revoking = true
-            if (shuttingDown) closed = true
+        var owner = false
+        var callbacks = emptyList<() -> Unit>()
+        val done = mutex.withLock {
+            if (closed) return@withLock null
             val s = state.value
+            if (expectedGeneration != null && !s.isGenerationCurrent(expectedGeneration) &&
+                !(revoking && expectedGeneration == revokingGeneration)) return@withLock null
+            if (revoking) {
+                pendingDisconnect = pendingDisconnect || destination != null
+                pendingShutdown = pendingShutdown || shuttingDown
+                return@withLock revocationDone
+            }
+            owner = true
+            revoking = true
+            revokingGeneration = s.generation
+            pendingDisconnect = destination != null
+            pendingShutdown = shuttingDown
+            val completion = CompletableDeferred<Unit>()
+            revocationDone = completion
+            // Gate is synchronous and performs no hardware I/O.
+            WriteGate.disarm()
             publish(s.copy(generation = Math.addExact(s.generation, 1L),
                 authorizationState = CentralAuthorizationState.REVOKED,
                 connectionState = if (destination != null) CentralConnectionState.DISCONNECTING else s.connectionState,
                 isOperationInFlight = false,
                 uncertainInFlightOperationId = operationId ?: s.uncertainInFlightOperationId), reason)
             operationId = null
-            listeners.toList().also { listeners.clear() }
+            callbacks = listeners.toList()
+            completion
         } ?: return@withContext
+        if (!owner) {
+            done.await()
+            return@withContext
+        }
         var failed = false
         try {
-            // Always disarm the real gate even when an injected hook fails.
-            WriteGate.disarm()
+            synchronized(taskLock) { generationJob.cancel() }
             runCatching { disarmHook() }.onFailure { failed = true }
             runCatching { revokeHook() }.onFailure { failed = true }
             callbacks.forEach { callback -> runCatching { callback() }.onFailure { failed = true } }
         } finally {
             mutex.withLock {
                 val s = state.value
-                publish(s.copy(connectionState = if (failed) CentralConnectionState.FAULTED
-                    else destination ?: s.connectionState,
-                    targetDeviceId = if (destination != null) null else s.targetDeviceId,
-                    transportType = if (destination != null) null else s.transportType),
-                    if (failed) "Revocation hook failed" else reason)
-                revoking = false
+                val terminal = pendingDisconnect || pendingShutdown
+                closed = pendingShutdown
+                publish(s.copy(connectionState = if (terminal) CentralConnectionState.DISCONNECTED
+                    else if (failed) CentralConnectionState.FAULTED else s.connectionState,
+                    targetDeviceId = if (terminal) null else s.targetDeviceId,
+                    transportType = if (terminal) null else s.transportType),
+                    if (failed) "Revocation hook failed" else if (closed) "Shutdown"
+                    else if (terminal) "Transport disconnected" else reason)
+                if (closed) listeners.clear()
+                synchronized(taskLock) {
+                    if (closed) scope.cancel()
+                    else generationJob = SupervisorJob(scope.coroutineContext[Job])
+                    revoking = false
+                }
+                revokingGeneration = null
+                revocationDone = null
+                done.complete(Unit)
             }
-            if (shuttingDown) scope.cancel()
         }
     }
 
