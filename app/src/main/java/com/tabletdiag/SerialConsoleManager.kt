@@ -89,6 +89,7 @@ class SerialConsoleManager(private val context: Context, private val hardware: U
     private var tx: BluetoothGattCharacteristic? = null
     private val bleAuthorization = BluetoothAuthorization()
     private val engine = SerialBleConnectionEngine(bleAuthorization)
+    private val guardedCore = GuardedSerialTransportCore(engine, bleAuthorization)
     private var generation = 0L
     private var logger: PersistentLoggingEngine? = null
     private var ownerScope: StudioBox25Coordinator.Scope? = null
@@ -405,22 +406,21 @@ class SerialConsoleManager(private val context: Context, private val hardware: U
         val p = port
         if (p != null) {
             val d = serialDevice ?: error("USB serial target required")
-            WriteGate.checkDevice(context, d)
-            check(Confirmation.consume(token, WriteGate.identity(d), PayloadAction.serial(bytes))) { "Confirmation missing or consumed" }
-            check(engine.authorizeUsbSerial(generation, true))
             try {
                 exchange?.uncertain = true
-                val remaining = exchange?.let { (it.deadline-System.nanoTime())/1000000L } ?: 1000L
-                check(remaining > 0) { "Request deadline expired" }
-                val adapter = checkNotNull(byteExchangeAdapter)
-                val immediateRx = adapter.exchangeBytes(bytes, remaining.coerceIn(1,1000))
+                val deadline = exchange?.deadline ?: (System.nanoTime() + 1_000_000_000L)
+                val framing = GuardedSerialTransportCore.AppliedFraming(
+                    checkNotNull(activeSerialFraming()), framingCandidate)
+                val immediateRx = guardedCore.exchangeUsb(generation, WriteGate.identity(d),
+                    framing, bytes, token, deadline, { port === p && p.isOpen && transportPermitted() },
+                    checkNotNull(byteExchangeAdapter))
                 check(immediateRx.isEmpty()) { "USB RX must use the guarded listener" }
                 exchange?.let { it.txBytes = bytes.size; it.txSucceeded = true; it.uncertain = false }
                 record(PersistentLoggingEngine.Direction.TX, bytes)
             } catch (e: Exception) {
                 event("USB write failed; delivery uncertain", true)
                 throw e
-            } finally { engine.revokeUsbSerial(generation) }
+            }
             return
         }
         requireBlePermission()
@@ -429,9 +429,9 @@ class SerialConsoleManager(private val context: Context, private val hardware: U
         val c = tx ?: error("BLE UART not ready")
         require(bytes.size in 1..65536)
         check(active == null && engine.currentState() == SerialBleConnectionEngine.State.UserAuthorized)
-        bleAuthorization.withAuthorized(address) {
-            check(Confirmation.consume(token, BluetoothAuthorization.identity(address), PayloadAction.serial(bytes))) { "Confirmation missing or consumed" }
-            check(engine.enqueue(generation, bytes, { gen, id, data ->
+        val deadline = exchange?.deadline ?: (System.nanoTime() + 5_000_000_000L)
+        guardedCore.enqueueBle(generation, address, bytes, token, deadline,
+            { gatt === g && tx === c && transportPermitted() }, { gen, id, data ->
                 if (g !== gatt || c !== tx || gen != generation || active != null) false
                 else {
                     active = SerialBleConnectionEngine.ActiveWrite(gen, id)
@@ -440,8 +440,7 @@ class SerialConsoleManager(private val context: Context, private val hardware: U
                     c.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
                     try { requireBlePermission(); g.writeCharacteristic(c) } catch (_: SecurityException) { false }
                 }
-            }, { success -> exchange?.let { it.txSucceeded = success; it.uncertain = !success; if (!success && it.end == null) it.end = ResponseEnd.FAILED }; event(if (success) "BLE write completed" else "BLE write stopped; delivery uncertain", !success) }))
-        }
+            }, { success -> exchange?.let { it.txSucceeded = success; it.uncertain = !success; if (!success && it.end == null) it.end = ResponseEnd.FAILED }; event(if (success) "BLE write completed" else "BLE write stopped; delivery uncertain", !success) })
         if (engine.currentState() == SerialBleConnectionEngine.State.Disconnected) close()
     }
     @Synchronized override fun close() { closeTransport(true) }
@@ -454,7 +453,7 @@ class SerialConsoleManager(private val context: Context, private val hardware: U
         active = null
         chunk?.fill(0)
         chunk = null
-        engine.invalidateOutstandingWrites(generation)
+        guardedCore.disconnect(generation)
         bleAuthorization.reset()
         generation++
         serialDevice = null
