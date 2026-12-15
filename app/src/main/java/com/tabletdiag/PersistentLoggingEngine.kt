@@ -26,12 +26,12 @@ class PersistentLoggingEngine(
     companion object {
         private val lock = Any()
         private val secretPattern = Regex(
-            """(?i)(-----BEGIN [^-]*PRIVATE KEY-----[\\s\\S]*?-----END [^-]*PRIVATE KEY-----|(?:token|password|authorization|adbkey)\\s*[:=]\\s*[^\\s]+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"""
+            """(?i)(-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?-----END [^-]*PRIVATE KEY-----|(?:token|password|authorization|adbkey)\s*[:=]\s*[^\s]+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"""
         )
     }
 
     private fun clean(value: String): String =
-        secretPattern.replace(value, "[REDACTED]").replace("\\r", "\\r").replace("\\n", "\\n")
+        secretPattern.replace(value, "[REDACTED]").replace("\r", "\\r").replace("\n", "\\n")
 
     private fun append(name: String, bytes: ByteArray) {
         FileOutputStream(File(directory, name), true).use {
@@ -64,7 +64,7 @@ class PersistentLoggingEngine(
 
     private fun event(file: String, message: String, sensitivity: Sensitivity): Boolean = record {
         val safe = if (sensitivity == Sensitivity.NORMAL) clean(message) else "[REDACTED]"
-        val line = "${stamp()} $safe\\n".toByteArray(Charsets.UTF_8)
+        val line = "${stamp()} $safe\n".toByteArray(Charsets.UTF_8)
         append(file, line)
         append("Complete_Session.txt", line)
     }
@@ -83,7 +83,7 @@ class PersistentLoggingEngine(
             val detail = if (redact) "[REDACTED]" else
                 "raw_offset=$position hex=" + payload.joinToString(" ") { "%02X".format(it.toInt() and 255) } +
                     " text=" + clean(decoded)
-            val line = "${stamp()} $direction count=$count $detail\\n".toByteArray(Charsets.UTF_8)
+            val line = "${stamp()} $direction count=$count $detail\n".toByteArray(Charsets.UTF_8)
             append("Complete_Session.txt", line)
             append("Operations.txt", line)
         }
