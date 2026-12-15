@@ -128,12 +128,67 @@ class CommandCenterEngine {
         return SerialCommandResult(response,tx,exchange?.txSucceeded==true,
             exchange?.deliveryUncertain==true,exchange?.end,observed)
     }
+    /** Coordinator-bound serial entry point. The request must name the exact
+     * attachment, session and transport; the manager still consumes confirmation. */
+    fun executeActiveSerial(coordinator: StudioBox25Coordinator,
+        active: StudioBox25Coordinator.LiveBinding, request: CommandExecutionRequest,
+        confirmationToken: String, timeoutMillis: Long=5000, idleMillis: Long=250,
+        delimiter: ByteArray?=null, maxRxBytes: Int=65536,
+        cancelled: () -> Boolean={false}): SerialCommandResult {
+        val expected=when(active.transport) {
+            StudioBox25Coordinator.Transport.USB_SERIAL -> DiscoveryTransport.USB_SERIAL
+            StudioBox25Coordinator.Transport.BLE -> DiscoveryTransport.BLE_UART
+            else -> error("Serial command unavailable for this interface")
+        }
+        require(request.target.transport==expected)
+        require(request.target.connectionSession==active.scope.sessionId &&
+            request.target.deviceFolder==active.scope.identity.folderName)
+        check(coordinator.currentBinding(active)) { "Session disconnected" }
+        val manager=coordinator.serialManager(active)
+        val result=executeSerial(manager,request,
+            { if(coordinator.currentBinding(active)) request.target else null },
+            confirmationToken,timeoutMillis,idleMillis,delimiter,maxRxBytes,cancelled)
+        coordinator.recordTransport(active,result.response.state==CommandResponseState.COMPLETED)
+        return result
+    }
+
+    /** Native bulk transport currently exposes decoded messages, not aggregate
+     * wire counters or raw response buffers. Null means unavailable, never zero.
+     * The existing bulk journal remains the source of actual packet counts. */
+    data class NativeCommandResult(val response: CommandDeviceResponse,
+        val transmittedByteCount: Int?=null, val receivedByteCount: Int?=null,
+        val ascii: String?=null, val hex: String?=null)
+
+    fun executeActiveNative(coordinator: StudioBox25Coordinator,
+        active: StudioBox25Coordinator.LiveBinding, context: Context,
+        hw: UsbHardwareManager, device: UsbDevice, request: CommandExecutionRequest,
+        cancelled: () -> Boolean={false}): NativeCommandResult {
+        val expected=when(active.transport) {
+            StudioBox25Coordinator.Transport.ADB -> DiscoveryTransport.ADB
+            StudioBox25Coordinator.Transport.FASTBOOT -> DiscoveryTransport.FASTBOOT
+            else -> error("Native command unavailable for this interface")
+        }
+        require(request.target.transport==expected &&
+            request.target.connectionSession==active.scope.sessionId &&
+            request.target.deviceFolder==active.scope.identity.folderName &&
+            request.target.authorizationIdentity==WriteGate.identity(device))
+        check(coordinator.currentBinding(active)) { "Session disconnected" }
+        check(if(expected==DiscoveryTransport.ADB) hw.supportsAdb(device) else hw.supportsFastboot(device)) {
+            "Requested native interface unavailable"
+        }
+        val response=execute(context,hw,device,request,
+            { if(coordinator.currentBinding(active)) request.target else null },cancelled,
+            active.scope.logger)
+        coordinator.recordTransport(active,response.state==CommandResponseState.COMPLETED)
+        return NativeCommandResult(response)
+    }
+
     /** Only existing policy-approved USB diagnostics are enabled here.
      * Existing bulk transport logs actual wire bytes, including sensitive-packet redaction.
      * No generic write, serial, BLE or programming path is introduced. */
     fun execute(context:Context,hw:UsbHardwareManager,device:UsbDevice,
                 request:CommandExecutionRequest,currentBinding:()->CommandTargetBinding?,
-                cancelled:()->Boolean={false}):CommandDeviceResponse {
+                cancelled:()->Boolean={false}, sharedJournal:PersistentLoggingEngine?=null):CommandDeviceResponse {
         check(running.compareAndSet(false,true)) { "Command already running" }
         val start=Instant.now()
         var state=CommandResponseState.FAILED
@@ -147,7 +202,7 @@ class CommandCenterEngine {
             else if(!connected() || !bound()) state=CommandResponseState.DISCONNECTED
             else {
                 val identity=hw.identify(device)
-                val journal=PersistentLoggingEngine(context.noBackupFilesDir,WriteGate.identity(device),target.connectionSession,identity=identity)
+                val journal=sharedJournal ?: PersistentLoggingEngine(context.noBackupFilesDir,WriteGate.identity(device),target.connectionSession,identity=identity)
                 val command=request.command
                 val wire=when(target.transport) {
                     DiscoveryTransport.ADB -> command.syntax
@@ -170,6 +225,7 @@ class CommandCenterEngine {
                     state=CommandResponseState.FAILED
                 } else {
                     val protocol=if(target.transport==DiscoveryTransport.ADB) 1 else 3
+                    check(if(protocol==1) hw.supportsAdb(device) else hw.supportsFastboot(device))
                     check((0 until device.interfaceCount).any { i -> device.getInterface(i).let {
                         it.interfaceClass==255 && it.interfaceSubclass==66 && it.interfaceProtocol==protocol
                     } })
@@ -199,7 +255,7 @@ class CommandCenterEngine {
                 }
             }
         } catch(e:Exception) {
-            state=if(cancelled()) CommandResponseState.CANCELLED else CommandResponseState.FAILED
+            state=when { cancelled() -> CommandResponseState.CANCELLED; currentBinding()!=request.target -> CommandResponseState.DISCONNECTED; e is SecurityException -> CommandResponseState.AUTHORIZATION_DENIED; else -> CommandResponseState.FAILED }
         } finally { running.set(false) }
         // Existing backend does not expose exact aggregate RX count or digest.
         // Zero here means no response bytes captured by this engine, not zero wire bytes.
