@@ -6,21 +6,53 @@ import android.os.Build
 class UsbHardwareManager(private val context: Context, private val changed: () -> Unit): AutoCloseable {
  val usb = context.getSystemService(UsbManager::class.java)
  private val action = context.packageName + ".USB_PERMISSION"
- private val receiver = object: BroadcastReceiver() { override fun onReceive(c: Context, i: Intent) { if(i.action==UsbManager.ACTION_USB_DEVICE_DETACHED) WriteGate.disarm(); changed() } }
+ private val sessions = mutableMapOf<String,PersistentLoggingEngine>()
+ @Synchronized private fun journal(d:UsbDevice) = sessions.getOrPut(WriteGate.identity(d)) { PersistentLoggingEngine(context.noBackupFilesDir,WriteGate.identity(d)) }
+ @Synchronized private fun end(d:UsbDevice) { sessions.remove(WriteGate.identity(d))?.operation("USB session ended") }
+ private val receiver = object: BroadcastReceiver() {
+  @Suppress("DEPRECATION")
+  override fun onReceive(c:Context,i:Intent) {
+   if(i.action==UsbManager.ACTION_USB_DEVICE_DETACHED) WriteGate.disarm()
+   val d=i.getParcelableExtra<UsbDevice>(UsbManager.EXTRA_DEVICE)
+   if(d!=null) when(i.action) {
+    UsbManager.ACTION_USB_DEVICE_ATTACHED -> { end(d); journal(d).operation("USB attached") }
+    UsbManager.ACTION_USB_DEVICE_DETACHED -> { journal(d).operation("USB detached"); end(d) }
+    action -> journal(d).operation("USB permission granted="+usb.hasPermission(d))
+   }
+   changed()
+  }
+ }
  init { val f = IntentFilter(action).apply { addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED); addAction(UsbManager.ACTION_USB_DEVICE_DETACHED) }; if(Build.VERSION.SDK_INT >= 33) context.registerReceiver(receiver,f,Context.RECEIVER_NOT_EXPORTED) else context.registerReceiver(receiver,f) }
  fun devices() = usb.deviceList.values.sortedBy { it.deviceName }
- fun request(d: UsbDevice) { usb.requestPermission(d,PendingIntent.getBroadcast(context,d.deviceId,Intent(action).setPackage(context.packageName),PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)) }
- fun open(d: UsbDevice): UsbDeviceConnection { check(usb.hasPermission(d)); check(devices().any{it.deviceName==d.deviceName && it.deviceId==d.deviceId}); return usb.openDevice(d) ?: error("USB permission or connection unavailable") }
+ fun request(d: UsbDevice) { journal(d).operation("USB permission requested"); usb.requestPermission(d,PendingIntent.getBroadcast(context,d.deviceId,Intent(action).setPackage(context.packageName),PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)) }
+ fun open(d: UsbDevice): UsbDeviceConnection {
+  val j=journal(d); j.operation("USB open requested")
+  try {
+   check(usb.hasPermission(d)); check(devices().any{it.deviceName==d.deviceName && it.deviceId==d.deviceId})
+   val connection=usb.openDevice(d) ?: error("USB permission or connection unavailable")
+   j.operation("USB opened"); return connection
+  } catch(e:Exception) { j.error("USB open failed: "+e.javaClass.simpleName); throw e }
+ }
  fun inspect(d: UsbDevice) = buildString {
  appendLine("VID %04X  PID %04X".format(d.vendorId,d.productId)); appendLine("Class ${d.deviceClass} / ${d.deviceSubclass} / ${d.deviceProtocol}")
  appendLine(runCatching { "${d.manufacturerName} ${d.productName}" }.getOrDefault("Strings unavailable")); appendLine("Permission: ${usb.hasPermission(d)}")
  for(i in 0 until d.interfaceCount) { val a=d.getInterface(i); appendLine("Interface ${a.id}: class ${a.interfaceClass}, subclass ${a.interfaceSubclass}, protocol ${a.interfaceProtocol}"); for(j in 0 until a.endpointCount) { val e=a.getEndpoint(j); appendLine("  EP %02X type %d packet %d".format(e.address,e.type,e.maxPacketSize)) } }
- }
+ }.also { journal(d).operation("USB descriptors: "+it) }
  fun inspectWithStatus(d:UsbDevice):String = UsbInspection.describe(inspect(d)) {
-   if(!usb.hasPermission(d)) -1 else {
+   if(!usb.hasPermission(d)) { journal(d).error("USB control transfer denied: no permission"); -1 } else {
      val c = open(d)
-     try { c.controlTransfer(0x80,0,0,0,ByteArray(2),2,750) } finally { c.close() }
+     val j=journal(d)
+     try {
+      val buffer=ByteArray(2)
+      j.operation("USB control GET_STATUS request=0x80/0 length=2")
+      val n=c.controlTransfer(0x80,0,0,0,buffer,2,750)
+      if(n in 1..2) j.transfer(PersistentLoggingEngine.Direction.RX,buffer,n)
+      if(n<0 || n>2) j.error("USB control transfer failed: returned=$n")
+      else if(n<2) j.operation("USB control short transfer: actual=$n requested=2")
+      n
+     } catch(e:Exception) { j.error("USB control exception: "+e.javaClass.simpleName); throw e }
+     finally { c.close(); j.operation("USB diagnostic connection closed") }
    }
  }
- override fun close() { context.unregisterReceiver(receiver) }
+ @Synchronized override fun close() { context.unregisterReceiver(receiver); sessions.values.forEach { it.operation("USB manager closed") }; sessions.clear() }
 }
