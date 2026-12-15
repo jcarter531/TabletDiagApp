@@ -80,6 +80,72 @@ class W960ThermostatEngine {
     data class LiveDiagnostic(val result: CommandCenterEngine.SerialCommandResult,
         val telemetry: W960Telemetry)
     private val liveCenter=CommandCenterEngine()
+    private var observedBinding: StudioBox25Coordinator.LiveBinding? = null
+    private var observedTarget: W960Target? = null
+
+    private fun commandBinding(active: StudioBox25Coordinator.LiveBinding, authorizationIdentity: String) =
+        CommandTargetBinding(active.scope.identity.folderName, authorizationIdentity,
+            active.scope.sessionId, DiscoveryTransport.USB_SERIAL)
+
+    /** A version response must explicitly identify the downstream model and firmware.
+     * The accepted labelled grammar is conservative and still requires hardware validation.
+     * An echo, bridge descriptor, partial response or generic version is insufficient. */
+    internal fun identifyVersion(candidate: W960Target, result: CommandCenterEngine.SerialCommandResult): W960Target {
+        val binding = candidate.binding ?: return candidate
+        if (!candidate.isCp210xBridge || result.response.target != binding ||
+            result.response.state != CommandResponseState.COMPLETED || !result.txSucceeded ||
+            result.deliveryUncertain || result.end !in setOf(SerialConsoleManager.ResponseEnd.IDLE, SerialConsoleManager.ResponseEnd.DELIMITER)) return candidate
+        val raw = result.rxBytes()
+        if (raw.isEmpty() || raw.size > 65536) return candidate
+        val lines = raw.toString(Charsets.US_ASCII).lineSequence().map { it.trim() }.toList()
+        val models = lines.mapNotNull { Regex("^(?:Model|Device model)\\s*[:=]\\s*(.+)$", RegexOption.IGNORE_CASE).matchEntire(it)?.groupValues?.get(1) }
+        val versions = lines.mapNotNull { Regex("^(?:Firmware|Firmware version)\\s*[:=]\\s*([0-9][A-Za-z0-9._-]{0,63})$", RegexOption.IGNORE_CASE).matchEntire(it)?.groupValues?.get(1) }
+        if (models.size != 1 || !models.single().equals("W960T MG12 Zigbee",true) || versions.size != 1) return candidate
+        return candidate.copy(state=W960TargetState.CONFIRMED_W960T_MG12_ZIGBEE,
+            downstreamModel="W960T MG12 Zigbee", firmwareVersion=versions.single(),
+            evidence=listOf(W960Evidence(W960EvidenceTier.EXECUTION_VERIFIED,
+                "Explicit model and firmware fields in completed version exchange",
+                result.response.endedAtUtc,binding.connectionSession,digest(raw))))
+    }
+
+    /** The caller supplies the actual USB authorization identity and single-use token.
+     * No new token is issued here. Observations never survive a transport generation. */
+    @Synchronized fun activeTarget(coordinator: StudioBox25Coordinator,
+        active: StudioBox25Coordinator.LiveBinding, authorizationIdentity: String): W960Target {
+        if (!coordinator.currentBinding(active) || active.transport != StudioBox25Coordinator.Transport.USB_SERIAL) {
+            observedBinding=null; observedTarget=null
+            return W960Target()
+        }
+        val identity=active.scope.identity
+        val binding=commandBinding(active,authorizationIdentity)
+        if(observedBinding === active && observedTarget?.binding == binding) return observedTarget!!
+        observedBinding=active
+        return W960Target(binding,identity.vendorId,identity.productId,
+            W960TargetState.SERIAL_BRIDGE_ONLY).also { observedTarget=it }
+    }
+
+    fun executeActiveDiagnostic(coordinator: StudioBox25Coordinator,
+        active: StudioBox25Coordinator.LiveBinding, authorizationIdentity: String,
+        syntax: String, confirmationToken: String, timeoutMillis: Long=5000,
+        cancelled: () -> Boolean={false}): LiveDiagnostic {
+        val target=activeTarget(coordinator,active,authorizationIdentity)
+        require(target.isCp210xBridge && target.binding != null)
+        val binding=requireNotNull(target.binding)
+        val manager=coordinator.serialManager(active)
+        val diagnostic=executeDiagnostic(manager,target,syntax,
+            { if(coordinator.currentBinding(active)) binding else null },confirmationToken,
+            timeoutMillis,cancelled)
+        val valid=coordinator.currentBinding(active) && !cancelled()
+        val updated=if(valid && syntax=="custom CheckVersion") identifyVersion(target,diagnostic.result) else target
+        synchronized(this) {
+            if(valid && observedBinding === active && coordinator.currentBinding(active)) observedTarget=updated
+            else if(observedBinding === active) { observedBinding=null; observedTarget=null }
+        }
+        coordinator.recordTransport(active,valid && diagnostic.result.response.state==CommandResponseState.COMPLETED)
+        return if(!valid) LiveDiagnostic(diagnostic.result,W960Telemetry(W960Target()))
+            else if(syntax=="custom CheckVersion") LiveDiagnostic(diagnostic.result,W960Telemetry(updated))
+            else diagnostic
+    }
     fun executeDiagnostic(manager: SerialConsoleManager,target: W960Target,syntax: String,
         currentBinding: () -> CommandTargetBinding?,confirmationToken: String,
         timeoutMillis: Long = 5000,cancelled: () -> Boolean = { false }): LiveDiagnostic {
