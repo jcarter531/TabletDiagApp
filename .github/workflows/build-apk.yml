@@ -68,9 +68,10 @@ jobs:
               root / 'app/src/main/java/com/tabletdiag/Confirmation.kt',
               root / 'app/src/main/java/com/tabletdiag/SecurityPolicy.kt',
               root / 'app/src/main/java/com/tabletdiag/BluetoothAuthorization.kt',
+              root / 'app/src/test/java/com/tabletdiag/BackendHardwareReadinessTest.kt',
           ]
           saved = {p: p.read_bytes() for p in protected} if os.environ['GITHUB_REF_NAME'] == '2.5-beta' else {}
-          assert len(protected) == len(set(protected)) == 45
+          assert len(protected) == len(set(protected)) == 46
           with tempfile.TemporaryDirectory() as temp:
               stage = pathlib.Path(temp)
               with zipfile.ZipFile(archive) as z:
@@ -149,8 +150,10 @@ jobs:
           roots=[ET.parse(p).getroot() for p in glob.glob('app/build/test-results/testDebugUnitTest/TEST-*.xml')]
           assert roots, 'No JUnit XML results'
           counts={k:sum(int(r.get(k,0)) for r in roots) for k in ('tests','failures','errors','skipped')}
-          assert counts['tests']==(420 if os.environ['GITHUB_REF_NAME']=='2.5-beta' else 25) and all(counts[k]==0 for k in ('failures','errors','skipped')), counts
+          assert counts['tests']==(449 if os.environ['GITHUB_REF_NAME']=='2.5-beta' else 25) and all(counts[k]==0 for k in ('failures','errors','skipped')), counts
           if os.environ['GITHUB_REF_NAME']=='2.5-beta':
+              readiness=[r for r in roots if r.get('name')=='com.tabletdiag.BackendHardwareReadinessTest']
+              assert len(readiness)==1 and int(readiness[0].get('tests',0))==29, 'BackendHardwareReadinessTest must run all 29 tests'
               recovery=[r for r in roots if r.get('name')=='com.tabletdiag.ConnectionRecoveryTest']
               assert len(recovery)==1 and int(recovery[0].get('tests',0))==31, 'ConnectionRecoveryTest must run all 31 tests'
               live=[r for r in roots if r.get('name')=='com.tabletdiag.LiveCommandExecutionTest']
