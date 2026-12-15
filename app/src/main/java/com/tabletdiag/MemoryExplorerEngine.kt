@@ -86,7 +86,68 @@ class MemoryExplorerEngine(private val storage:DumpStorageManager) {
         },target=target)
     /** Metadata only: these observations do not establish raw memory access. */
     enum class HostInventory { BLOCK, MTD }
-    data class HostInventoryResult(val inventory:HostInventory,val lines:List<String>)
+    enum class LiveCapability { NO_TARGET, DISCONNECTED, PERMISSION_REQUIRED, SESSION_REQUIRED,
+        HOST_ROOT_METADATA, FASTBOOT_PRODUCT_ONLY, SERIAL_BRIDGE_UNSUPPORTED, UNSUPPORTED }
+    data class CapabilityReport(val capability:LiveCapability) {
+        val hostMetadataAvailable get()=capability==LiveCapability.HOST_ROOT_METADATA
+        val fastbootProductAvailable get()=capability==LiveCapability.FASTBOOT_PRODUCT_ONLY
+        val liveDumpAvailable get()=false
+    }
+    /** Observed inputs describe readiness only; execution independently rechecks authorization. */
+    fun liveCapability(transport:StudioBox25Coordinator.Transport?,connected:Boolean,
+                       permission:Boolean,sessionValid:Boolean,compatibleFastboot:Boolean=false,
+                       serialBridge:Boolean=false):CapabilityReport = CapabilityReport(when {
+        serialBridge || transport==StudioBox25Coordinator.Transport.USB_SERIAL ||
+            transport==StudioBox25Coordinator.Transport.BLE -> LiveCapability.SERIAL_BRIDGE_UNSUPPORTED
+        transport==null -> LiveCapability.NO_TARGET
+        !connected -> LiveCapability.DISCONNECTED
+        !permission -> LiveCapability.PERMISSION_REQUIRED
+        !sessionValid -> LiveCapability.SESSION_REQUIRED
+        transport==StudioBox25Coordinator.Transport.ROOT -> LiveCapability.HOST_ROOT_METADATA
+        transport==StudioBox25Coordinator.Transport.FASTBOOT && compatibleFastboot &&
+            SecurityPolicy.fastbootAllowed("getvar:product") -> LiveCapability.FASTBOOT_PRODUCT_ONLY
+        else -> LiveCapability.UNSUPPORTED
+    })
+    data class HostPartitionMetadata(val name:String,val sizeBytes:Long,
+        val major:Int?=null,val minor:Int?=null,val mtdIndex:Int?=null,val eraseSizeBytes:Long?=null)
+    data class HostInventoryResult(val inventory:HostInventory,val lines:List<String>,
+        val entries:List<HostPartitionMetadata> = emptyList())
+    /** Parse kernel inventory, not a GPT/MBR table: offsets and parent relationships are unknown. */
+    fun parseHostInventory(inventory:HostInventory,lines:List<String>):List<HostPartitionMetadata> {
+        require(lines.size<=4096 && lines.sumOf { it.toByteArray(Charsets.UTF_8).size.toLong()+1 }<=65536L)
+        require(lines.all { line -> line.none { it.isISOControl() && it!='\t' } })
+        val rows=lines.map { it.trim() }.filter { it.isNotEmpty() }
+        require(rows.isNotEmpty()) { "Missing inventory header" }
+        val header=rows.first().split(Regex("\\s+"))
+        val expected=when(inventory) {
+            HostInventory.BLOCK -> listOf("major","minor","#blocks","name")
+            HostInventory.MTD -> listOf("dev:","size","erasesize","name")
+        }
+        require(header==expected) { "Invalid inventory header" }
+        val seen=HashSet<String>()
+        val block=Regex("([0-9]+)\\s+([0-9]+)\\s+([0-9]+)\\s+([A-Za-z0-9_.!+-]{1,256})")
+        val mtd=Regex("mtd([0-9]+):\\s+([0-9a-fA-F]{1,16})\\s+([0-9a-fA-F]{1,16})\\s+\"([^\"\\\\]{1,256})\"")
+        return rows.drop(1).map { row ->
+            when(inventory) {
+                HostInventory.BLOCK -> {
+                    val g=requireNotNull(block.matchEntire(row)) { "Malformed block entry" }.groupValues
+                    val major=requireNotNull(g[1].toIntOrNull())
+                    val minor=requireNotNull(g[2].toIntOrNull())
+                    val blocks=requireNotNull(g[3].toLongOrNull())
+                    require(blocks<=Long.MAX_VALUE/1024 && seen.add("$major:$minor")) { "Invalid or duplicate block entry" }
+                    HostPartitionMetadata(g[4],blocks*1024,major,minor)
+                }
+                HostInventory.MTD -> {
+                    val g=requireNotNull(mtd.matchEntire(row)) { "Malformed MTD entry" }.groupValues
+                    val index=requireNotNull(g[1].toIntOrNull())
+                    val size=requireNotNull(g[2].toLongOrNull(16))
+                    val erase=requireNotNull(g[3].toLongOrNull(16))
+                    require(size>0 && erase>0 && erase<=size && seen.add(index.toString())) { "Invalid or duplicate MTD entry" }
+                    HostPartitionMetadata(g[4],size,mtdIndex=index,eraseSizeBytes=erase)
+                }
+            }
+        }
+    }
     /** Worker-thread only. Fixed kernel metadata paths; no caller-controlled shell input. */
     fun inspectHostInventory(coordinator:StudioBox25Coordinator,binding:StudioBox25Coordinator.LiveBinding,
                              inventory:HostInventory,cancelled:()->Boolean={false}):HostInventoryResult {
@@ -113,9 +174,12 @@ class MemoryExplorerEngine(private val storage:DumpStorageManager) {
                 "Kernel inventory exceeds limit"
             }
             check(out.isNotEmpty()) { "Empty kernel inventory" }
-            journal.operation("Host "+inventory.name+" metadata inspected; lines="+out.size)
+            check(err.isEmpty()) { "Kernel inventory returned diagnostics" }
+            val entries=parseHostInventory(inventory,out)
+            verify()
+            journal.operation("Host "+inventory.name+" metadata inspected; lines="+out.size+" entries="+entries.size)
             coordinator.recordTransport(binding,true)
-            return HostInventoryResult(inventory,out.toList())
+            return HostInventoryResult(inventory,out.toList(),entries)
         } catch(e:Exception) {
             journal.error("Host inventory failed: "+e.javaClass.simpleName)
             coordinator.recordTransport(binding,false)
