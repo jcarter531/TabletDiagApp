@@ -43,6 +43,41 @@ class StudioBox26Coordinator(
             payload: ByteArray, response: ByteArray): DeviceIntelligenceDatabase.Snapshot?
     }
 
+    /** Concrete transport evidence validator. Only the coordinator can invoke it
+     * with the result of its own guarded exchange. Transport evidence is not
+     * device-specific semantic or firmware verification. */
+    private inner class TransportEvidenceVerifier(
+        private val binding: StudioBox25Coordinator.LiveBinding,
+        private val manager: SerialConsoleManager,
+        private val liveTarget: CommandTargetBinding
+    ) {
+        fun validate(profile: HardwareIntelligenceProfile, payload: ByteArray,
+            result: SerialConsoleManager.ExchangeResult): String {
+            check(transport.currentBinding(binding) &&
+                transport.serialManager(binding) === manager &&
+                liveTarget.connectionSession == binding.scope.sessionId &&
+                liveTarget.deviceFolder == binding.scope.identity.folderName &&
+                manager.intelligenceProfile() == profile)
+            when (binding.transport) {
+                StudioBox25Coordinator.Transport.USB_SERIAL -> {
+                    check(liveTarget.transport == DiscoveryTransport.USB_SERIAL &&
+                        IntelligenceTransport.USB_SERIAL in profile.transportCandidates)
+                    profile.framing.framing?.validate()
+                }
+                StudioBox25Coordinator.Transport.BLE -> check(
+                    liveTarget.transport == DiscoveryTransport.BLE_UART &&
+                        IntelligenceTransport.BLE in profile.transportCandidates)
+                else -> error("Unsupported verification transport")
+            }
+            check(result.txSucceeded && !result.deliveryUncertain &&
+                result.txBytes == payload.size && result.rx.size in 1..65536 &&
+                result.end in setOf(SerialConsoleManager.ResponseEnd.IDLE,
+                    SerialConsoleManager.ResponseEnd.DELIMITER))
+            return java.security.MessageDigest.getInstance("SHA-256").digest(result.rx)
+                .joinToString("") { "%02x".format(it.toInt() and 255) }
+        }
+    }
+
     /** Passive USB descriptors alone cannot verify command execution. */
     fun hardwareVerificationAvailability(hardware: UsbHardwareManager,
         device: android.hardware.usb.UsbDevice): HardwareVerificationResult {
@@ -84,8 +119,11 @@ class StudioBox26Coordinator(
             check(!stop() && result.txSucceeded && !result.deliveryUncertain &&
                 result.txBytes == payload.size && result.rx.isNotEmpty() &&
                 result.end in setOf(SerialConsoleManager.ResponseEnd.IDLE,SerialConsoleManager.ResponseEnd.DELIMITER))
-            val digest = java.security.MessageDigest.getInstance("SHA-256").digest(result.rx)
-                .joinToString("") { "%02x".format(it.toInt() and 255) }
+            val digest = TransportEvidenceVerifier(binding,transport.serialManager(binding),liveTarget)
+                .validate(profile,payload,result)
+            if (binding.transport == StudioBox25Coordinator.Transport.USB_SERIAL)
+                check(profile.framing.confidence == IntelligenceConfidence.Verified &&
+                    profile.framing.framing != null)
             val verified = checkNotNull(verifier.verify(binding.scope.identity,profile,payload.copyOf(),result.rx.copyOf()))
             val item = verified.templates.single()
             check(item.selection == selection && item.template.command.copy(evidence=emptyList()) ==
@@ -130,7 +168,7 @@ class StudioBox26Coordinator(
             check(transport.state().authorization == StudioBox25Coordinator.Authorization.EXTERNAL_GATE_ARMED)
             val payload = CommandPayloadPreview.fromAscii(query,lineEnding).bytes()
             val manager = transport.serialManager(binding)
-            checkNotNull(manager.intelligenceProfile())
+            val profile = checkNotNull(manager.intelligenceProfile())
             var observation: SerialConsoleManager.IntelligenceObservation? = null
             val exchange = confirmedSerialRequest(liveTarget.authorizationIdentity,payload,
                 confirmationToken,usageQuery=true,sensitivePayload=false,cancelled=stop) {
@@ -139,7 +177,10 @@ class StudioBox26Coordinator(
             check(!stop() && exchange.txSucceeded && !exchange.deliveryUncertain &&
                 exchange.txBytes == payload.size && exchange.rx.isNotEmpty() &&
                 exchange.end in setOf(SerialConsoleManager.ResponseEnd.IDLE,SerialConsoleManager.ResponseEnd.DELIMITER))
+            val digest = TransportEvidenceVerifier(binding,manager,liveTarget).validate(profile,payload,exchange)
             val actual = checkNotNull(observation)
+            check(actual.learned.all { it.evidence.sessionId == binding.scope.sessionId &&
+                it.evidence.responseSha256 == digest && !it.automaticallyExecutable })
             check(!stop())
             LearningResult(HardwareVerificationResult.VERIFIED,actual,
                 "Usage response received. Listed commands remain unverified until independently validated.")
