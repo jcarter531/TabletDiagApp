@@ -42,6 +42,9 @@ import kotlinx.coroutines.withContext
  androidx.activity.compose.BackHandler(enabled=back.isNotEmpty()){goBack()}
  val scrolls=remember{mutableMapOf<String,ScrollState>()}
  fun task(block:()->Unit){scope.launch { try { withContext(Dispatchers.IO){block()} } catch(e:Exception){setStatus(e.message ?: "Operation failed")} }}
+ var active by remember { mutableStateOf<StudioBox25Coordinator.LiveBinding?>(null) }
+ var ownedLog by remember { mutableStateOf("") }; var ownedHex by remember { mutableStateOf("") }
+ fun receiveOwned(bytes:ByteArray){ownedLog=(ownedLog+bytes.toString(Charsets.UTF_8)).takeLast(50000);ownedHex=(ownedHex+bytes.joinToString(" "){"%02X".format(it)}+" ").takeLast(100000)}
  var bleTarget by remember { mutableStateOf<String?>(null) }
  var bleArmed by remember { mutableStateOf(false) }
  var serialTarget by remember { mutableStateOf<String?>(null) }
@@ -85,7 +88,7 @@ import kotlinx.coroutines.withContext
  fun connectBluetooth(mac:String) {
    stopScan(); bleArmed=false; serialTarget=null; bleTarget=null
    val target=mac.uppercase(java.util.Locale.ROOT)
-   scope.launch { try { withContext(Dispatchers.IO){serial.connectBle(target)};bleTarget=target } catch(e:Exception){setStatus(e.message ?: "BLE connection failed")} }
+   scope.launch { try { withContext(Dispatchers.IO){serial.close();coordinator.attachBle(target,DeviceIdentity.usb(0,0,"BLE UART",null,false,java.util.UUID.randomUUID()),hw,::receiveOwned,setStatus)};shared=coordinator.state().scope;active=coordinator.activeBinding();bleTarget=target } catch(e:Exception){setStatus(e.message ?: "BLE connection failed")} }
  }
  var permissionAction by remember { mutableStateOf("") }
  val permission=rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()){ grants ->
@@ -102,18 +105,20 @@ import kotlinx.coroutines.withContext
  LaunchedEffect(scanning,scanToken){if(scanning){kotlinx.coroutines.delay(10000);stopScan()}}
  DisposableEffect(Unit){onDispose{stopScan();serial.close()}}
  LaunchedEffect(Unit){while(true){
-   val state=serial.connectionState()
+   active=coordinator.activeBinding()
+   val manager=active?.let{runCatching{coordinator.serialManager(it)}.getOrNull()}
+   val state=manager?.connectionState() ?: SerialBleConnectionEngine.State.Disconnected
    liveState=state
-   bleArmed=bleTarget?.let{serial.bluetoothArmed(it)}==true && state==SerialBleConnectionEngine.State.UserAuthorized
+   bleArmed=bleTarget?.let{manager?.bluetoothArmed(it)}==true && state==SerialBleConnectionEngine.State.UserAuthorized
    if(state==SerialBleConnectionEngine.State.Disconnected){bleTarget=null;serialTarget=null}
    val usbTarget=serialTarget
-   if(usbTarget!=null && hw.devices().none{WriteGate.identity(it)==usbTarget && hw.usb.hasPermission(it)}){serial.close();serialTarget=null}
+   if(usbTarget!=null && hw.devices().none{WriteGate.identity(it)==usbTarget && hw.usb.hasPermission(it)}){coordinator.reset();serialTarget=null}
    if(scanning && ((try { context.getSystemService(android.bluetooth.BluetoothManager::class.java)?.adapter?.isEnabled } catch(_:SecurityException) { false })!=true ||
       (Build.VERSION.SDK_INT>=31 && androidx.core.content.ContextCompat.checkSelfPermission(context,Manifest.permission.BLUETOOTH_SCAN)!=android.content.pm.PackageManager.PERMISSION_GRANTED))) stopScan()
    kotlinx.coroutines.delay(250)
  } }
  var bleArmDialog by remember { mutableStateOf(false) }
- if(bleArmDialog) AlertDialog(onDismissRequest={bleArmDialog=false},title={Text("Authorize BLE writes?")},text={Text(bleTarget ?: "No target")},dismissButton={TextButton(onClick={bleArmDialog=false}){Text("Cancel")}},confirmButton={Button(onClick={bleArmDialog=false;val target=bleTarget;task{check(target!=null);serial.armBluetooth(target)}}){Text("Authorize")}})
+ if(bleArmDialog) AlertDialog(onDismissRequest={bleArmDialog=false},title={Text("Authorize BLE writes?")},text={Text(bleTarget ?: "No target")},dismissButton={TextButton(onClick={bleArmDialog=false}){Text("Cancel")}},confirmButton={Button(onClick={bleArmDialog=false;val target=bleTarget;task{check(target!=null);coordinator.armBle(checkNotNull(shared))}}){Text("Authorize")}})
 
 
  var fileWriteText by remember{mutableStateOf("")}; var fileWriteUri by remember{mutableStateOf<android.net.Uri?>(null)}; var fileWriteConfirm by remember{mutableStateOf(false)}; var fileLocation by remember{mutableStateOf("No folder selected")}
@@ -150,11 +155,12 @@ import kotlinx.coroutines.withContext
    if(key!=attachmentKey){coordinator.reset();shared=null;attachmentKey=key;cleanupEpoch++;armed=false;pending=null}
    while(true){
      val state=coordinator.state()
-     if(shared!=null && state.scope==null){shared=null;cleanupEpoch++;armed=false;pending=null;selected="";break}
-     if(d!=null && shared==null && hw.usb.hasPermission(d) && hw.devices().any{WriteGate.identity(it)==key}){
+     if(shared!=null && state.scope==null && bleTarget==null){shared=null;cleanupEpoch++;armed=false;pending=null;selected="";break}
+     if(d!=null && bleTarget==null && shared==null && hw.usb.hasPermission(d) && hw.devices().any{WriteGate.identity(it)==key}){
        shared=runCatching{coordinator.attach(d,hw.identify(d))}.getOrNull()
      }
      val now=coordinator.state()
+     shared=now.scope
      capabilityStatus=if(d!=null && !hw.usb.hasPermission(d)) "USB_PERMISSION_MISSING" else now.capability.name
      armed=now.authorization==StudioBox25Coordinator.Authorization.EXTERNAL_GATE_ARMED
      if(!armed) pending=null
@@ -228,7 +234,7 @@ import kotlinx.coroutines.withContext
  OutlinedTextField(controlSpec,{controlSpec=it},label={Text("USB control: type request value index (hex)")})
  OutlinedTextField(controlData,{controlData=it},label={Text("Outbound payload (hex bytes)")})
  Button(enabled=armed && device!=null,onClick={controlConfirm=true}){Text("Confirm USB control transfer")};Text("StudioBox 2.5 Beta — Android Edition")}
-  "USB" -> { Button(onClick={refresh++}){Text("Refresh USB")}; devices.forEach { d -> OutlinedButton(onClick={selected=d.deviceName}){Text(deviceKind(d)+" • "+"%04X:%04X".format(d.vendorId,d.productId))} }; device?.let { d -> Text(deviceKind(d), color=MaterialTheme.colorScheme.primary); var expanded by remember(d.deviceName){mutableStateOf(false)}; Text("VID %04X  PID %04X".format(d.vendorId,d.productId)); Text(listOfNotNull(d.manufacturerName,d.productName).joinToString(" ")); TextButton(onClick={expanded=!expanded}){Text(if(expanded) "Hide USB details" else "Show USB details")}; if(expanded) { var details by remember(d.deviceName){mutableStateOf(hw.inspect(d))}; LaunchedEffect(d.deviceName,revision){details=withContext(Dispatchers.IO){hw.inspectWithStatus(d)}};Text(details) }; Button(onClick={hw.request(d)}){Text("Grant USB access")}; if(hw.supportsSerial(d)){ OutlinedTextField(baud,{baud=it},label={Text("Baud rate")}); Row { TextButton(onClick={bits=if(bits==8)7 else 8}){Text("Data: "+bits)}; TextButton(onClick={parity=SerialBleConnectionEngine.Parity.values()[(parity.ordinal+1)%3]}){Text("Parity: "+parity.name)}; TextButton(onClick={stops=if(stops==1)2 else 1}){Text("Stop: "+stops)} }; Button(onClick={val framing=runCatching{SerialBleConnectionEngine.Framing(baud.toInt(),bits,parity,stops).validate()}.getOrElse{setStatus("Unsupported serial framing");null};if(framing!=null){bleTarget=null;bleArmed=false;serialTarget=null;scope.launch{try{withContext(Dispatchers.IO){serial.connect(d,framing)};serialTarget=WriteGate.identity(d)}catch(e:Exception){setStatus(e.message ?: "Serial connection failed")}}}}){Text("Connect serial")} } else { Text("Serial not supported by this device. Use its compatible protocol.") } ; BulkHexPanel(d,armed,busy,setStatus) } }; "BLE" -> { Row { Button(enabled=!scanning,onClick={requestBle("scan")}){Text("Start BLE scan")}; OutlinedButton(enabled=scanning,onClick={stopScan()}){Text("Stop scan")} }; scanRows.forEach{row->OutlinedButton(onClick={address=row.address;stopScan()}){Text(row.address+" • "+row.rssi+" dBm")}}; OutlinedTextField(address,{address=it},label={Text("BLE MAC address")}); Button(onClick={if(!android.bluetooth.BluetoothAdapter.checkBluetoothAddress(address.uppercase(java.util.Locale.ROOT)))setStatus("Enter a valid Bluetooth MAC address") else requestBle("connect:"+address)}){Text("Connect Nordic UART")}; Text("Connected target: "+(bleTarget ?: "None"));Text("Transport: "+liveState.name);Text("Nordic UART requires compatible GATT characteristics and notifications."); Button(enabled=bleTarget!=null && !bleArmed,onClick={bleArmDialog=true}){Text("Authorize BLE writes")}; OutlinedButton(enabled=bleTarget!=null,onClick={serial.disarmBluetooth();task{serial.close()};bleTarget=null;bleArmed=false}){Text("Disarm / disconnect BLE")} }; "Root" -> {
+  "USB" -> { Button(onClick={refresh++}){Text("Refresh USB")}; devices.forEach { d -> OutlinedButton(onClick={selected=d.deviceName}){Text(deviceKind(d)+" • "+"%04X:%04X".format(d.vendorId,d.productId))} }; device?.let { d -> Text(deviceKind(d), color=MaterialTheme.colorScheme.primary); var expanded by remember(d.deviceName){mutableStateOf(false)}; Text("VID %04X  PID %04X".format(d.vendorId,d.productId)); Text(listOfNotNull(d.manufacturerName,d.productName).joinToString(" ")); TextButton(onClick={expanded=!expanded}){Text(if(expanded) "Hide USB details" else "Show USB details")}; if(expanded) { var details by remember(d.deviceName){mutableStateOf(hw.inspect(d))}; LaunchedEffect(d.deviceName,revision){details=withContext(Dispatchers.IO){hw.inspectWithStatus(d)}};Text(details) }; Button(onClick={hw.request(d)}){Text("Grant USB access")}; if(hw.supportsSerial(d)){ OutlinedTextField(baud,{baud=it},label={Text("Baud rate")}); Row { TextButton(onClick={bits=if(bits==8)7 else 8}){Text("Data: "+bits)}; TextButton(onClick={parity=SerialBleConnectionEngine.Parity.values()[(parity.ordinal+1)%3]}){Text("Parity: "+parity.name)}; TextButton(onClick={stops=if(stops==1)2 else 1}){Text("Stop: "+stops)} }; Button(onClick={val framing=runCatching{SerialBleConnectionEngine.Framing(baud.toInt(),bits,parity,stops).validate()}.getOrElse{setStatus("Unsupported serial framing");null};if(framing!=null){bleTarget=null;bleArmed=false;serialTarget=null;scope.launch{try{withContext(Dispatchers.IO){serial.close();coordinator.attachUsbSerial(d,hw.identify(d),hw,framing,::receiveOwned,setStatus)};shared=coordinator.state().scope;active=coordinator.activeBinding();serialTarget=WriteGate.identity(d)}catch(e:Exception){setStatus(e.message ?: "Serial connection failed")}}}}){Text("Connect serial")} } else { Text("Serial not supported by this device. Use its compatible protocol.") } ; BulkHexPanel(d,armed,busy,setStatus) } }; "BLE" -> { Row { Button(enabled=!scanning,onClick={requestBle("scan")}){Text("Start BLE scan")}; OutlinedButton(enabled=scanning,onClick={stopScan()}){Text("Stop scan")} }; scanRows.forEach{row->OutlinedButton(onClick={address=row.address;stopScan()}){Text(row.address+" • "+row.rssi+" dBm")}}; OutlinedTextField(address,{address=it},label={Text("BLE MAC address")}); Button(onClick={if(!android.bluetooth.BluetoothAdapter.checkBluetoothAddress(address.uppercase(java.util.Locale.ROOT)))setStatus("Enter a valid Bluetooth MAC address") else requestBle("connect:"+address)}){Text("Connect Nordic UART")}; Text("Connected target: "+(bleTarget ?: "None"));Text("Transport: "+liveState.name);Text("Nordic UART requires compatible GATT characteristics and notifications."); Button(enabled=bleTarget!=null && !bleArmed,onClick={bleArmDialog=true}){Text("Authorize BLE writes")}; OutlinedButton(enabled=bleTarget!=null,onClick={coordinator.reset();shared=null;active=null;bleTarget=null;bleArmed=false}){Text("Disarm / disconnect BLE")} }; "Root" -> {
  Text("Privileged diagnostics (read only)")
  Row { Switch(checked=rootEnabled,onCheckedChange={rootEnabled=it;if(!it) streaming=false},enabled=rooted==true); Text("Enable root diagnostics") }
  Text("Root diagnostics require actual root access. USB serial uses Android USB Host; root does not establish downstream flash access.")
@@ -242,7 +248,7 @@ import kotlinx.coroutines.withContext
  Text(imageUri?.lastPathSegment ?: "No image selected")
  listOf("flash","erase","reboot","boot","oem unlock","flashing unlock","flashing lock").forEach{action->Button(enabled=armed && !busy && device?.let{hw.supportsFastboot(it)}==true && (action !in listOf("flash","erase") || partition.isNotBlank()) && (action !in listOf("flash","boot") || imageUri!=null),onClick={device?.let{pending=Pending(action,it,partition,imageUri,false)}}){Text(action.replaceFirstChar{it.uppercase()})}}
  if(busy) Text("Fastboot operation running") } } }
- if(page=="BLE" || (page=="USB" && device!=null && hw.supportsSerial(device))) Column(Modifier.weight(2f).fillMaxHeight(),verticalArrangement=Arrangement.spacedBy(8.dp)) { Row(Modifier.weight(1f),horizontalArrangement=Arrangement.spacedBy(8.dp)){ Column(Modifier.weight(1f).fillMaxHeight().border(1.dp,MaterialTheme.colorScheme.outline).padding(12.dp)){Text("ASCII / UTF-8"); Text(log,Modifier.weight(1f).verticalScroll(rememberScrollState()),fontFamily=FontFamily.Monospace) }; Column(Modifier.weight(1f).fillMaxHeight().border(1.dp,MaterialTheme.colorScheme.outline).padding(12.dp)){Text("HEX"); Text(hex,Modifier.weight(1f).verticalScroll(rememberScrollState()),fontFamily=FontFamily.Monospace) } }; Row { Checkbox(raw,{raw=it}); Text("Hex input") }; OutlinedTextField(input,{input=it},Modifier.fillMaxWidth(),label={Text("Transmit")}); Button(enabled=(page=="BLE" && bleArmed && bleTarget!=null) || (page=="USB" && armed && serialTarget!=null && serialTarget==device?.let{WriteGate.identity(it)}),onClick={confirmedBle=page=="BLE";confirmedTarget=if(confirmedBle)bleTarget else serialTarget;confirmedInput=input;confirmedRaw=raw;serialConfirm=true}){Text("Confirm serial TX")}; if(serialConfirm) AlertDialog(onDismissRequest={serialConfirm=false},title={Text("Confirm serial transmission")},text={Text("Target: "+confirmedTarget+"\n"+confirmedInput)},dismissButton={TextButton(onClick={serialConfirm=false}){Text("Cancel")}},confirmButton={Button(onClick={serialConfirm=false;val target=confirmedTarget;val value=confirmedInput; val isRaw=confirmedRaw;val isBle=confirmedBle; task { val bytes=if(isRaw) value.trim().split(Regex("\\s+")).filter{it.isNotEmpty()}.map{require(it.length==2);it.toInt(16).toByte()}.toByteArray() else value.toByteArray(); check(target!=null);val identity=if(isBle){check(bleTarget==target && serial.bluetoothArmed(target));BluetoothAuthorization.identity(target)}else{check(serialTarget==target && device?.let{WriteGate.identity(it)}==target);target};val token=Confirmation.issue(identity,PayloadAction.serial(bytes));serial.send(bytes,token) }}){Text("Send bytes")}}) }
+ if(page=="BLE" || (page=="USB" && device!=null && hw.supportsSerial(device))) Column(Modifier.weight(2f).fillMaxHeight(),verticalArrangement=Arrangement.spacedBy(8.dp)) { Row(Modifier.weight(1f),horizontalArrangement=Arrangement.spacedBy(8.dp)){ Column(Modifier.weight(1f).fillMaxHeight().border(1.dp,MaterialTheme.colorScheme.outline).padding(12.dp)){Text("ASCII / UTF-8"); Text(ownedLog,Modifier.weight(1f).verticalScroll(rememberScrollState()),fontFamily=FontFamily.Monospace) }; Column(Modifier.weight(1f).fillMaxHeight().border(1.dp,MaterialTheme.colorScheme.outline).padding(12.dp)){Text("HEX"); Text(ownedHex,Modifier.weight(1f).verticalScroll(rememberScrollState()),fontFamily=FontFamily.Monospace) } }; Row { Checkbox(raw,{raw=it}); Text("Hex input") }; OutlinedTextField(input,{input=it},Modifier.fillMaxWidth(),label={Text("Transmit")}); Button(enabled=(page=="BLE" && bleArmed && bleTarget!=null) || (page=="USB" && armed && serialTarget!=null && serialTarget==device?.let{WriteGate.identity(it)}),onClick={confirmedBle=page=="BLE";confirmedTarget=if(confirmedBle)bleTarget else serialTarget;confirmedInput=input;confirmedRaw=raw;serialConfirm=true}){Text("Confirm serial TX")}; if(serialConfirm) AlertDialog(onDismissRequest={serialConfirm=false},title={Text("Confirm serial transmission")},text={Text("Target: "+confirmedTarget+"\n"+confirmedInput)},dismissButton={TextButton(onClick={serialConfirm=false}){Text("Cancel")}},confirmButton={Button(onClick={serialConfirm=false;val target=confirmedTarget;val value=confirmedInput; val isRaw=confirmedRaw;val isBle=confirmedBle; task { val bytes=if(isRaw) value.trim().split(Regex("\\s+")).filter{it.isNotEmpty()}.map{require(it.length==2);it.toInt(16).toByte()}.toByteArray() else value.toByteArray(); check(target!=null);val identity=if(isBle){check(bleTarget==target && active?.let{coordinator.serialManager(it).bluetoothArmed(target)}==true);BluetoothAuthorization.identity(target)}else{check(serialTarget==target && device?.let{WriteGate.identity(it)}==target);target};val token=Confirmation.issue(identity,PayloadAction.serial(bytes));coordinator.sendSerial(checkNotNull(shared),bytes,token) }}){Text("Send bytes")}}) }
  }
 }
 
@@ -454,7 +460,7 @@ private fun UniversalCommandCenterWorkspace(hw:UsbHardwareManager,device:android
     var status by remember(target,revision) { mutableStateOf("No device response received") }
     var busy by remember { mutableStateOf(false) }
     val scope=rememberCoroutineScope()
-    val cancellation=remember { java.util.concurrent.atomic.AtomicBoolean(false) }
+    val cancellation=remember(target,revision) { java.util.concurrent.atomic.AtomicBoolean(false) }
     val session=remember(target,revision,shared) { shared?.sessionId ?: java.util.UUID.randomUUID() }
     val currentSession=remember { java.util.concurrent.atomic.AtomicReference(session) }
     SideEffect { currentSession.set(session) }
@@ -504,7 +510,7 @@ private fun UniversalCommandCenterWorkspace(hw:UsbHardwareManager,device:android
         val permitted=command.effect==CommandEffect.READ && command.parameters.isEmpty() && ending==CommandLineEnding.NONE &&
             when(protocol) { 1 -> SecurityPolicy.adbAllowed(command.syntax); 3 -> SecurityPolicy.fastbootAllowed(if(command.syntax=="getvar product") "getvar:product" else command.syntax); else -> false }
         val supported=device!=null && protocol>0 && (0 until device.interfaceCount).any { i -> device.getInterface(i).let { it.interfaceClass==255 && it.interfaceSubclass==66 && it.interfaceProtocol==protocol } }
-        val ready=permitted && supported && device!=null && hw.usb.hasPermission(device) && preview!=null
+        val ready=permitted && supported && device!=null && hw.usb.hasPermission(device) && preview!=null && shared!=null
         Text(if(ready) "Read-only diagnostic available" else "Transmission unavailable: policy, transport, permission or input restriction")
         Button(enabled=!busy && ready,onClick={
             val d=device ?: return@Button
@@ -513,14 +519,12 @@ private fun UniversalCommandCenterWorkspace(hw:UsbHardwareManager,device:android
             scope.launch {
                 try {
                     val result=withContext(Dispatchers.IO) {
-                        val attached=shared ?: error("No shared attachment")
-                        check(coordinator.current(attached))
-                        val binding=CommandTargetBinding(attached.identity.folderName,WriteGate.identity(d),session,command.transport)
-                        engine.execute(context,hw,d,CommandExecutionRequest(binding,command,payload),
-                            currentBinding={if(currentSession.get()==session && !cancellation.get() && coordinator.current(attached)) binding else null},
-                            cancelled={cancellation.get()})
+                        val transport=if(protocol==1) StudioBox25Coordinator.Transport.ADB else StudioBox25Coordinator.Transport.FASTBOOT
+                        val attached=coordinator.activeBinding()?.takeIf{it.transport==transport && coordinator.currentBinding(it)} ?: coordinator.attachNative(d,hw.identify(d),hw,transport)
+                        val binding=CommandTargetBinding(attached.scope.identity.folderName,WriteGate.identity(d),attached.scope.sessionId,command.transport)
+                        engine.executeActiveNative(coordinator,attached,context,hw,d,CommandExecutionRequest(binding,command,payload),cancelled={cancellation.get()}).response
                     }
-                    if(currentSession.get()==session) { response=result;status=result.sanitizedSummary }
+                    if(!cancellation.get() && coordinator.activeBinding()?.scope?.sessionId==result.target.connectionSession) { response=result;status=result.sanitizedSummary }
                 } catch(e:kotlinx.coroutines.CancellationException) { cancellation.set(true);throw e }
                 catch(e:Exception) { status="Execution failed: "+e.javaClass.simpleName }
                 finally { busy=false }
@@ -535,7 +539,7 @@ private fun UniversalCommandCenterWorkspace(hw:UsbHardwareManager,device:android
             Text("Transport result: "+result.state.name)
             Text("Started: "+result.startedAtUtc)
             Text("Ended: "+result.endedAtUtc)
-            Text("Raw transport data: existing hardware logs. Response text and exact byte count are not exposed by this engine.")
+            Text("Raw bulk TX/RX counts and response text unavailable; existing transport journal is separate.")
         }
     } }
 }
@@ -570,8 +574,7 @@ private fun W960ControlCenterWorkspace(hw:UsbHardwareManager,device:android.hard
             val snapshot=withContext(Dispatchers.IO) {
                 if(!hw.devices().any { WriteGate.identity(it)==key } || !hw.usb.hasPermission(d)) W960Target()
                 else if(d.vendorId!=0x10C4 || d.productId!=0xEA60) W960Target()
-                else W960Target(CommandTargetBinding(attached.identity.folderName,WriteGate.identity(d),session,DiscoveryTransport.USB_SERIAL),
-                    d.vendorId,d.productId,W960TargetState.SERIAL_BRIDGE_ONLY)
+                else coordinator.activeBinding()?.let{engine.activeTarget(coordinator,it,WriteGate.identity(d))} ?: W960Target()
             }
             target=snapshot
             kotlinx.coroutines.delay(500)
@@ -581,7 +584,7 @@ private fun W960ControlCenterWorkspace(hw:UsbHardwareManager,device:android.hard
     OutlinedCard(Modifier.fillMaxWidth()) { Column(Modifier.padding(12.dp),verticalArrangement=Arrangement.spacedBy(4.dp)) {
         Text("Device profile",style=MaterialTheme.typography.titleMedium)
         Text(if(target.isCp210xBridge) "CP210x USB bridge · 10C4:EA60" else "No authorized CP210x bridge detected")
-        Text("Downstream thermostat: unconfirmed")
+        Text(if(target.state==W960TargetState.CONFIRMED_W960T_MG12_ZIGBEE) "Downstream thermostat: observed W960T MG12 Zigbee" else "Downstream thermostat: unconfirmed")
         Text("USB presence does not establish an open serial port or W960T identity.")
         Text("Existing write gate: "+if(armed) "ARMED" else "LOCKED")
         Text("Live version diagnostic is available in the panel above when serial is connected and armed.")
@@ -1002,8 +1005,9 @@ private fun LiveSerialWorkspace(mode:String, serial:SerialConsoleManager, hw:Usb
         state==SerialBleConnectionEngine.State.TransportReady && armed && hw.usb.hasPermission(device)
     val bleReady=mode!="W960T" && bleTarget!=null && bleArmed && state==SerialBleConnectionEngine.State.UserAuthorized
     val identity=if(usbReady) usbTarget else if(bleReady) bleTarget?.let{BluetoothAuthorization.identity(it)} else null
-    val binding=remember(identity,mode) {
-        identity?.let { CommandTargetBinding("live_serial",it,java.util.UUID.randomUUID(),
+    val active=coordinator.activeBinding()
+    val binding=remember(identity,mode,active) {
+        identity?.let { if(active==null) null else CommandTargetBinding(active.scope.identity.folderName,it,active.scope.sessionId,
             if(usbReady) DiscoveryTransport.USB_SERIAL else DiscoveryTransport.BLE_UART) }
     }
     val current=remember { java.util.concurrent.atomic.AtomicReference<CommandTargetBinding?>(null) }
@@ -1023,10 +1027,12 @@ private fun LiveSerialWorkspace(mode:String, serial:SerialConsoleManager, hw:Usb
     Text("Live "+mode,style=MaterialTheme.typography.titleLarge)
     Text("Active authorized target: "+(identity ?: "None — connect and arm in USB or BLE"))
     if(mode=="W960T") {
-        Text("Downstream W960T identity unconfirmed. CP210x is a bridge, not thermostat identification.")
+        val observed=if(active!=null && identity!=null) coordinator.thermostat.activeTarget(coordinator,active,identity) else W960Target()
+        val confirmed=observed.state==W960TargetState.CONFIRMED_W960T_MG12_ZIGBEE
+        Text(if(confirmed) "Downstream W960T identity observed in this session" else "Downstream W960T identity unconfirmed. CP210x is a bridge, not thermostat identification.")
         Text("Version query available; other diagnostics and telemetry require verified downstream identity.")
         listOf("custom CheckVersion","custom usbConfigGet","custom readSN","custom CheckSHTC3").forEach { cmd ->
-            OutlinedButton(enabled=!busy && cmd=="custom CheckVersion",onClick={command=cmd}) { Text(cmd) }
+            OutlinedButton(enabled=!busy && (cmd=="custom CheckVersion" || confirmed),onClick={command=cmd}) { Text(cmd) }
         }
         W960TelemetryKind.values().forEach { kind ->
             OutlinedCard(Modifier.fillMaxWidth()) { Column(Modifier.padding(8.dp)) {
@@ -1059,13 +1065,14 @@ private fun LiveSerialWorkspace(mode:String, serial:SerialConsoleManager, hw:Usb
                 cancel.set(false);busy=true;ascii="";hex="";counts="";discovered=emptyList();telemetry=null
                 scope.launch {
                     try {
-                        val stop={cancel.get() || current.get()!=target}
+                        val attached=checkNotNull(active)
+                        val stop={cancel.get() || current.get()!=target || !coordinator.currentBinding(attached)}
                         val result=withContext(Dispatchers.IO) {
                             check(!stop())
                             val c=DiscoveredCommand(syntax,effect=if(mode=="Command Center") CommandEffect.UNKNOWN else CommandEffect.READ,transport=target.transport)
                             when(mode) {
                                 "Discovery" -> {
-                                    val result=coordinator.commandDiscovery.probeSerial(serial,target,{current.get()},
+                                    val result=coordinator.commandDiscovery.probeSerial(coordinator.serialManager(attached),target,{current.get()},
                                         listOf(CommandDiscoveryEngine.SerialProbe(c,token)),payload.lineEnding,cancelled=stop).singleOrNull()
                                     val e=result?.exchange ?: error("No eligible probe")
                                     val raw=e.rx
@@ -1074,13 +1081,12 @@ private fun LiveSerialWorkspace(mode:String, serial:SerialConsoleManager, hw:Usb
                                     LivePanelResult(a,h,"TX "+e.txBytes+" / RX "+e.rxBytes+" bytes; TX success="+e.txSucceeded,e.end.name,result.commands,null)
                                 }
                                 "W960T" -> {
-                                    val candidate=W960Target(target,d?.vendorId,d?.productId,W960TargetState.DOWNSTREAM_CANDIDATE)
-                                    val live=coordinator.thermostat.executeDiagnostic(serial,candidate,syntax,{current.get()},token,cancelled=stop)
+                                    val live=coordinator.thermostat.executeActiveDiagnostic(coordinator,attached,target.authorizationIdentity,syntax,token,cancelled=stop)
                                     val e=live.result
                                     LivePanelResult(e.ascii,e.hex,"TX "+e.transmittedByteCount+" / RX "+e.receivedByteCount+" bytes; TX success="+e.txSucceeded,e.response.state.name,emptyList(),live.telemetry)
                                 }
                                 else -> {
-                                    val e=coordinator.commandCenter.executeSerial(serial,CommandExecutionRequest(target,c,payload),{current.get()},token,cancelled=stop)
+                                    val e=coordinator.commandCenter.executeActiveSerial(coordinator,attached,CommandExecutionRequest(target,c,payload),token,cancelled=stop)
                                     LivePanelResult(e.ascii,e.hex,"TX "+e.transmittedByteCount+" / RX "+e.receivedByteCount+" bytes; TX success="+e.txSucceeded,e.response.state.name,emptyList(),null)
                                 }
                             }
