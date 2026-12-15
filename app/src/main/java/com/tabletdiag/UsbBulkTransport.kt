@@ -18,14 +18,26 @@ import android.util.Base64
 import java.math.BigInteger
 
 class UsbBulkTransport(private val context: Context, private val connection: UsbDeviceConnection, private val device: UsbDevice, protocol: Int): AutoCloseable {
+ private val journal = journalFor(context,device)
  private val iface=(0 until device.interfaceCount).map{device.getInterface(it)}.firstOrNull{it.interfaceClass==255 && it.interfaceSubclass==66 && it.interfaceProtocol==protocol} ?: error("Protocol interface unavailable")
  private val endpoints=(0 until iface.endpointCount).map{iface.getEndpoint(it)}.filter{it.type==UsbConstants.USB_ENDPOINT_XFER_BULK}
  private val input=endpoints.first{it.direction==UsbConstants.USB_DIR_IN}
  private val output=endpoints.first{it.direction==UsbConstants.USB_DIR_OUT}
  init { check(connection.claimInterface(iface,true)){"Cannot claim USB interface"} }
- private fun write(b:ByteArray){var offset=0; while(offset<b.size){val n=connection.bulkTransfer(output,b,offset,minOf(16384,b.size-offset),5000);check(n>0){"USB write failed"};offset+=n}}
- private fun read(max:Int):ByteArray {val b=ByteArray(max);val n=connection.bulkTransfer(input,b,b.size,15000);check(n>0){"USB read failed or timed out"};return b.copyOf(n)}
- private fun exact(n:Int):ByteArray {val b=ByteArray(n);var pos=0;while(pos<n){val part=read(minOf(16384,n-pos));part.copyInto(b,pos);pos+=part.size};return b}
+ private fun write(b:ByteArray, sensitivity:PersistentLoggingEngine.Sensitivity = PersistentLoggingEngine.Sensitivity.NORMAL){
+  var offset=0
+  while(offset<b.size){
+   val requested=minOf(16384,b.size-offset)
+   val n=tracked(journal,PersistentLoggingEngine.Direction.TX,b,offset,requested,sensitivity){connection.bulkTransfer(output,b,offset,requested,5000)}
+   check(n>0 && n<=requested){"USB write failed"};offset+=n
+  }
+ }
+ private fun read(max:Int,sensitivity:PersistentLoggingEngine.Sensitivity = PersistentLoggingEngine.Sensitivity.NORMAL):ByteArray {
+  val b=ByteArray(max)
+  val n=tracked(journal,PersistentLoggingEngine.Direction.RX,b,0,b.size,sensitivity){connection.bulkTransfer(input,b,b.size,15000)}
+  check(n>0 && n<=max){"USB read failed or timed out"};return b.copyOf(n)
+ }
+ private fun exact(n:Int,sensitivity:PersistentLoggingEngine.Sensitivity):ByteArray {val b=ByteArray(n);var pos=0;while(pos<n){val part=read(minOf(16384,n-pos),sensitivity);part.copyInto(b,pos);pos+=part.size};return b}
  fun fastboot(command:String, image:java.io.InputStream?=null, size:Long=0, log:(String)->Unit){
   FastbootFrame.command(command); if(!SecurityPolicy.fastbootAllowed(command)) WriteGate.checkDevice(context,device)
   fun response(allowData:Boolean=false):String {repeat(1024){val (tag,body)=FastbootFrame.parse(read(64));when(tag){"INFO"->log(body);"OKAY"->{log(body);return body};"FAIL"->error(body);"DATA"->{check(allowData);return body};else->error("Invalid fastboot response")}};error("Too many responses")}
@@ -33,9 +45,9 @@ class UsbBulkTransport(private val context: Context, private val connection: Usb
   if(!SecurityPolicy.fastbootAllowed(command)) WriteGate.checkDevice(context,device);write(command.toByteArray());response()
  }
  private fun code(s:String)=ByteBuffer.wrap(s.toByteArray(Charsets.US_ASCII)).order(ByteOrder.LITTLE_ENDIAN).int
- private fun send(c:String,a:Int,b:Int,data:ByteArray=byteArrayOf()){val cmd=code(c);val h=ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN);h.putInt(cmd).putInt(a).putInt(b).putInt(data.size).putInt(data.sumOf{it.toInt() and 255}).putInt(cmd.inv());write(h.array());write(data)}
+ private fun send(c:String,a:Int,b:Int,data:ByteArray=byteArrayOf()){val cmd=code(c);val h=ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN);h.putInt(cmd).putInt(a).putInt(b).putInt(data.size).putInt(data.sumOf{it.toInt() and 255}).putInt(cmd.inv());val sensitivity=if(c=="AUTH") PersistentLoggingEngine.Sensitivity.ADB_AUTH else if(c=="OPEN") PersistentLoggingEngine.Sensitivity.SECRET else PersistentLoggingEngine.Sensitivity.NORMAL;write(h.array(),sensitivity);write(data,sensitivity)}
  private data class Packet(val cmd:Int,val a:Int,val b:Int,val data:ByteArray)
- private fun packet():Packet {val h=ByteBuffer.wrap(exact(24)).order(ByteOrder.LITTLE_ENDIAN);val c=h.int;val a=h.int;val b=h.int;val n=h.int;val sum=h.int;check(h.int==c.inv() && n in 0..4096);val data=exact(n);check(sum==data.sumOf{it.toInt() and 255} || sum==0);return Packet(c,a,b,data)}
+ private fun packet():Packet {val h=ByteBuffer.wrap(exact(24,PersistentLoggingEngine.Sensitivity.ADB_AUTH)).order(ByteOrder.LITTLE_ENDIAN);val c=h.int;val a=h.int;val b=h.int;val n=h.int;val sum=h.int;check(h.int==c.inv() && n in 0..4096);val sensitivity=if(c==code("AUTH")) PersistentLoggingEngine.Sensitivity.ADB_AUTH else if(c==code("WRTE")) PersistentLoggingEngine.Sensitivity.SECRET else PersistentLoggingEngine.Sensitivity.NORMAL;val data=exact(n,sensitivity);check(sum==data.sumOf{it.toInt() and 255} || sum==0);return Packet(c,a,b,data)}
  fun adbShell(command:String,log:(String)->Unit)=adbShell(command,null,log)
  fun adbShell(command:String,confirmationToken:String?,log:(String)->Unit){
   require(command.length in 1..1024 && command.matches(Regex("[A-Za-z0-9_./: =,-]+"))){"Invalid ADB command"}
@@ -54,6 +66,17 @@ class UsbBulkTransport(private val context: Context, private val connection: Usb
   send("OPEN",1,0,("shell:"+command+"\u0000").toByteArray());while(true){val p=packet();check(p.b==1);when(p.cmd){code("OKAY")->Unit;code("WRTE")->{log(p.data.toString(Charsets.UTF_8));send("OKAY",1,p.a)};code("CLSE")->{send("CLSE",1,p.a);return};else->error("Unexpected ADB packet")}}
  }
  companion object {
+  private fun journalFor(context:Context,device:UsbDevice)=PersistentLoggingEngine(context.noBackupFilesDir,WriteGate.identity(device))
+  private fun tracked(journal:PersistentLoggingEngine,direction:PersistentLoggingEngine.Direction,buffer:ByteArray,offset:Int,requested:Int,sensitivity:PersistentLoggingEngine.Sensitivity,transfer:()->Int):Int {
+   val n=try { transfer() } catch(e:Exception) {
+    journal.error("$direction transfer exception; requested=$requested")
+    throw e
+   }
+   if(n in 1..requested) journal.transfer(direction,buffer,n,offset,sensitivity)
+   if(n<=0 || n>requested) journal.error("$direction transfer failed; requested=$requested returned=$n")
+   else if(n<requested) journal.operation("$direction short transfer; requested=$requested actual=$n")
+   return n
+  }
   fun performAuthorizedBulkTransfer(context:Context,device:UsbDevice,interfaceIndex:Int,endpointAddress:Int,isInbound:Boolean,byteCount:Int,hex:String,confirmationToken:String):ByteArray {
    require(byteCount in 1..16384)
    require(interfaceIndex in 0 until device.interfaceCount && endpointAddress in 0..255)
@@ -75,7 +98,9 @@ class UsbBulkTransport(private val context: Context, private val connection: Usb
     try {
      WriteGate.checkDevice(context,device)
      val buffer=if(isInbound) ByteArray(byteCount) else payload
-     val n=conn.bulkTransfer(endpoint,buffer,byteCount,5000)
+     val journal=journalFor(context,device)
+     val sensitivity=if(iface.interfaceClass==255 && iface.interfaceSubclass==66 && iface.interfaceProtocol==1) PersistentLoggingEngine.Sensitivity.SECRET else PersistentLoggingEngine.Sensitivity.NORMAL
+     val n=tracked(journal,if(isInbound) PersistentLoggingEngine.Direction.RX else PersistentLoggingEngine.Direction.TX,buffer,0,byteCount,sensitivity){conn.bulkTransfer(endpoint,buffer,byteCount,5000)}
      WriteGate.checkDevice(context,device)
      check(n in 0..byteCount){"Bulk transfer failed"}
      if(!isInbound) check(n==byteCount){"Partial bulk write: $n bytes"}
