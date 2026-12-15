@@ -14,10 +14,13 @@ import androidx.compose.ui.text.font.FontFamily
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-@Composable fun DashboardScreen(hw:UsbHardwareManager,serial:SerialConsoleManager,revision:Int,log:String,hex:String,status:String,setStatus:(String)->Unit) {
+@Composable fun DashboardScreen(hw:UsbHardwareManager,serial:SerialConsoleManager,revision:Int,log:String,hex:String,status:String,setStatus:(String)->Unit, sharedSessionController:CentralSessionController? = null, sharedCoordinator:StudioBox25Coordinator? = null, sharedIntelligenceCoordinator:StudioBox26Coordinator? = null) {
  val rootContext=LocalContext.current.applicationContext
- val coordinator=remember(rootContext){StudioBox25Coordinator(rootContext)}
- val intelligenceCoordinator=remember(rootContext,coordinator){StudioBox26Coordinator(coordinator,java.io.File(rootContext.noBackupFilesDir,"device-intelligence"))}
+ val sessionController=sharedSessionController ?: remember { CentralSessionController() }
+ val centralSnapshot by sessionController.state.collectAsState()
+ val ownsCoordinatorLifecycle = (sharedCoordinator == null)
+ val coordinator=sharedCoordinator ?: remember(rootContext){StudioBox25Coordinator(rootContext)}
+ val intelligenceCoordinator=sharedIntelligenceCoordinator ?: remember(rootContext,coordinator){StudioBox26Coordinator(coordinator,java.io.File(rootContext.noBackupFilesDir,"device-intelligence"))}
  val rootManager=remember(rootContext,coordinator) { RootHardwareManager(rootContext,coordinator) }
  var rooted by remember { mutableStateOf<Boolean?>(null) }
  var rootEnabled by remember { mutableStateOf(false) }
@@ -35,7 +38,11 @@ import kotlinx.coroutines.withContext
  var capabilityStatus by remember { mutableStateOf("OFFLINE_ONLY") }
  var attachmentKey by remember { mutableStateOf<String?>(null) }
  var cleanupEpoch by remember { mutableIntStateOf(0) }
- DisposableEffect(coordinator){onDispose{coordinator.close()}}
+ DisposableEffect(coordinator, intelligenceCoordinator, sessionController, ownsCoordinatorLifecycle){onDispose{
+   if(sharedIntelligenceCoordinator == null) intelligenceCoordinator.cancel()
+   if(ownsCoordinatorLifecycle) coordinator.close()
+   if(sharedSessionController == null) kotlinx.coroutines.CoroutineScope(Dispatchers.Default).launch { sessionController.shutdown() }
+ }}
  val back=remember{mutableStateListOf<String>()}; val forward=remember{mutableStateListOf<String>()}
  fun navigate(target:String){if(target!=page){back.add(page);forward.clear();page=target}}
  fun goBack(){if(back.isNotEmpty()){forward.add(page);page=back.removeAt(back.lastIndex)}}
@@ -188,7 +195,11 @@ import kotlinx.coroutines.withContext
        if(intent?.action!=android.hardware.usb.UsbManager.ACTION_USB_DEVICE_DETACHED)return
        @Suppress("DEPRECATION")
        val detached=intent.getParcelableExtra<android.hardware.usb.UsbDevice>(android.hardware.usb.UsbManager.EXTRA_DEVICE) ?: return
+       val snap=sessionController.state.value
        coordinator.onDetach(detached)
+       if(snap.transportType?.startsWith("USB", ignoreCase=true)==true && snap.targetDeviceId==WriteGate.identity(detached)) {
+         scope.launch { sessionController.onTransportDisconnected(snap.generation, "usb_detached") }
+       }
        if(attachmentKey==WriteGate.identity(detached)){shared=null;attachmentKey=null;selected="";cleanupEpoch++;armed=false;pending=null}
      }
    }
@@ -200,6 +211,15 @@ import kotlinx.coroutines.withContext
  var serialConfirm by remember{mutableStateOf(false)}; var confirmedTarget by remember{mutableStateOf<String?>(null)}; var confirmedBle by remember{mutableStateOf(false)}; var confirmedInput by remember{mutableStateOf("")}; var confirmedRaw by remember{mutableStateOf(false)}; var controlSpec by remember{mutableStateOf("40 01 0000 0000")}
  var controlData by remember{mutableStateOf("")}
  var controlConfirm by remember{mutableStateOf(false)}
+ fun clearPendingConfirmations(){
+   pending=null; armDialog=false; bleArmDialog=false; fileWriteConfirm=false; serialConfirm=false; controlConfirm=false
+   confirmedTarget=null; confirmedBle=false; confirmedInput=""; confirmedRaw=false
+ }
+ fun disarmDashboard(){
+   WriteGate.disarm(); armed=false
+   intelligenceCoordinator.cancel(); clearPendingConfirmations()
+   scope.launch { sessionController.disarmAndRevoke("user_disarm") }
+ }
  if(controlConfirm) AlertDialog(onDismissRequest={controlConfirm=false},title={Text("Confirm outbound USB control")},text={Text("Target: "+device?.let{WriteGate.identity(it)}+"\nSetup: "+controlSpec+"\nPayload: "+controlData)},dismissButton={TextButton(onClick={controlConfirm=false}){Text("Cancel")}},confirmButton={Button(onClick={controlConfirm=false;val d=device;val spec=controlSpec;val data=controlData;task{check(d!=null);val a=spec.trim().split(Regex(" +")).map{it.toInt(16)};require(a.size==4);val b=data.trim().split(Regex(" +")).filter{it.isNotEmpty()}.map{require(it.length==2);it.toInt(16).toByte()}.toByteArray();val writer=UsbControlWriter(context);val token=Confirmation.issue(WriteGate.identity(d),writer.action(a[0],a[1],a[2],a[3],b));writer.write(hw,d,a[0],a[1],a[2],a[3],b,token);setStatus("Control transfer completed")}}){Text("Send")}})
  if(armDialog) AlertDialog(onDismissRequest={armDialog=false},title={Text("Arm USB writes?")},text={Text(device?.let{ "Target: "+WriteGate.identity(it)+" • "+runCatching{it.serialNumber}.getOrNull() } ?: "No target")},confirmButton={Button(onClick={device?.let{if(hw.usb.hasPermission(it)){WriteGate.arm(WriteGate.identity(it));armed=true}};armDialog=false}){Text("Arm")}},dismissButton={TextButton(onClick={armDialog=false}){Text("Cancel")}})
 
@@ -207,14 +227,14 @@ import kotlinx.coroutines.withContext
  pending?.let{ request -> AlertDialog(onDismissRequest={pending=null},title={Text("Confirm ${request.action}")},text={Text("Device: ${WriteGate.identity(request.device)}\nPartition: ${request.partition}\nImage: ${request.uri ?: "none"}\nMode: ${if(request.root) "root" else "USB host"}\nThis may erase data or render the target unusable.")},dismissButton={TextButton(onClick={pending=null}){Text("Cancel")}},confirmButton={Button(onClick={val token=Confirmation.issue(WriteGate.identity(request.device),request.action+":"+request.partition);pending=null;busy=true;scope.launch{try{withContext(Dispatchers.IO){var temp:java.io.File?=null;try{check(hw.supportsFastboot(request.device));if(request.action in listOf("flash","boot")){temp=java.io.File.createTempFile("firmware-",".img",context.cacheDir);context.contentResolver.openInputStream(request.uri!!)?.use{source->temp!!.outputStream().use{dest->val buffer=ByteArray(65536);var total=0L;while(true){val n=source.read(buffer);if(n<0)break;total+=n;check(total<=0xffffffffL){"Image too large"};dest.write(buffer,0,n)}}}?:error("Cannot read image")};runner.fastbootAction(hw,request.device,request.action,request.partition,temp,request.root,token){line->android.os.Handler(android.os.Looper.getMainLooper()).post{rootOutput=(rootOutput+line+"\n").takeLast(50000);appendToolOutput("fastboot",line)}}}finally{temp?.delete()}};setStatus("Fastboot ${request.action} completed")}catch(e:Exception){setStatus(e.message?:"Fastboot failed")}finally{busy=false}}}){Text("Confirm")}}) }
  Surface(Modifier.fillMaxSize(), color=MaterialTheme.colorScheme.background, contentColor=MaterialTheme.colorScheme.onBackground) { Column(Modifier.fillMaxSize()) {
  Text("StudioBox 2.6 Beta — Android Edition",Modifier.padding(horizontal=12.dp),color=MaterialTheme.colorScheme.primary); Row(Modifier.fillMaxWidth().padding(12.dp),horizontalArrangement=Arrangement.SpaceBetween) { Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){OutlinedButton(enabled=back.isNotEmpty(),onClick={goBack()}){Text("‹ Back")};OutlinedButton(enabled=forward.isNotEmpty(),onClick={goForward()}){Text("Forward ›")};OutlinedButton(onClick={navigate("Dashboard")}){Text("Home")}}; Surface(color=MaterialTheme.colorScheme.secondaryContainer,shape=MaterialTheme.shapes.small){Text(when(rooted){true->"ROOTED";false->"UNROOTED (USB HOST)";null->"CHECKING ROOT"},Modifier.padding(8.dp))} }
- Row(Modifier.fillMaxWidth().padding(horizontal=12.dp).border(1.dp,MaterialTheme.colorScheme.outline,MaterialTheme.shapes.small).padding(10.dp),horizontalArrangement=Arrangement.SpaceBetween){Text(if(armed) "USER-ARMED WRITE MODE • ACTIVE" else "USER-ARMED WRITE MODE • LOCKED",color=MaterialTheme.colorScheme.primary);Text(device?.let{ "%04X:%04X".format(it.vendorId,it.productId)} ?: "No target selected");OutlinedButton(enabled=device!=null,onClick={if(armed){WriteGate.disarm();armed=false}else armDialog=true}){Text(if(armed) "Disarm" else "Arm target")}}
+ Row(Modifier.fillMaxWidth().padding(horizontal=12.dp).border(1.dp,MaterialTheme.colorScheme.outline,MaterialTheme.shapes.small).padding(10.dp),horizontalArrangement=Arrangement.SpaceBetween){Text(if(armed) "USER-ARMED WRITE MODE • ACTIVE" else "USER-ARMED WRITE MODE • LOCKED",color=MaterialTheme.colorScheme.primary);Text(device?.let{ "%04X:%04X".format(it.vendorId,it.productId)} ?: "No target selected");OutlinedButton(enabled=device!=null,onClick={if(armed){disarmDashboard()}else armDialog=true}){Text(if(armed) "Disarm" else "Arm target")}}
  Row(Modifier.weight(1f).fillMaxWidth().background(MaterialTheme.colorScheme.background).padding(12.dp),horizontalArrangement=Arrangement.spacedBy(12.dp)) {
- Column(Modifier.width(184.dp).border(1.dp,MaterialTheme.colorScheme.outline,MaterialTheme.shapes.medium).padding(10.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(8.dp)){StudioBoxEmblem(Modifier.fillMaxWidth().height(112.dp)); Text("StudioBox 2.6 Beta",color=MaterialTheme.colorScheme.primary,style=MaterialTheme.typography.titleLarge); listOf("Dashboard","Intelligence","USB","BLE","Files","Tools","Root","Export","Reports","Workspace","Discovery","Command Center","W960T","Memory Explorer","Session History","Settings").forEach { name -> FilledTonalButton(onClick={navigate(name)}, modifier=Modifier.fillMaxWidth().heightIn(min=48.dp), colors=ButtonDefaults.filledTonalButtonColors(containerColor=if(page==name) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant)){Text(name)} };  OutlinedButton(onClick={coordinator.reset();shared=null;attachmentKey=null;selected="";cleanupEpoch++;armed=false;pending=null;task{serial.close()};setStatus("Disconnected")}){Text("Disconnect")} }
+ Column(Modifier.width(184.dp).border(1.dp,MaterialTheme.colorScheme.outline,MaterialTheme.shapes.medium).padding(10.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(8.dp)){StudioBoxEmblem(Modifier.fillMaxWidth().height(112.dp)); Text("StudioBox 2.6 Beta",color=MaterialTheme.colorScheme.primary,style=MaterialTheme.typography.titleLarge); listOf("Dashboard","Intelligence","USB","BLE","Files","Tools","Root","Export","Reports","Workspace","Discovery","Command Center","W960T","Memory Explorer","Session History","Settings").forEach { name -> FilledTonalButton(onClick={navigate(name)}, modifier=Modifier.fillMaxWidth().heightIn(min=48.dp), colors=ButtonDefaults.filledTonalButtonColors(containerColor=if(page==name) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant)){Text(name)} };  OutlinedButton(onClick={val generation=sessionController.state.value.generation;WriteGate.disarm();intelligenceCoordinator.cancel();clearPendingConfirmations();coordinator.reset();shared=null;attachmentKey=null;selected="";cleanupEpoch++;armed=false;pending=null;task{serial.close()};scope.launch { sessionController.onTransportDisconnected(generation, "user_disconnect") };setStatus("Disconnected")}){Text("Disconnect")} }
  Column(Modifier.weight(1f).fillMaxHeight().verticalScroll(scrolls.getOrPut(page){ScrollState(0)}),verticalArrangement=Arrangement.spacedBy(8.dp)) { Text(if(page=="USB") (if(device==null) "Select a USB device" else deviceKind(device)) else status,color=MaterialTheme.colorScheme.primary); when(page){
   "Dashboard" -> {
     Text("StudioBox 2.6 Beta",style=MaterialTheme.typography.titleMedium); Text("Dashboard",style=MaterialTheme.typography.headlineLarge)
     Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(12.dp)){ OutlinedCard(Modifier.weight(1f),border=BorderStroke(1.dp,MaterialTheme.colorScheme.outline)){Column(Modifier.padding(16.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){Text("Connected USB devices: "+devices.size); Button(onClick={refresh++}){Text("Scan devices")}; devices.forEach{d->OutlinedButton(onClick={selected=d.deviceName;navigate("USB")}){Text(deviceKind(d)+" • "+ "%04X:%04X".format(d.vendorId,d.productId))}}}}
-    OutlinedCard(Modifier.weight(1f),border=BorderStroke(1.dp,MaterialTheme.colorScheme.outline)){Column(Modifier.padding(16.dp)){Text("System status");Text("StudioBox Android 2.6 Beta • development build");Text("USB capability: "+capabilityStatus);Text("Hardware certification: pending");Text("Root: "+(rooted?.toString() ?: "Checking"));Text("ADB bundled: "+runner.available("adb"));Text("Fastboot bundled: "+runner.available("fastboot"));Text("Write authorization is shown in the top status bar")}}
+    OutlinedCard(Modifier.weight(1f),border=BorderStroke(1.dp,MaterialTheme.colorScheme.outline)){Column(Modifier.padding(16.dp)){Text("System status");Text("StudioBox Android 2.6 Beta • development build");Text("USB capability: "+capabilityStatus);Text("Central session: "+centralSnapshot.connectionState.name);Text("Hardware certification: pending");Text("Root: "+(rooted?.toString() ?: "Checking"));Text("ADB bundled: "+runner.available("adb"));Text("Fastboot bundled: "+runner.available("fastboot"));Text("Write authorization is shown in the top status bar")}}
     }
     OutlinedCard(Modifier.fillMaxWidth(),border=BorderStroke(1.dp,MaterialTheme.colorScheme.outline)){Column(Modifier.padding(16.dp)){Text("Storage",style=MaterialTheme.typography.titleLarge);Text("Workspace available: "+context.filesDir.usableSpace+" bytes")}}
     Button(onClick={navigate("Intelligence")}){Text("Device intelligence / Learn commands")}; Text("Quick actions"); Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){Button(onClick={navigate("USB")}){Text("USB")};Button(onClick={navigate("Tools")}){Text("Tools")};Button(onClick={navigate("Export")}){Text("Export")}}
