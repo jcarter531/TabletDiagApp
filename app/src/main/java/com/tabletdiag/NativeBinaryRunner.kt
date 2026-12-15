@@ -5,14 +5,49 @@ import java.io.File
 class NativeBinaryRunner(private val context: Context) {
  fun available(tool:String):Boolean { require(tool in listOf("adb","fastboot")); return File(context.applicationInfo.nativeLibraryDir,"lib$tool.so").canExecute() }
  private fun quote(s:String)="'"+s.replace("'","'\\''")+"'"
- fun execute(tool:String,args:List<String>,root:Boolean,output:(String)->Unit):Int {
-  require(SecurityPolicy.nativeAllowed(tool,args)){"Native command blocked by read-only policy"}; check(available(tool));val dir=context.applicationInfo.nativeLibraryDir;val tmp=context.cacheDir.absolutePath;val argv=listOf(File(dir,"lib$tool.so").absolutePath)+args
-  val cmd=if(root){check(RootHardwareManager().detect());listOf("su","-c","export LD_LIBRARY_PATH=${quote(dir)} TMPDIR=${quote(tmp)}; exec "+argv.joinToString(" "){quote(it)})}else argv
-  val builder=ProcessBuilder(cmd).redirectErrorStream(true);builder.environment()["LD_LIBRARY_PATH"]=dir;builder.environment()["TMPDIR"]=tmp;val p=builder.start();p.inputStream.bufferedReader().useLines{it.forEach(output)};return p.waitFor()
+ companion object {
+  internal fun streamSensitivity(args:List<String>):PersistentLoggingEngine.Sensitivity =
+   if(args==listOf("version")) PersistentLoggingEngine.Sensitivity.NORMAL else PersistentLoggingEngine.Sensitivity.SECRET
+  internal fun capture(input:java.io.InputStream,journal:PersistentLoggingEngine,sensitivity:PersistentLoggingEngine.Sensitivity,output:(String)->Unit) {
+   val tapped=object:java.io.FilterInputStream(input) {
+    override fun read():Int {
+     val n=super.read()
+     if(n>=0) journal.transfer(PersistentLoggingEngine.Direction.RX,byteArrayOf(n.toByte()),1,sensitivity=sensitivity)
+     return n
+    }
+    override fun read(b:ByteArray,off:Int,len:Int):Int {
+     val n=input.read(b,off,len)
+     if(n>0) journal.transfer(PersistentLoggingEngine.Direction.RX,b,n,off,sensitivity)
+     return n
+    }
+   }
+   tapped.bufferedReader().useLines { it.forEach(output) }
+  }
+  internal fun recordExit(journal:PersistentLoggingEngine,code:Int):Int {
+   journal.operation("Native process exit=$code")
+   if(code!=0) journal.error("Native process nonzero exit=$code")
+   return code
+  }
+ }
+ fun execute(tool:String,args:List<String>,root:Boolean,output:(String)->Unit):Int =
+  executeLogged(tool,args,root,output,null)
+ private fun executeLogged(tool:String,args:List<String>,root:Boolean,output:(String)->Unit,identity:String?):Int {
+  val journal=PersistentLoggingEngine(context.noBackupFilesDir,identity ?: "tablet-host-native")
+  val safeTool=if(tool in listOf("adb","fastboot")) tool else "unknown"
+  journal.operation("Native command attempt tool=$safeTool root=$root kind="+if(args==listOf("version")) "version" else "targeted")
+  try {
+   require(SecurityPolicy.nativeAllowed(tool,args)){"Native command blocked by read-only policy"}; check(available(tool));val dir=context.applicationInfo.nativeLibraryDir;val tmp=context.cacheDir.absolutePath;val argv=listOf(File(dir,"lib$tool.so").absolutePath)+args
+   val cmd=if(root){check(RootHardwareManager().detect());listOf("su","-c","export LD_LIBRARY_PATH=${quote(dir)} TMPDIR=${quote(tmp)}; exec "+argv.joinToString(" "){quote(it)})}else argv
+   val builder=ProcessBuilder(cmd).redirectErrorStream(true);builder.environment()["LD_LIBRARY_PATH"]=dir;builder.environment()["TMPDIR"]=tmp
+   val p=builder.start()
+   journal.operation("Native process started; stdout/stderr merged")
+   capture(p.inputStream,journal,streamSensitivity(args),output)
+   return recordExit(journal,p.waitFor())
+  } catch(e:Exception) { journal.error("Native execution failed: "+e.javaClass.simpleName); throw e }
  }
  fun runVersion(tool:String,output:(String)->Unit)=execute(tool,listOf("version"),false,output)
  fun diagnostic(hw:UsbHardwareManager,device:UsbDevice,tool:String,command:String,root:Boolean,output:(String)->Unit){
-  require(tool in listOf("adb","fastboot"));if(root){val args=if(tool=="adb")listOf("shell",command) else listOf("getvar",command);check(execute(tool,target(hw,device)+args,true,output)==0);return}
+  require(tool in listOf("adb","fastboot"));if(root){val args=if(tool=="adb")listOf("shell",command) else listOf("getvar",command);check(executeLogged(tool,target(hw,device)+args,true,output,WriteGate.identity(device))==0);return}
   val connection=hw.open(device);try{UsbBulkTransport(context,connection,device,if(tool=="adb")1 else 3).use{if(tool=="adb")it.adbShell(command,output) else it.fastboot("getvar:$command",log=output)}}finally{connection.close()}
  }
  private fun target(hw:UsbHardwareManager,device:UsbDevice):List<String>{
