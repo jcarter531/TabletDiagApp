@@ -66,6 +66,13 @@ class SerialConsoleManager(private val context: Context, private val hardware: U
             return result
         } finally { payload.fill(0) }
     }
+    private var framingCandidate: SerialFramingCandidate? = null
+    @Synchronized internal fun serialFramingCandidate(): SerialFramingCandidate? = framingCandidate
+
+    // USB writes are synchronous; genuine RX remains owned by the existing
+    // asynchronous listener and bounded Exchange accumulator. Never read the
+    // port concurrently with SerialInputOutputManager or fabricate a reply.
+    private var byteExchangeAdapter: SerialByteExchangeAdapter? = null
     private var port: UsbSerialPort? = null
     private var serialDevice: UsbDevice? = null
     private var io: SerialInputOutputManager? = null
@@ -237,6 +244,16 @@ class SerialConsoleManager(private val context: Context, private val hardware: U
                     })
                 port = p
                 serialDevice = d
+                framingCandidate = if (d.vendorId == 0x10C4 && d.productId == 0xEA60)
+                    SerialFramingCandidate.cp210x() else null
+                byteExchangeAdapter = SerialByteExchangeAdapter { data, timeoutMs ->
+                    check(generation == token && port === p && serialDevice === d)
+                    check(transportPermitted())
+                    require(timeoutMs in 1..1000)
+                    p.write(data, timeoutMs.toInt())
+                    // No synchronous RX: the guarded listener delivers real bytes.
+                    ByteArray(0)
+                }
                 check(engine.markUsbSerialTransportReady(token))
                 io = SerialInputOutputManager(p, object: SerialInputOutputManager.Listener {
                     override fun onNewData(data: ByteArray) {
@@ -385,7 +402,9 @@ class SerialConsoleManager(private val context: Context, private val hardware: U
                 exchange?.uncertain = true
                 val remaining = exchange?.let { (it.deadline-System.nanoTime())/1000000L } ?: 1000L
                 check(remaining > 0) { "Request deadline expired" }
-                p.write(bytes, remaining.coerceIn(1,1000).toInt())
+                val adapter = checkNotNull(byteExchangeAdapter)
+                val immediateRx = adapter.exchangeBytes(bytes, remaining.coerceIn(1,1000))
+                check(immediateRx.isEmpty()) { "USB RX must use the guarded listener" }
                 exchange?.let { it.txBytes = bytes.size; it.txSucceeded = true; it.uncertain = false }
                 record(PersistentLoggingEngine.Direction.TX, bytes)
             } catch (e: Exception) {
@@ -429,6 +448,8 @@ class SerialConsoleManager(private val context: Context, private val hardware: U
         bleAuthorization.reset()
         generation++
         serialDevice = null
+        byteExchangeAdapter = null
+        framingCandidate = null
         passiveProfile = null
         WriteGate.disarm()
         val oldIo = io
