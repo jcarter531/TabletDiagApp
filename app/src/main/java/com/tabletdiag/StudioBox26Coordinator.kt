@@ -32,6 +32,66 @@ class StudioBox26Coordinator(
         pending = null
     }
 
+    /** Historical templates are candidates only, never executable registrations. */
+    @Synchronized internal fun restorationCandidates(): List<DeviceIntelligenceDatabase.StoredTemplate> {
+        refresh()
+        return saved?.templates.orEmpty().toList()
+    }
+
+    /** Trusted verifier entry point. The caller must supply fresh execution evidence
+     * for the exact selection, observed firmware and live framing. This method
+     * performs no probes and never promotes a usage listing or historical evidence. */
+    @Synchronized internal fun acceptVerifiedProfile(
+        expected: StudioBox25Coordinator.LiveBinding,
+        verified: DeviceIntelligenceDatabase.Snapshot,
+        liveTarget: CommandTargetBinding
+    ) {
+        val a = current()
+        check(a.binding === expected && valid(a))
+        val record = verified.record
+        val digest = requireNotNull(record.firmwareSha256)
+        require(record.deviceFolder == expected.scope.identity.folderName &&
+            liveTarget.deviceFolder == record.deviceFolder &&
+            liveTarget.connectionSession == expected.scope.sessionId)
+        require(verified.templates.isNotEmpty())
+        val manager = transport.serialManager(expected)
+        val liveProfile = checkNotNull(manager.intelligenceProfile())
+        require(record.hardware == liveProfile)
+        val previous = saved
+        if (previous?.record?.firmwareSha256 == digest) {
+            for (candidate in verified.templates) {
+                val old = previous.templates.firstOrNull { it.selection == candidate.selection } ?: continue
+                val x = old.template
+                val y = candidate.template
+                require(x.command.copy(evidence=emptyList()) == y.command.copy(evidence=emptyList()) &&
+                    x.parameters == y.parameters && x.lineEnding == y.lineEnding && x.framing == y.framing)
+            }
+        }
+        require(verified.templates.all { item ->
+            val t = item.template
+            t.command.effect != CommandEffect.UNKNOWN &&
+                t.evidence.sessionId == expected.scope.sessionId &&
+                t.evidence.firmwareSha256 == digest &&
+                t.evidence.tier == IntelligenceEvidenceTier.ExecutionVerified &&
+                t.command.transport == liveTarget.transport
+        })
+        clearOperations()
+        saved = verified
+        try {
+            for (item in verified.templates) {
+                registry.register(item.selection,item.template)
+            }
+            check(valid(a))
+            database.save(expected.scope.identity,verified)
+            check(valid(a))
+            target = liveTarget
+        } catch (e: Exception) {
+            clearOperations()
+            saved = if (valid(a)) runCatching { database.load(expected.scope.identity) }.getOrNull() else null
+            throw e
+        }
+    }
+
     /** Trusted backend registration only; never promote learned usage text.
      * The live authorization identity is supplied by the existing transport owner. */
     @Synchronized internal fun registerVerifiedOperation(
@@ -44,9 +104,21 @@ class StudioBox26Coordinator(
             liveTarget.connectionSession == a.binding.scope.sessionId &&
             liveTarget.transport == template.command.transport)
         if (target != null && target != liveTarget) clearOperations()
+        val profile = checkNotNull(saved)
+        val next = profile.copy(templates = profile.templates.filterNot { it.selection == selection } +
+            DeviceIntelligenceDatabase.StoredTemplate(selection,template))
         registry.register(selection, template)
-        target = liveTarget
-        pending = null
+        try {
+            database.save(a.binding.scope.identity,next)
+            check(valid(a))
+            saved = next
+            target = liveTarget
+            pending = null
+        } catch (e: Exception) {
+            clearOperations()
+            saved = if (valid(a)) runCatching { database.load(a.binding.scope.identity) }.getOrNull() else null
+            throw e
+        }
     }
 
     @Synchronized fun executableOperationIds(): Set<String> {
