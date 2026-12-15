@@ -100,7 +100,13 @@ jobs:
                   'app/src/main/java/com/tabletdiag/GuardedSerialTransportCore.kt',
                   'app/src/main/java/com/tabletdiag/GuardedTransportSession.kt',
               ]
-              assert len(protected) == 82, f'Expected 82 protected overlays, found {len(protected)}'
+              if branch == '3.0-dev':
+                  required += [
+                      'app/src/main/java/com/tabletdiag/CentralSessionState.kt',
+                      'app/src/main/java/com/tabletdiag/CentralSessionController.kt',
+                  ]
+              expected_overlays = 84 if branch == '3.0-dev' else 82
+              assert len(protected) == expected_overlays, f'Expected {expected_overlays} protected overlays, found {len(protected)}'
               assert all(root / p in protected and (root / p).is_file() for p in required), 'Missing 2.6 overlay'
               assert sum(p.suffix == '.kt' for p in protected) >= 60, 'Missing Kotlin overlays'
           saved = {p: p.read_bytes() for p in protected} if branch in ('2.5-beta','2.6-beta','3.0-dev') else {}
