@@ -86,7 +86,7 @@ import kotlinx.coroutines.withContext
  Row(Modifier.fillMaxWidth().padding(12.dp),horizontalArrangement=Arrangement.SpaceBetween) { Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){OutlinedButton(enabled=back.isNotEmpty(),onClick={goBack()}){Text("‹ Back")};OutlinedButton(enabled=forward.isNotEmpty(),onClick={goForward()}){Text("Forward ›")};OutlinedButton(onClick={navigate("Dashboard")}){Text("Home")}}; Surface(color=MaterialTheme.colorScheme.secondaryContainer,shape=MaterialTheme.shapes.small){Text(when(rooted){true->"ROOTED";false->"UNROOTED (USB HOST)";null->"CHECKING ROOT"},Modifier.padding(8.dp))} }
  Row(Modifier.fillMaxWidth().padding(horizontal=12.dp).border(1.dp,MaterialTheme.colorScheme.outline,MaterialTheme.shapes.small).padding(10.dp),horizontalArrangement=Arrangement.SpaceBetween){Text(if(armed) "USER-ARMED WRITE MODE • ACTIVE" else "USER-ARMED WRITE MODE • LOCKED",color=MaterialTheme.colorScheme.primary);Text(device?.let{ "%04X:%04X".format(it.vendorId,it.productId)} ?: "No target selected");OutlinedButton(enabled=device!=null,onClick={if(armed){WriteGate.disarm();armed=false}else armDialog=true}){Text(if(armed) "Disarm" else "Arm target")}}
  Row(Modifier.weight(1f).fillMaxWidth().background(MaterialTheme.colorScheme.background).padding(12.dp),horizontalArrangement=Arrangement.spacedBy(12.dp)) {
- Column(Modifier.width(184.dp).border(1.dp,MaterialTheme.colorScheme.outline,MaterialTheme.shapes.medium).padding(10.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(8.dp)){StudioBoxEmblem(Modifier.fillMaxWidth().height(112.dp)); Text("StudioBox 2.3 Beta",color=MaterialTheme.colorScheme.primary,style=MaterialTheme.typography.titleLarge); listOf("Dashboard","USB","BLE","Files","Tools","Root","Export","Reports","Workspace","Discovery","Command Center","Settings").forEach { name -> FilledTonalButton(onClick={navigate(name)}, modifier=Modifier.fillMaxWidth().heightIn(min=48.dp), colors=ButtonDefaults.filledTonalButtonColors(containerColor=if(page==name) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant)){Text(name)} };  OutlinedButton(onClick={task{serial.close()};setStatus("Disconnected")}){Text("Close")} }
+ Column(Modifier.width(184.dp).border(1.dp,MaterialTheme.colorScheme.outline,MaterialTheme.shapes.medium).padding(10.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(8.dp)){StudioBoxEmblem(Modifier.fillMaxWidth().height(112.dp)); Text("StudioBox 2.5 Beta",color=MaterialTheme.colorScheme.primary,style=MaterialTheme.typography.titleLarge); listOf("Dashboard","USB","BLE","Files","Tools","Root","Export","Reports","Workspace","Discovery","Command Center","W960T","Settings").forEach { name -> FilledTonalButton(onClick={navigate(name)}, modifier=Modifier.fillMaxWidth().heightIn(min=48.dp), colors=ButtonDefaults.filledTonalButtonColors(containerColor=if(page==name) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant)){Text(name)} };  OutlinedButton(onClick={task{serial.close()};setStatus("Disconnected")}){Text("Close")} }
  Column(Modifier.weight(1f).fillMaxHeight().verticalScroll(scrolls.getOrPut(page){ScrollState(0)}),verticalArrangement=Arrangement.spacedBy(8.dp)) { Text(if(page=="USB") (if(device==null) "Select a USB device" else deviceKind(device)) else status,color=MaterialTheme.colorScheme.primary); when(page){
   "Dashboard" -> {
     Text("Dashboard",style=MaterialTheme.typography.headlineLarge)
@@ -106,11 +106,12 @@ import kotlinx.coroutines.withContext
   "Export","Reports" -> {Text("Diagnostic export");Button(onClick={export.launch("StudioBox-diagnostics.txt")}){Text("Save diagnostic report")};Text(log.takeLast(12000),fontFamily=FontFamily.Monospace)}
   "Discovery" -> { CommandDiscoveryWorkspace(hw,device,revision,log) }
   "Command Center" -> { UniversalCommandCenterWorkspace(hw,device,revision,armed) }
+  "W960T" -> { W960ControlCenterWorkspace(hw,device,revision,armed) }
   "Workspace" -> {Text("Local workspace");Text(context.filesDir.absolutePath);Text("Available bytes: "+context.filesDir.usableSpace)}
   "Settings" -> {Text("Safety settings");Text(if(armed) "USB writes armed" else "Physical writes locked")
  OutlinedTextField(controlSpec,{controlSpec=it},label={Text("USB control: type request value index (hex)")})
  OutlinedTextField(controlData,{controlData=it},label={Text("Outbound payload (hex bytes)")})
- Button(enabled=armed && device!=null,onClick={controlConfirm=true}){Text("Confirm USB control transfer")};Text("StudioBox 2.3 Beta — Android Edition")}
+ Button(enabled=armed && device!=null,onClick={controlConfirm=true}){Text("Confirm USB control transfer")};Text("StudioBox 2.5 Beta — Android Edition")}
   "USB" -> { Button(onClick={refresh++}){Text("Refresh USB")}; devices.forEach { d -> OutlinedButton(onClick={selected=d.deviceName}){Text(deviceKind(d)+" • "+"%04X:%04X".format(d.vendorId,d.productId))} }; device?.let { d -> Text(deviceKind(d), color=MaterialTheme.colorScheme.primary); var expanded by remember(d.deviceName){mutableStateOf(false)}; Text("VID %04X  PID %04X".format(d.vendorId,d.productId)); Text(listOfNotNull(d.manufacturerName,d.productName).joinToString(" ")); TextButton(onClick={expanded=!expanded}){Text(if(expanded) "Hide USB details" else "Show USB details")}; if(expanded) { var details by remember(d.deviceName){mutableStateOf(hw.inspect(d))}; LaunchedEffect(d.deviceName,revision){details=withContext(Dispatchers.IO){hw.inspectWithStatus(d)}};Text(details) }; Button(onClick={hw.request(d)}){Text("Grant USB access")}; if(com.hoho.android.usbserial.driver.UsbSerialProber.getDefaultProber().probeDevice(d)!=null){ OutlinedTextField(baud,{baud=it},label={Text("Baud rate")}); Button(onClick={task{serial.connect(d,baud.toInt())}}){Text("Connect serial")} } else { Text("Serial not supported by this device. Use its compatible protocol.") } ; BulkHexPanel(d,armed,busy,setStatus) } }; "BLE" -> { OutlinedTextField(address,{address=it},label={Text("BLE MAC address")}); Button(onClick={if(!android.bluetooth.BluetoothAdapter.checkBluetoothAddress(address.uppercase())) setStatus("Enter a valid Bluetooth MAC address") else if(Build.VERSION.SDK_INT>=31) permission.launch(Manifest.permission.BLUETOOTH_CONNECT) else task{serial.connectBle(address)}}){Text("Connect Nordic UART")} }; "Root" -> {
  Text("Privileged diagnostics (read only)")
  Row { Switch(checked=rootEnabled,onCheckedChange={rootEnabled=it;if(!it) streaming=false},enabled=rooted==true); Text("Enable root diagnostics") }
@@ -416,5 +417,116 @@ private fun UniversalCommandCenterWorkspace(hw:UsbHardwareManager,device:android
             Text("Ended: "+result.endedAtUtc)
             Text("Raw transport data: existing hardware logs. Response text and exact byte count are not exposed by this engine.")
         }
+    } }
+}
+
+
+@Composable
+private fun W960ControlCenterWorkspace(hw:UsbHardwareManager,device:android.hardware.usb.UsbDevice?,revision:Int,armed:Boolean) {
+    val context=LocalContext.current.applicationContext
+    val engine=remember { W960ThermostatEngine() }
+    val key=device?.let { WriteGate.identity(it) }
+    var target by remember(key,revision) { mutableStateOf(W960Target()) }
+    var tools by remember { mutableStateOf<List<W960Tool>>(emptyList()) }
+    var catalogStatus by remember { mutableStateOf("Loading bundled catalog") }
+    var group by remember { mutableStateOf(W960ToolGroup.DEVICE_INFO) }
+    var selected by remember(key,revision) { mutableStateOf<W960Tool?>(null) }
+    var heating by remember(key,revision) { mutableStateOf("") }
+    var cooling by remember(key,revision) { mutableStateOf("") }
+    var unit by remember(key,revision) { mutableStateOf(W960Unit.CELSIUS) }
+    var validation by remember(key,revision) { mutableStateOf("Verified operating bounds unavailable") }
+    LaunchedEffect(Unit) {
+        try {
+            tools=withContext(Dispatchers.IO) { engine.catalog(context) }
+            catalogStatus="Bundled catalog loaded; EC Tool definitions not independently verified"
+        } catch(e:kotlinx.coroutines.CancellationException) { throw e }
+        catch(e:Exception) { catalogStatus="Catalog unavailable: "+e.javaClass.simpleName }
+    }
+    LaunchedEffect(key,revision) {
+        val d=device ?: return@LaunchedEffect
+        val session=java.util.UUID.randomUUID()
+        while(true) {
+            val snapshot=withContext(Dispatchers.IO) {
+                if(!hw.devices().any { WriteGate.identity(it)==key } || !hw.usb.hasPermission(d)) W960Target()
+                else if(d.vendorId!=0x10C4 || d.productId!=0xEA60) W960Target()
+                else W960Target(CommandTargetBinding(hw.identify(d).folderName,WriteGate.identity(d),session,DiscoveryTransport.USB_SERIAL),
+                    d.vendorId,d.productId,W960TargetState.SERIAL_BRIDGE_ONLY)
+            }
+            target=snapshot
+            kotlinx.coroutines.delay(500)
+        }
+    }
+    Text("W960T Control Center",style=MaterialTheme.typography.titleLarge,color=MaterialTheme.colorScheme.primary)
+    OutlinedCard(Modifier.fillMaxWidth()) { Column(Modifier.padding(12.dp),verticalArrangement=Arrangement.spacedBy(4.dp)) {
+        Text("Device profile",style=MaterialTheme.typography.titleMedium)
+        Text(if(target.isCp210xBridge) "CP210x USB bridge · 10C4:EA60" else "No authorized CP210x bridge detected")
+        Text("Downstream thermostat: unconfirmed")
+        Text("USB presence does not establish an open serial port or W960T identity.")
+        Text("Existing write gate: "+if(armed) "ARMED" else "LOCKED")
+        Text("Thermostat transmission: unavailable")
+    } }
+    val telemetry=W960Telemetry(target)
+    val kinds=W960TelemetryKind.values().toList()
+    kinds.chunked(2).forEach { pair ->
+        Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+            pair.forEach { kind ->
+                OutlinedCard(Modifier.weight(1f)) { Column(Modifier.padding(12.dp)) {
+                    Text(when(kind) {
+                        W960TelemetryKind.TEMPERATURE -> "Temperature"
+                        W960TelemetryKind.HUMIDITY -> "Humidity"
+                        W960TelemetryKind.HEATING_SETPOINT -> "Heating setpoint"
+                        W960TelemetryKind.COOLING_SETPOINT -> "Cooling setpoint"
+                    })
+                    val reading=telemetry.reading(kind)
+                    Text(reading?.let { it.value.toString()+" "+it.unit.name } ?: "—",style=MaterialTheme.typography.headlineSmall)
+                    Text("Awaiting verified serial data")
+                } }
+            }
+        }
+    }
+    Text("Thermostat tools",style=MaterialTheme.typography.titleMedium)
+    W960ToolGroup.values().forEach { g ->
+        FilledTonalButton(onClick={group=g;selected=null},modifier=Modifier.fillMaxWidth()) {
+            Text(if(group==g) "[ "+g.title+" ]" else g.title)
+        }
+    }
+    Text(catalogStatus)
+    val visible=if(group==W960ToolGroup.COMMAND_LIBRARY) tools else tools.filter { it.group==group }
+    if(visible.isEmpty()) Text("No verified commands available in this category.")
+    visible.forEach { tool ->
+        OutlinedButton(onClick={selected=tool},modifier=Modifier.fillMaxWidth()) { Text(tool.command.syntax) }
+    }
+    selected?.let { tool ->
+        OutlinedCard(Modifier.fillMaxWidth()) { Column(Modifier.padding(12.dp)) {
+            Text(tool.command.syntax,fontFamily=FontFamily.Monospace)
+            Text(tool.command.easyEnglish)
+            Text("Evidence: "+tool.evidence.tier.name)
+            Text(tool.evidence.source)
+            Text("Reference only; serial execution is not integrated.")
+        } }
+    }
+    if(group==W960ToolGroup.SETPOINT_CONFIG) {
+        OutlinedTextField(heating,{heating=it.take(16);validation="Not validated"},label={Text("Proposed heating setpoint")},modifier=Modifier.fillMaxWidth())
+        OutlinedTextField(cooling,{cooling=it.take(16);validation="Not validated"},label={Text("Proposed cooling setpoint")},modifier=Modifier.fillMaxWidth())
+        Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+            listOf(W960Unit.CELSIUS,W960Unit.FAHRENHEIT).forEach { u ->
+                OutlinedButton(onClick={unit=u;validation="Not validated"}) { Text(if(unit==u) "["+u.name+"]" else u.name) }
+            }
+        }
+        Button(onClick={
+            val h=heating.toDoubleOrNull();val c=cooling.toDoubleOrNull()
+            validation=if(h==null || c==null || !h.isFinite() || !c.isFinite()) "Invalid numeric input"
+            else if(engine.setpointDecision(target,W960SetpointProposal(h,c,unit),null)==W960ConfigDecision.BLOCKED)
+                "Blocked: confirmed thermostat, verified firmware-specific bounds and deadband required"
+            else "Validation only; transmission unavailable"
+        }) { Text("Validate proposal") }
+        Text(validation,color=MaterialTheme.colorScheme.error)
+        Text("Compressor protection configuration is not writable.")
+        Text("No setpoint or compressor configuration is sent from this workspace.")
+    }
+    OutlinedCard(Modifier.fillMaxWidth()) { Column(Modifier.padding(12.dp)) {
+        Text("Device Response",style=MaterialTheme.typography.titleMedium)
+        Text("No target-bound thermostat response available.")
+        Text("Existing console output is not attributed to this device without serial session binding.")
     } }
 }
