@@ -7,7 +7,7 @@ import java.io.File
 import java.time.Instant
 import java.util.UUID
 
-/** JVM software fixtures and static source contracts only; no physical hardware certification. */
+/** JVM behavioral fixtures only; no physical hardware certification. */
 class AutonomousDiscoveryRegressionTest {
     private val root = java.nio.file.Files.createTempDirectory("intelligence-fixture").toFile()
     private val db = DeviceIntelligenceDatabase(root)
@@ -19,10 +19,6 @@ class AutonomousDiscoveryRegressionTest {
     private val op = IntelligenceOperation(IntelligenceControlSpec("read","Read","Fixture",IntelligenceControlKind.BUTTON,IntelligenceEffect.READ_ONLY),IntelligenceTransport.USB_SERIAL,listOf(ev),digest,false)
     private val record = DeviceIntelligenceRecord(identity.folderName,digest,HardwareIntelligenceProfile(null,null,IntelligenceTarget(identity.folderName,"fixture",null,IntelligenceConfidence.Candidate),1,2),listOf(op),now)
     private val action = PayloadAction.serial("help".toByteArray())
-    private fun source(name: String): String {
-        val relative = "src/main/java/com/tabletdiag/" + name
-        return listOf(File(relative),File("app",relative)).first { it.isFile }.readText()
-    }
     @After fun cleanup() { WriteGate.disarm(); root.deleteRecursively() }
     @Test fun unknownEffectBlocked() { assertFalse(op.copy(control=op.control.copy(effect=IntelligenceEffect.UNKNOWN)).hasExecutionEvidence) }
     @Test fun historicalEvidenceBlocked() { assertFalse(op.copy(needsRevalidation=true).hasExecutionEvidence) }
@@ -57,11 +53,132 @@ class AutonomousDiscoveryRegressionTest {
     @Test fun unarmedIssueRejected() { assertTrue(runCatching { Confirmation.issue("fixture",action) }.isFailure) }
     @Test fun lineEndingChangesAction() { assertNotEquals(action,PayloadAction.serial("help\r\n".toByteArray())) }
     @Test fun outcomesDistinct() { assertEquals(3,StudioBox26Coordinator.HardwareVerificationResult.values().toSet().size) }
-    @Test fun missingVerifierSourceContract() { assertTrue(source("StudioBox26Coordinator.kt").contains("verifier == null")) }
-    @Test fun actualExchangeSourceContract() { assertTrue(source("StudioBox26Coordinator.kt").contains("val result = confirmedSerialRequest")) }
-    @Test fun boundedProbeSourceContract() { assertTrue(source("StudioBox26Coordinator.kt").contains("command.syntax in setOf(\"help\",\"?\",\"custom ?\")")) }
-    @Test fun registrySourceContract() { assertTrue(source("StudioBox26Coordinator.kt").contains("registry.register(item.selection,item.template)")) }
-    @Test fun workspaceConfirmationSourceContract() { assertTrue(source("IntelligenceWorkspaceScreen.kt").contains("coordinator.prepareOperationConfirmation")) }
-    @Test fun workspaceExecutionSourceContract() { assertTrue(source("IntelligenceWorkspaceScreen.kt").contains("coordinator.requestOperationExecution")) }
-    @Test fun workspaceDecodedRenderSourceContract() { val s=source("IntelligenceWorkspaceScreen.kt"); assertTrue(s.contains("response = observation?.decoded")); assertTrue(s.contains("DynamicDeviceControlInterface.Render")) }
+    private inner class Fixture : GuardedTransportSession {
+        override val sessionId = session
+        override val protocol = DiscoveryTransport.USB_SERIAL
+        private val bluetooth = BluetoothAuthorization()
+        private val engine = SerialBleConnectionEngine(bluetooth)
+        private val core = GuardedSerialTransportCore(engine, bluetooth)
+        private val generation = engine.detectUsbSerial("fixture")
+        private var active = true
+        private val listeners = mutableListOf<() -> Unit>()
+        private val framing = SerialBleConnectionEngine.Framing(115200,8,SerialBleConnectionEngine.Parity.NONE,1)
+        var writes = 0
+        var reply = "Usage: help\n".toByteArray()
+        var decoded: AutomaticResponseDecoder.Result? = null
+        private val adapter = SerialByteExchangeAdapter { _, _ -> writes++; reply.copyOf() }
+        init {
+            check(engine.permission(generation))
+            check(engine.connecting(generation))
+            check(engine.markUsbSerialTransportReady(generation))
+            WriteGate.arm("fixture")
+        }
+        override fun activeDeviceIdentity() = identity.takeIf { active }
+        override fun isSessionActive() = active
+        override fun activePortFraming() = framing.takeIf { active }
+        override fun candidateFraming(): SerialFramingCandidate? = null
+        override fun activeIntelligenceProfile() = record.hardware.copy(
+            framing=IntelligenceFraming(framing,IntelligenceConfidence.Verified,listOf(ev),emptyList())
+        ).takeIf { active }
+        override fun isAuthorized(expectedIdentity: String) =
+            expectedIdentity == "fixture" && WriteGate.allowed(expectedIdentity,active)
+        override fun confirmedSerialRequest(expectedIdentity: String,payload: ByteArray,token: String,
+            timeoutMillis: Long,maxRxBytes: Int,usageQuery: Boolean,sensitivePayload: Boolean,
+            cancelled: () -> Boolean,observed: (SerialConsoleManager.IntelligenceObservation) -> Unit
+        ): SerialConsoleManager.ExchangeResult {
+            check(!cancelled() && isAuthorized(expectedIdentity))
+            val rx = core.exchangeUsb(generation,expectedIdentity,
+                GuardedSerialTransportCore.AppliedFraming(framing,null),payload,token,
+                System.nanoTime()+timeoutMillis*1_000_000L,{ active && !cancelled() },adapter)
+            check(rx.size <= maxRxBytes)
+            val result = AutomaticResponseDecoder().decode(rx,sensitivePayload=sensitivePayload)
+            decoded = result
+            observed(SerialConsoleManager.IntelligenceObservation(result,emptyList()))
+            return SerialConsoleManager.ExchangeResult(payload.size,rx,true,SerialConsoleManager.ResponseEnd.IDLE,false)
+        }
+        override fun addRevocationListener(listener: () -> Unit): AutoCloseable {
+            listeners.add(listener)
+            return AutoCloseable { listeners.remove(listener) }
+        }
+        override fun revoke() {
+            active=false
+            core.disconnect(generation)
+            listeners.toList().forEach { it() }
+        }
+        override fun close() = revoke()
+    }
+    private fun exchange(f: Fixture, token: String, bytes: ByteArray = "help".toByteArray()) =
+        f.confirmedSerialRequest("fixture",bytes,token,1000,65536,false,false,{false}) {}
+    @Test fun guardedExchangeReturnsActualAdapterBytes() {
+        Fixture().use { f ->
+            val result=exchange(f,Confirmation.issue("fixture",action))
+            assertArrayEquals(f.reply,result.rx)
+            assertEquals(1,f.writes)
+            assertNotNull(ProtocolResponseValidator().validate("help",result.rx,f.protocol))
+        }
+    }
+    @Test fun guardedExchangeRejectsReplay() {
+        Fixture().use { f ->
+            val token=Confirmation.issue("fixture",action)
+            exchange(f,token)
+            assertTrue(runCatching { exchange(f,token) }.isFailure)
+            assertEquals(1,f.writes)
+        }
+    }
+    @Test fun guardedExchangeRejectsWrongPayload() {
+        Fixture().use { f ->
+            assertTrue(runCatching { exchange(f,Confirmation.issue("fixture",action),byteArrayOf(1)) }.isFailure)
+            assertEquals(0,f.writes)
+        }
+    }
+    @Test fun registryWithoutRecordHasNoOperations() {
+        Fixture().use { f ->
+            val registry=VerifiedOperationRegistry({f}) { null }
+            assertTrue(registry.executableIds().isEmpty())
+        }
+    }
+    @Test fun coordinatorCannotConfirmUnknownOperation() {
+        Fixture().use { f ->
+            StudioBox26Coordinator({f},root).use { c ->
+                assertTrue(runCatching { c.prepareOperationConfirmation("unknown") }.isFailure)
+                assertEquals(0,f.writes)
+            }
+        }
+    }
+    @Test fun coordinatorCannotExecuteWithoutPendingConfirmation() {
+        Fixture().use { f ->
+            StudioBox26Coordinator({f},root).use { c ->
+                assertTrue(runCatching { c.requestOperationExecution("read",confirmationToken="missing") {} }.isFailure)
+                assertEquals(0,f.writes)
+            }
+        }
+    }
+    @Test fun guardedResponseUsesProductionDecoder() {
+        Fixture().use { f ->
+            f.reply="Temp: 21 C".toByteArray()
+            exchange(f,Confirmation.issue("fixture",action))
+            assertEquals("21",f.decoded!!.record.fields.single().value)
+        }
+    }
+    @Test fun disconnectedSessionClearsCoordinatorAvailability() {
+        Fixture().use { f ->
+            StudioBox26Coordinator({f},root).use { c ->
+                c.refresh()
+                f.revoke()
+                assertNull(c.refresh())
+                assertTrue(c.executableOperationIds().isEmpty())
+                assertNull(f.activeIntelligenceProfile())
+            }
+        }
+    }
+    @Test fun historicalDatabaseDoesNotAuthorizeCoordinator() {
+        db.save(identity,DeviceIntelligenceDatabase.Snapshot(record,"1"))
+        Fixture().use { f ->
+            StudioBox26Coordinator({f},root).use { c ->
+                assertTrue(c.refresh()!!.record.operations.single().needsRevalidation)
+                assertTrue(c.executableOperationIds().isEmpty())
+                assertEquals(0,f.writes)
+            }
+        }
+    }
 }
