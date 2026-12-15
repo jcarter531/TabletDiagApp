@@ -203,7 +203,9 @@ class SerialConsoleManager(private val context: Context, private val hardware: U
     @Synchronized fun connectBle(address: String) {
         val normalized = address.uppercase(Locale.ROOT)
         require(BluetoothAdapter.checkBluetoothAddress(normalized))
-        requireBlePermission()
+        if (Build.VERSION.SDK_INT >= 31 && ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+            throw SecurityException("Bluetooth connect permission required")
+        }
         check(exchange == null) { "Command exchange busy" }
         close()
         val adapter = context.getSystemService(BluetoothManager::class.java).adapter ?: error("Bluetooth unavailable")
@@ -289,7 +291,8 @@ class SerialConsoleManager(private val context: Context, private val hardware: U
                     }
                 }
             }, BluetoothDevice.TRANSPORT_LE) ?: error("BLE connection rejected")
-        } catch (e: Exception) { close(); throw e }
+        } catch (e: SecurityException) { close(); throw e }
+        catch (e: Exception) { close(); throw e }
     }
     @Synchronized fun send(bytes: ByteArray, token: String) {
         check(exchange == null) { "Command exchange busy" }
