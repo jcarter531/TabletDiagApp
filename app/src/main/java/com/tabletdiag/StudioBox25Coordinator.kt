@@ -105,6 +105,7 @@ class StudioBox25Coordinator(context: Context) : AutoCloseable {
         }, { message ->
             handler.post { if (current(expected)) status(message) }
         })
+        manager.bindSession(expected) { handler.post { onSerialDisconnected(expected) } }
         serialOwner = manager
         return manager
     }
@@ -133,7 +134,8 @@ class StudioBox25Coordinator(context: Context) : AutoCloseable {
     val commandDiscovery = CommandDiscoveryEngine()
     val commandCenter = CommandCenterEngine()
     val thermostat = W960ThermostatEngine()
-    val history = SessionHistoryEngine(root)
+    // Index both current private storage and legacy serial/BLE storage without moving logs.
+    val history = SessionHistoryEngine(root, listOf(app.filesDir))
     val exports = SessionExportManager(history)
 
     private fun present(d: UsbDevice): Boolean = usb?.deviceList?.values?.any {
@@ -180,8 +182,9 @@ class StudioBox25Coordinator(context: Context) : AutoCloseable {
         check(!closed && available()) { "Root access unavailable" }
         reset()
         check(!cleanupPending)
+        check(available()) { "Root access unavailable" }
         val session = UUID.randomUUID()
-        val next = Scope(identity, session, PersistentLoggingEngine(root, "local-root", session, identity = identity), UUID.randomUUID())
+        val next = Scope(identity, session, PersistentLoggingEngine(root, "tablet-host-root", session), UUID.randomUUID())
         scope = next
         rootAvailable = available
         return LiveBinding(next, Transport.ROOT, UUID.randomUUID()).also {
@@ -189,6 +192,21 @@ class StudioBox25Coordinator(context: Context) : AutoCloseable {
             next.logger.operation("Local root diagnostic session opened")
             handler.postDelayed(monitor, 500)
         }
+    }
+
+    /** Local native tool diagnostics have a separate host journal, never a USB
+     * authorization or a root session. Availability must be checked by the caller. */
+    @Synchronized fun openNativeHostJournal(available: () -> Boolean): PersistentLoggingEngine {
+        check(!closed && available()) { "Native host tool unavailable" }
+        return PersistentLoggingEngine(root, "tablet-host-native").also {
+            it.operation("Local native diagnostic session opened")
+        }
+    }
+
+    /** Return the root journal only while its original binding and permission remain valid. */
+    @Synchronized fun rootJournal(expected: LiveBinding): PersistentLoggingEngine {
+        check(expected.transport == Transport.ROOT && currentBinding(expected)) { "Root session unavailable" }
+        return expected.scope.logger
     }
 
     @Synchronized fun activeBinding(): LiveBinding? {
