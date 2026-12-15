@@ -83,7 +83,9 @@ class StudioBox26Coordinator(
         protocolValidator.validate(query,rx,protocol)
     private data class IdentityCapture(val binding: StudioBox25Coordinator.LiveBinding,
         val target: CommandTargetBinding, val version: String, val serialFingerprint: String? = null,
-        val framingCandidate: SerialFramingCandidate? = null)
+        val framingCandidate: SerialFramingCandidate? = null,
+        val appliedFraming: SerialBleConnectionEngine.Framing? = null,
+        val verifiedFraming: IntelligenceFraming? = null)
     private var identityCapture: IdentityCapture? = null
 
     /** Each call consumes its own exact-payload confirmation. No automatic follow-up TX. */
@@ -102,6 +104,22 @@ class StudioBox26Coordinator(
             val manager = transport.serialManager(binding)
             val profile = checkNotNull(manager.intelligenceProfile())
             val candidate = manager.serialFramingCandidate()
+            val applied = manager.activeSerialFraming()
+            if (binding.transport == StudioBox25Coordinator.Transport.USB_SERIAL) {
+                checkNotNull(applied).validate()
+                if (candidate != null) {
+                    check(candidate.status == SerialFramingCandidate.Status.CANDIDATE &&
+                        candidate.vendorId == profile.vendorId && candidate.productId == profile.productId &&
+                        candidate.baudRate == applied.baud && candidate.dataBits == applied.bits &&
+                        candidate.stopBits == applied.stops &&
+                        candidate.parity == when (applied.parity) {
+                            SerialBleConnectionEngine.Parity.NONE -> "N"
+                            SerialBleConnectionEngine.Parity.EVEN -> "E"
+                            SerialBleConnectionEngine.Parity.ODD -> "O"
+                        })
+                } else check(profile.framing.confidence == IntelligenceConfidence.Verified &&
+                    profile.framing.framing == applied)
+            }
             check(liveTarget.transport == when(binding.transport) {
                 StudioBox25Coordinator.Transport.USB_SERIAL -> DiscoveryTransport.USB_SERIAL
                 StudioBox25Coordinator.Transport.BLE -> DiscoveryTransport.BLE_UART
@@ -112,7 +130,7 @@ class StudioBox26Coordinator(
                 identityCapture = null
             } else check(identityCapture?.let {
                 it.binding === binding && it.target == liveTarget &&
-                    it.framingCandidate == candidate
+                    it.framingCandidate == candidate && it.appliedFraming == applied
             } == true)
             val payload = CommandPayloadPreview.fromAscii(query,lineEnding).bytes()
             val stop = { cancelled() || !transport.currentBinding(binding) }
@@ -123,18 +141,22 @@ class StudioBox26Coordinator(
             val digest = TransportEvidenceVerifier(binding,manager,liveTarget).validate(profile,payload,exchange)
             val match = checkNotNull(validateRuntimeResponse(query,exchange.rx,liveTarget.transport))
             check(match.responseSha256 == digest && !stop() &&
-                manager.serialFramingCandidate() == candidate)
-            // A bridge candidate is not necessarily the framing actually applied
-            // to the port. The current manager does not expose that setting.
-            // Structural response matching alone cannot promote guessed settings.
-            if (binding.transport == StudioBox25Coordinator.Transport.USB_SERIAL) {
-                check(profile.framing.confidence == IntelligenceConfidence.Verified &&
-                    profile.framing.framing != null) {
-                    "Live applied framing evidence required; bridge candidate remains unverified"
-                }
-            }
+                manager.serialFramingCandidate() == candidate &&
+                manager.activeSerialFraming() == applied)
+            // Session-local promotion of the applied settings, not the bridge
+            // descriptor. Structural evidence is not proof of firmware integrity.
+            val verifiedFraming = if (applied != null) {
+                identityCapture?.verifiedFraming ?: IntelligenceFraming(applied,
+                    IntelligenceConfidence.Verified,
+                    listOf(IntelligenceEvidence(IntelligenceEvidenceTier.ExecutionVerified,
+                        "Live guarded protocol response at applied framing", Instant.now(),
+                        binding.scope.sessionId, responseSha256=digest)),
+                    listOf("Session-local structural response evidence; firmware integrity not established."))
+            } else profile.framing
+            val verifiedProfile = profile.copy(framing=verifiedFraming)
             if (query == "Custom CheckVersion") {
-                identityCapture = IdentityCapture(binding,liveTarget,checkNotNull(match.value), framingCandidate=candidate)
+                identityCapture = IdentityCapture(binding,liveTarget,checkNotNull(match.value),
+                    framingCandidate=candidate, appliedFraming=applied, verifiedFraming=verifiedFraming)
                 return HardwareVerificationResult.VERIFIED
             }
             val capture = checkNotNull(identityCapture)
@@ -158,7 +180,7 @@ class StudioBox26Coordinator(
                 if(binding.transport == StudioBox25Coordinator.Transport.BLE) IntelligenceTransport.BLE
                 else IntelligenceTransport.USB_SERIAL,listOf(evidence),needsRevalidation=false)
             val item = DeviceIntelligenceDatabase.StoredTemplate(DynamicDeviceControlInterface.Selection(id),
-                VerifiedOperationRegistry.Template(command,emptyMap(),lineEnding,profile.framing.framing,evidence))
+                VerifiedOperationRegistry.Template(command,emptyMap(),lineEnding,verifiedProfile.framing.framing,evidence))
             val prior = saved
             val priorRuntime = prior?.record?.runtimeIdentity
             val sameIdentity = priorRuntime != null &&
@@ -166,7 +188,7 @@ class StudioBox26Coordinator(
                 priorRuntime.targetModel == runtime.targetModel &&
                 priorRuntime.firmwareVersion == runtime.firmwareVersion &&
                 priorRuntime.serialOrNodeFingerprint == runtime.serialOrNodeFingerprint &&
-                prior?.record?.hardware == profile && target == liveTarget
+                prior?.record?.hardware == verifiedProfile && target == liveTarget
             val retained = if (sameIdentity) prior?.templates.orEmpty().filter {
                 it.selection.operationId != id &&
                     it.template.evidence.sessionId == binding.scope.sessionId &&
@@ -177,7 +199,7 @@ class StudioBox26Coordinator(
             val operations = prior?.record?.operations.orEmpty().filter {
                 it.control.operationId in retainedIds && it.hasExecutionEvidence
             } + op
-            val record = DeviceIntelligenceRecord(binding.scope.identity.folderName,null,profile,operations,
+            val record = DeviceIntelligenceRecord(binding.scope.identity.folderName,null,verifiedProfile,operations,
                 Instant.now(),runtimeIdentity=if(sameIdentity) priorRuntime else runtime)
             check(!stop())
             acceptVerifiedProfile(binding,DeviceIntelligenceDatabase.Snapshot(record,runtime.firmwareVersion,retained + item),liveTarget)
@@ -328,7 +350,14 @@ class StudioBox26Coordinator(
         require(verified.templates.isNotEmpty())
         val manager = transport.serialManager(expected)
         val liveProfile = checkNotNull(manager.intelligenceProfile())
-        require(record.hardware == liveProfile)
+        if (record.hardware != liveProfile) {
+            val capture = checkNotNull(identityCapture)
+            require(digest == null && capture.binding === expected && capture.target == liveTarget &&
+                capture.framingCandidate == manager.serialFramingCandidate() &&
+                capture.appliedFraming != null && capture.appliedFraming == manager.activeSerialFraming() &&
+                capture.verifiedFraming == record.hardware.framing &&
+                record.hardware == liveProfile.copy(framing=record.hardware.framing))
+        }
         val previous = saved
         if (digest != null && previous?.record?.firmwareSha256 == digest) {
             for (candidate in verified.templates) {
@@ -411,6 +440,8 @@ class StudioBox26Coordinator(
             }
         }
         check(!stop())
+        if (grant.resolved.binding.transport == StudioBox25Coordinator.Transport.USB_SERIAL)
+            check(transport.serialManager(grant.resolved.binding).activeSerialFraming() == grant.resolved.framing)
         return confirmedSerialRequest(grant.target.authorizationIdentity, grant.resolved.preview.bytes(),
             confirmationToken, cancelled = stop, observed = observed)
     }
