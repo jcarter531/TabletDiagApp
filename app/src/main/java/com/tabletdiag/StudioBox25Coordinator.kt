@@ -1,6 +1,12 @@
 package com.tabletdiag
 
 import android.content.Context
+import android.bluetooth.BluetoothAdapter
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import java.util.Locale
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import java.io.File
@@ -17,7 +23,7 @@ import java.util.UUID
  */
 class StudioBox25Coordinator(context: Context) : AutoCloseable {
     enum class Workspace { COMMAND_DISCOVERY, COMMAND_CENTER, W960_THERMOSTAT, MEMORY_EXPLORER, SESSION_HISTORY_EXPORT }
-    enum class Capability { OFFLINE_ONLY, USB_PERMISSION_MISSING, USB_CONNECTED_UNVERIFIED }
+    enum class Capability { OFFLINE_ONLY, USB_PERMISSION_MISSING, USB_CONNECTED_UNVERIFIED, USB_SERIAL_READY, BLE_CONNECTING, BLE_READY, BLE_PERMISSION_MISSING }
     enum class Authorization { LOCKED, EXTERNAL_GATE_ARMED }
     data class Scope internal constructor(
         val identity: DeviceIdentity,
@@ -34,6 +40,85 @@ class StudioBox25Coordinator(context: Context) : AutoCloseable {
     private val workRoot = File(app.cacheDir, "studiobox25-working")
     private val instanceRoot = File(workRoot, UUID.randomUUID().toString())
     private var device: UsbDevice? = null
+    private var serialOwner: SerialConsoleManager? = null
+    private var bleAddress: String? = null
+    private val handler = Handler(Looper.getMainLooper())
+    private val monitor = object : Runnable {
+        override fun run() {
+            synchronized(this@StudioBox25Coordinator) {
+                if (closed || serialOwner == null) return
+                state()
+                if (serialOwner != null) handler.postDelayed(this, 500)
+            }
+        }
+    }
+    private fun blePermitted(): Boolean =
+        Build.VERSION.SDK_INT < 31 || app.checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+
+    /** Coordinator owns the manager it creates; callers must not reconnect it independently. */
+    @Synchronized fun attachUsbSerial(d: UsbDevice, identity: DeviceIdentity,
+        hardware: UsbHardwareManager, framing: SerialBleConnectionEngine.Framing,
+        receive: (ByteArray)->Unit, status: (String)->Unit): Scope {
+        check(hardware.supportsSerial(d)) { "USB serial interface unavailable" }
+        val next = attach(d, identity)
+        val manager = ownedManager(next, hardware, receive, status)
+        try {
+            manager.connect(d, framing)
+            handler.postDelayed(monitor, 500)
+            return next
+        } catch (e: Exception) { reset(); throw e }
+    }
+
+    @Synchronized fun attachBle(address: String, identity: DeviceIdentity,
+        hardware: UsbHardwareManager, receive: (ByteArray)->Unit, status: (String)->Unit): Scope {
+        check(!closed && blePermitted())
+        val normalized = address.uppercase(Locale.ROOT)
+        require(BluetoothAdapter.checkBluetoothAddress(normalized))
+        reset()
+        check(!cleanupPending)
+        val session = UUID.randomUUID()
+        val next = Scope(identity, session, PersistentLoggingEngine(root,
+            BluetoothAuthorization.identity(normalized), session), UUID.randomUUID())
+        scope = next
+        bleAddress = normalized
+        val manager = ownedManager(next, hardware, receive, status)
+        try {
+            manager.connectBle(normalized)
+            next.logger.operation("BLE attachment session opened")
+            handler.postDelayed(monitor, 500)
+            return next
+        } catch (e: Exception) { reset(); throw e }
+    }
+
+    private fun ownedManager(expected: Scope, hardware: UsbHardwareManager,
+        receive: (ByteArray)->Unit, status: (String)->Unit): SerialConsoleManager {
+        val manager = SerialConsoleManager(app, hardware, { bytes ->
+            val copy = bytes.copyOf()
+            handler.post { if (current(expected)) receive(copy) }
+        }, { message ->
+            handler.post { if (current(expected)) status(message) }
+        })
+        serialOwner = manager
+        return manager
+    }
+
+    /** Reflect external authorization only; payload confirmation remains in the manager. */
+    @Synchronized fun armBle(expected: Scope) {
+        check(current(expected))
+        val address = checkNotNull(bleAddress)
+        checkNotNull(serialOwner).armBluetooth(address)
+    }
+    @Synchronized fun revokeSerial(expected: Scope) {
+        if (scope === expected) reset()
+    }
+    @Synchronized fun sendSerial(expected: Scope, bytes: ByteArray, token: String) {
+        check(current(expected))
+        checkNotNull(serialOwner).send(bytes, token)
+    }
+    @Synchronized fun onPermissionChanged() { state() }
+    @Synchronized fun onSerialDisconnected(expected: Scope) {
+        if (scope === expected) reset()
+    }
     private var scope: Scope? = null
     private var workspace: Workspace? = null
     private var closed = false
@@ -66,14 +151,34 @@ class StudioBox25Coordinator(context: Context) : AutoCloseable {
 
     @Synchronized fun state(): State {
         val d = device
+        val owner = serialOwner
+        val address = bleAddress
+        val transport = owner?.connectionState()
+        val ready = transport == SerialBleConnectionEngine.State.TransportReady ||
+            transport == SerialBleConnectionEngine.State.UserAuthorized
+        if (address != null) {
+            val capability = when {
+                !blePermitted() -> Capability.BLE_PERMISSION_MISSING
+                transport == SerialBleConnectionEngine.State.Disconnected || owner == null -> Capability.OFFLINE_ONLY
+                ready -> Capability.BLE_READY
+                else -> Capability.BLE_CONNECTING
+            }
+            if (capability == Capability.BLE_PERMISSION_MISSING || capability == Capability.OFFLINE_ONLY) reset()
+            val armed = capability == Capability.BLE_READY && scope != null &&
+                transport == SerialBleConnectionEngine.State.UserAuthorized && owner?.bluetoothArmed(address) == true
+            return State(capability, if (armed) Authorization.EXTERNAL_GATE_ARMED else Authorization.LOCKED,
+                scope, workspace, cleanupPending, scope?.logger?.storageFailure == false)
+        }
         val capability = when {
             d == null || !present(d) -> Capability.OFFLINE_ONLY
             !permitted(d) -> Capability.USB_PERMISSION_MISSING
+            owner != null && transport == SerialBleConnectionEngine.State.Disconnected -> Capability.OFFLINE_ONLY
+            owner != null && ready -> Capability.USB_SERIAL_READY
             else -> Capability.USB_CONNECTED_UNVERIFIED
         }
-        if (d != null && capability != Capability.USB_CONNECTED_UNVERIFIED) reset()
+        if (d != null && capability !in setOf(Capability.USB_CONNECTED_UNVERIFIED, Capability.USB_SERIAL_READY)) reset()
         val armed = d != null && scope != null &&
-            capability == Capability.USB_CONNECTED_UNVERIFIED &&
+            capability in setOf(Capability.USB_CONNECTED_UNVERIFIED, Capability.USB_SERIAL_READY) &&
             WriteGate.allowed(WriteGate.identity(d), permitted(d))
         return State(capability, if (armed) Authorization.EXTERNAL_GATE_ARMED else Authorization.LOCKED,
             scope, workspace, cleanupPending, scope?.logger?.storageFailure == false)
@@ -138,6 +243,11 @@ class StudioBox25Coordinator(context: Context) : AutoCloseable {
         WriteGate.disarm()
         val old = scope
         scope = null
+        val owner = serialOwner
+        serialOwner = null
+        bleAddress = null
+        handler.removeCallbacks(monitor)
+        runCatching { owner?.close() }.onFailure { old?.logger?.error("Serial transport cleanup failed") }
         device = null
         workspace = null
         old?.logger?.operation("Attachment session closed")
