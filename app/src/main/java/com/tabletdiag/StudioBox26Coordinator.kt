@@ -100,6 +100,56 @@ class StudioBox26Coordinator(
         }
     }
 
+    /** Explicitly approved usage probe. A usage listing is evidence of discovery,
+     * not proof that any listed operation is safe or executable. No fabricated
+     * firmware checksum or execution evidence is produced here. */
+    data class LearningResult(
+        val outcome: HardwareVerificationResult,
+        val observation: SerialConsoleManager.IntelligenceObservation? = null,
+        val notice: String
+    )
+
+    fun learnCommands(liveTarget: CommandTargetBinding, query: String,
+        lineEnding: CommandLineEnding, confirmationToken: String,
+        cancelled: () -> Boolean = { false }): LearningResult {
+        val binding = transport.activeBinding()
+            ?: return LearningResult(HardwareVerificationResult.HARDWARE_UNAVAILABLE,
+                notice = "Connect a supported serial device first.")
+        val protocol = when (binding.transport) {
+            StudioBox25Coordinator.Transport.USB_SERIAL -> DiscoveryTransport.USB_SERIAL
+            StudioBox25Coordinator.Transport.BLE -> DiscoveryTransport.BLE_UART
+            else -> return LearningResult(HardwareVerificationResult.HARDWARE_UNAVAILABLE,
+                notice = "Usage discovery requires a supported serial transport.")
+        }
+        val stop = { cancelled() || !transport.currentBinding(binding) }
+        return try {
+            check(!stop() && liveTarget.connectionSession == binding.scope.sessionId &&
+                liveTarget.deviceFolder == binding.scope.identity.folderName &&
+                liveTarget.transport == protocol)
+            check(query in setOf("help", "?", "custom ?"))
+            check(transport.state().authorization == StudioBox25Coordinator.Authorization.EXTERNAL_GATE_ARMED)
+            val payload = CommandPayloadPreview.fromAscii(query,lineEnding).bytes()
+            val manager = transport.serialManager(binding)
+            checkNotNull(manager.intelligenceProfile())
+            var observation: SerialConsoleManager.IntelligenceObservation? = null
+            val exchange = confirmedSerialRequest(liveTarget.authorizationIdentity,payload,
+                confirmationToken,usageQuery=true,sensitivePayload=false,cancelled=stop) {
+                observation = it
+            }
+            check(!stop() && exchange.txSucceeded && !exchange.deliveryUncertain &&
+                exchange.txBytes == payload.size && exchange.rx.isNotEmpty() &&
+                exchange.end in setOf(SerialConsoleManager.ResponseEnd.IDLE,SerialConsoleManager.ResponseEnd.DELIMITER))
+            val actual = checkNotNull(observation)
+            check(!stop())
+            LearningResult(HardwareVerificationResult.VERIFIED,actual,
+                "Usage response received. Listed commands remain unverified until independently validated.")
+        } catch (_: Exception) {
+            LearningResult(if (stop()) HardwareVerificationResult.HARDWARE_UNAVAILABLE
+                else HardwareVerificationResult.REJECTED,
+                notice = "Discovery did not complete with an authorized, bounded response.")
+        }
+    }
+
     /** Historical templates are candidates only, never executable registrations. */
     @Synchronized internal fun restorationCandidates(): List<DeviceIntelligenceDatabase.StoredTemplate> {
         refresh()
