@@ -78,6 +78,82 @@ class StudioBox26Coordinator(
         }
     }
 
+    private val protocolValidator = ProtocolResponseValidator()
+    private data class IdentityCapture(val binding: StudioBox25Coordinator.LiveBinding,
+        val target: CommandTargetBinding, val version: String, val serialFingerprint: String? = null)
+    private var identityCapture: IdentityCapture? = null
+
+    /** Each call consumes its own exact-payload confirmation. No automatic follow-up TX. */
+    @Synchronized fun verifyRuntimeCommand(liveTarget: CommandTargetBinding, query: String,
+        lineEnding: CommandLineEnding, confirmationToken: String,
+        cancelled: () -> Boolean = { false }): HardwareVerificationResult {
+        val binding = transport.activeBinding() ?: return HardwareVerificationResult.HARDWARE_UNAVAILABLE
+        val descriptions = mapOf("Custom CheckVersion" to "Read firmware version",
+            "Custom readSN" to "Read serial number", "Custom usbConfigGet" to "Read USB configuration")
+        val description = descriptions[query] ?: return HardwareVerificationResult.REJECTED
+        return try {
+            refresh()
+            check(transport.currentBinding(binding) && liveTarget.connectionSession == binding.scope.sessionId &&
+                liveTarget.deviceFolder == binding.scope.identity.folderName &&
+                transport.state().authorization == StudioBox25Coordinator.Authorization.EXTERNAL_GATE_ARMED)
+            val manager = transport.serialManager(binding)
+            val profile = checkNotNull(manager.intelligenceProfile())
+            check(liveTarget.transport == when(binding.transport) {
+                StudioBox25Coordinator.Transport.USB_SERIAL -> DiscoveryTransport.USB_SERIAL
+                StudioBox25Coordinator.Transport.BLE -> DiscoveryTransport.BLE_UART
+                else -> error("Unsupported transport")
+            })
+            if (query == "Custom CheckVersion") {
+                clearOperations()
+                identityCapture = null
+            } else check(identityCapture?.let { it.binding === binding && it.target == liveTarget } == true)
+            val payload = CommandPayloadPreview.fromAscii(query,lineEnding).bytes()
+            val stop = { cancelled() || !transport.currentBinding(binding) }
+            val exchange = confirmedSerialRequest(liveTarget.authorizationIdentity,payload,
+                confirmationToken,cancelled=stop) {}
+            val digest = TransportEvidenceVerifier(binding,manager,liveTarget).validate(profile,payload,exchange)
+            val match = checkNotNull(protocolValidator.validate(query,exchange.rx,liveTarget.transport))
+            check(match.responseSha256 == digest && !stop())
+            if (query == "Custom CheckVersion") {
+                identityCapture = IdentityCapture(binding,liveTarget,checkNotNull(match.value))
+                return HardwareVerificationResult.VERIFIED
+            }
+            val capture = checkNotNull(identityCapture)
+            if (query == "Custom readSN") {
+                val fingerprint = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(checkNotNull(match.value).toByteArray(Charsets.US_ASCII))
+                    .joinToString("") { "%02x".format(it.toInt() and 255) }
+                identityCapture = capture.copy(serialFingerprint=fingerprint)
+            }
+            val identified = checkNotNull(identityCapture)
+            val runtime = VerifiedRuntimeIdentity("W960T",identified.version,
+                checkNotNull(identified.serialFingerprint),Instant.now(),binding.scope.sessionId)
+            if (binding.transport == StudioBox25Coordinator.Transport.USB_SERIAL)
+                check(profile.framing.confidence == IntelligenceConfidence.Verified && profile.framing.framing != null)
+            val evidence = IntelligenceEvidence(IntelligenceEvidenceTier.ExecutionVerified,
+                "Guarded W960T structural response",Instant.now(),binding.scope.sessionId,responseSha256=digest)
+            val command = DiscoveredCommand(query,listOf("Custom"),emptyList(),description,CommandEffect.READ,
+                listOf(CommandEvidence(EvidenceTier.EXECUTION_VERIFIED,"Guarded W960T response",
+                    Instant.now(),binding.scope.sessionId,digest)),liveTarget.transport)
+            val id = "w960_" + query.substringAfter("Custom ")
+            val op = IntelligenceOperation(IntelligenceControlSpec(id,description,description,
+                IntelligenceControlKind.BUTTON,IntelligenceEffect.READ_ONLY),
+                if(binding.transport == StudioBox25Coordinator.Transport.BLE) IntelligenceTransport.BLE
+                else IntelligenceTransport.USB_SERIAL,listOf(evidence),needsRevalidation=false)
+            val item = DeviceIntelligenceDatabase.StoredTemplate(DynamicDeviceControlInterface.Selection(id),
+                VerifiedOperationRegistry.Template(command,emptyMap(),lineEnding,profile.framing.framing,evidence))
+            val record = DeviceIntelligenceRecord(binding.scope.identity.folderName,null,profile,listOf(op),
+                Instant.now(),runtimeIdentity=runtime)
+            check(!stop())
+            acceptVerifiedProfile(binding,DeviceIntelligenceDatabase.Snapshot(record,runtime.firmwareVersion,listOf(item)),liveTarget)
+            HardwareVerificationResult.VERIFIED
+        } catch (_: Exception) {
+            identityCapture = null
+            clearOperations()
+            HardwareVerificationResult.REJECTED
+        }
+    }
+
     /** Passive USB descriptors alone cannot verify command execution. */
     fun hardwareVerificationAvailability(hardware: UsbHardwareManager,
         device: android.hardware.usb.UsbDevice): HardwareVerificationResult {
@@ -208,7 +284,8 @@ class StudioBox26Coordinator(
         val a = current()
         check(a.binding === expected && valid(a))
         val record = verified.record
-        val digest = requireNotNull(record.firmwareSha256)
+        val digest = record.firmwareSha256
+        require(digest != null || record.runtimeIdentity?.sessionId == expected.scope.sessionId)
         require(record.deviceFolder == expected.scope.identity.folderName &&
             liveTarget.deviceFolder == record.deviceFolder &&
             liveTarget.connectionSession == expected.scope.sessionId)
@@ -217,7 +294,7 @@ class StudioBox26Coordinator(
         val liveProfile = checkNotNull(manager.intelligenceProfile())
         require(record.hardware == liveProfile)
         val previous = saved
-        if (previous?.record?.firmwareSha256 == digest) {
+        if (digest != null && previous?.record?.firmwareSha256 == digest) {
             for (candidate in verified.templates) {
                 val old = previous.templates.firstOrNull { it.selection == candidate.selection } ?: continue
                 val x = old.template
@@ -307,6 +384,7 @@ class StudioBox26Coordinator(
     @Synchronized fun refresh(): DeviceIntelligenceDatabase.Snapshot? {
         val binding = transport.activeBinding()
         if (binding == null || !transport.currentBinding(binding)) {
+            identityCapture = null
             clearOperations()
             attachment?.cancelled?.set(true)
             attachment = null
@@ -314,6 +392,7 @@ class StudioBox26Coordinator(
             return null
         }
         if (attachment?.binding !== binding) {
+            identityCapture = null
             clearOperations()
             attachment?.cancelled?.set(true)
             attachment = Attachment(binding)
