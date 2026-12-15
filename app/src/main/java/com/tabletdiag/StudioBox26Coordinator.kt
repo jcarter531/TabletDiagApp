@@ -82,7 +82,8 @@ class StudioBox26Coordinator(
     private fun validateRuntimeResponse(query: String, rx: ByteArray, protocol: DiscoveryTransport) =
         protocolValidator.validate(query,rx,protocol)
     private data class IdentityCapture(val binding: StudioBox25Coordinator.LiveBinding,
-        val target: CommandTargetBinding, val version: String, val serialFingerprint: String? = null)
+        val target: CommandTargetBinding, val version: String, val serialFingerprint: String? = null,
+        val framingCandidate: SerialFramingCandidate? = null)
     private var identityCapture: IdentityCapture? = null
 
     /** Each call consumes its own exact-payload confirmation. No automatic follow-up TX. */
@@ -100,6 +101,7 @@ class StudioBox26Coordinator(
                 transport.state().authorization == StudioBox25Coordinator.Authorization.EXTERNAL_GATE_ARMED)
             val manager = transport.serialManager(binding)
             val profile = checkNotNull(manager.intelligenceProfile())
+            val candidate = manager.serialFramingCandidate()
             check(liveTarget.transport == when(binding.transport) {
                 StudioBox25Coordinator.Transport.USB_SERIAL -> DiscoveryTransport.USB_SERIAL
                 StudioBox25Coordinator.Transport.BLE -> DiscoveryTransport.BLE_UART
@@ -108,16 +110,31 @@ class StudioBox26Coordinator(
             if (query == "Custom CheckVersion") {
                 clearOperations()
                 identityCapture = null
-            } else check(identityCapture?.let { it.binding === binding && it.target == liveTarget } == true)
+            } else check(identityCapture?.let {
+                it.binding === binding && it.target == liveTarget &&
+                    it.framingCandidate == candidate
+            } == true)
             val payload = CommandPayloadPreview.fromAscii(query,lineEnding).bytes()
             val stop = { cancelled() || !transport.currentBinding(binding) }
+            var observation: SerialConsoleManager.IntelligenceObservation? = null
             val exchange = confirmedSerialRequest(liveTarget.authorizationIdentity,payload,
-                confirmationToken,cancelled=stop) {}
+                confirmationToken,cancelled=stop) { observation = it }
+            checkNotNull(observation) // Existing manager decoder, no synthetic response.
             val digest = TransportEvidenceVerifier(binding,manager,liveTarget).validate(profile,payload,exchange)
             val match = checkNotNull(validateRuntimeResponse(query,exchange.rx,liveTarget.transport))
-            check(match.responseSha256 == digest && !stop())
+            check(match.responseSha256 == digest && !stop() &&
+                manager.serialFramingCandidate() == candidate)
+            // A bridge candidate is not necessarily the framing actually applied
+            // to the port. The current manager does not expose that setting.
+            // Structural response matching alone cannot promote guessed settings.
+            if (binding.transport == StudioBox25Coordinator.Transport.USB_SERIAL) {
+                check(profile.framing.confidence == IntelligenceConfidence.Verified &&
+                    profile.framing.framing != null) {
+                    "Live applied framing evidence required; bridge candidate remains unverified"
+                }
+            }
             if (query == "Custom CheckVersion") {
-                identityCapture = IdentityCapture(binding,liveTarget,checkNotNull(match.value))
+                identityCapture = IdentityCapture(binding,liveTarget,checkNotNull(match.value), framingCandidate=candidate)
                 return HardwareVerificationResult.VERIFIED
             }
             val capture = checkNotNull(identityCapture)
@@ -130,8 +147,6 @@ class StudioBox26Coordinator(
             val identified = checkNotNull(identityCapture)
             val runtime = VerifiedRuntimeIdentity("W960T",identified.version,
                 checkNotNull(identified.serialFingerprint),Instant.now(),binding.scope.sessionId)
-            if (binding.transport == StudioBox25Coordinator.Transport.USB_SERIAL)
-                check(profile.framing.confidence == IntelligenceConfidence.Verified && profile.framing.framing != null)
             val evidence = IntelligenceEvidence(IntelligenceEvidenceTier.ExecutionVerified,
                 "Guarded W960T structural response",Instant.now(),binding.scope.sessionId,responseSha256=digest)
             val command = DiscoveredCommand(query,listOf("Custom"),emptyList(),description,CommandEffect.READ,
@@ -498,6 +513,7 @@ class StudioBox26Coordinator(
     @Synchronized private fun cancelAttachment(a: Attachment) {
         a.cancelled.set(true)
         if (attachment === a) {
+            identityCapture = null
             clearOperations()
             attachment = null
             saved = null
@@ -511,6 +527,7 @@ class StudioBox26Coordinator(
         else { clearOperations(); saved = null; transport.reset() }
     }
     @Synchronized fun onDisconnected() {
+        identityCapture = null
         clearOperations()
         attachment?.cancelled?.set(true)
         attachment = null
