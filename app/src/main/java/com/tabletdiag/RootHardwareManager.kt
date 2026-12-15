@@ -3,7 +3,39 @@ package com.tabletdiag
 import com.topjohnwu.superuser.Shell
 import android.content.Context
 
-class RootHardwareManager(private val context: Context? = null) {
+class RootHardwareManager(private val context: Context? = null,
+    private val coordinator: StudioBox25Coordinator? = null) {
+    private var binding: StudioBox25Coordinator.LiveBinding? = null
+    private val hostIdentity = DeviceIdentity.usb(0,0,"Tablet_Host_Root",null,false,java.util.UUID.randomUUID())
+
+    /** Never claim root from storage identity or a cached diagnostic result. */
+    private fun rootAvailable(): Boolean = Shell.getShell().isRoot
+
+    private fun scopedJournal(): PersistentLoggingEngine? {
+        val owner=coordinator ?: return journal()
+        val existing=binding
+        if(existing!=null && owner.currentBinding(existing)) return owner.rootJournal(existing)
+        check(rootAvailable()) { "Root permission unavailable" }
+        val next=owner.attachRoot(hostIdentity,::rootAvailable)
+        binding=next
+        return owner.rootJournal(next)
+    }
+
+    private fun requireCurrent() {
+        val owner=coordinator ?: return
+        check(owner.currentBinding(checkNotNull(binding))) { "Root session unavailable" }
+    }
+
+    private fun recordCompletion(success:Boolean) {
+        val owner=coordinator ?: return
+        binding?.let { owner.recordTransport(it,success) }
+    }
+
+    @Synchronized fun releaseSession() {
+        val old=binding
+        binding=null
+        if(old!=null) coordinator?.revokeTransport(old)
+    }
     private fun journal() = context?.let { PersistentLoggingEngine(it.noBackupFilesDir, "tablet-host-root") }
 
     companion object {
@@ -29,11 +61,19 @@ class RootHardwareManager(private val context: Context? = null) {
         }
     }
 
-    fun detect(): Boolean {
+    @Synchronized fun detect(): Boolean {
+        // Availability probes must not switch away from an existing USB/BLE session.
         val j = journal()
         j?.operation("Root detection requested")
-        return try { recordAvailability(j, Shell.getShell().isRoot) }
-        catch (e: Exception) { recordFailure(j, "detection", e); throw e }
+        return try {
+            val rooted=recordAvailability(j,rootAvailable())
+            if(!rooted) releaseSession()
+            rooted
+        } catch (e: Exception) {
+            releaseSession()
+            recordFailure(j, "detection", e)
+            throw e
+        }
     }
 
     enum class Diagnostic(val command: String) {
@@ -42,18 +82,32 @@ class RootHardwareManager(private val context: Context? = null) {
         KERNEL_USB("dmesg | grep -iE 'usb|xhci|ehci|otg' | tail -n 200")
     }
 
-    fun inspect(diagnostic: Diagnostic): String {
-        val j = journal()
-        j?.operation("Root diagnostic requested: ${diagnostic.name}")
+    @Synchronized fun inspect(diagnostic: Diagnostic): String {
+        var j:PersistentLoggingEngine? = null
         try {
             val shell = Shell.getShell()
+            if(!shell.isRoot) {
+                releaseSession()
+                j=journal()
+                recordAvailability(j,false)
+                error("Root permission unavailable")
+            }
+            j=scopedJournal()
+            j?.operation("Root diagnostic requested: ${diagnostic.name}")
             check(recordAvailability(j, shell.isRoot)) { "Root permission unavailable" }
+            requireCurrent()
             val out = ArrayList<String>()
             val err = ArrayList<String>()
             val result = shell.newJob().add(diagnostic.command).to(out, err).exec()
-            return recordDiagnostic(j, diagnostic, out, err, result.code)
+            val decoded=recordDiagnostic(j, diagnostic, out, err, result.code)
+            check(shell.isRoot) { "Root permission unavailable" }
+            requireCurrent()
+            recordCompletion(result.code==0)
+            return decoded
         } catch (e: Exception) {
             recordFailure(j, diagnostic.name, e)
+            recordCompletion(false)
+            if(!runCatching { rootAvailable() }.getOrDefault(false)) releaseSession()
             throw e
         }
     }
