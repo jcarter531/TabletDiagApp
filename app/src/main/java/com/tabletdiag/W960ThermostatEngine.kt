@@ -9,6 +9,7 @@ import java.util.Locale
 class W960ThermostatEngine {
     private val diagnosticAllowlist=setOf("custom CheckVersion","custom usbConfigGet","custom ?",
         "plugin ota-bootload info","plugin ota-storage-common storage-info","plugin ota-storage-common printImages")
+    private val liveQueries=setOf("custom CheckVersion","custom usbConfigGet","custom readSN","custom CheckSHTC3")
     fun catalog(context:Context):List<W960Tool> =
         CommandDiscoveryEngine().load(context).filter { it.id=="vtech-w960" }.flatMap { pack ->
             pack.commands.map { c ->
@@ -21,8 +22,8 @@ class W960ThermostatEngine {
                 W960Tool(group,c,W960Evidence(W960EvidenceTier.DOCUMENTED,
                     c.evidence.firstOrNull()?.source ?: "Bundled catalog"),researchOnly=true)
             }
-        } + diagnosticAllowlist.sorted().map { syntax ->
-            val group=if(syntax.startsWith("plugin ")) W960ToolGroup.FIRMWARE_OTA else W960ToolGroup.DEVICE_INFO
+        } + (diagnosticAllowlist + liveQueries).sorted().map { syntax ->
+            val group=when { syntax.startsWith("plugin ") -> W960ToolGroup.FIRMWARE_OTA; syntax=="custom CheckSHTC3" -> W960ToolGroup.SENSOR_DIAGNOSTICS; else -> W960ToolGroup.DEVICE_INFO }
             W960Tool(group,DiscoveredCommand(syntax,effect=CommandEffect.READ,transport=DiscoveryTransport.USB_SERIAL),
                 W960Evidence(W960EvidenceTier.UNVERIFIED_RESEARCH,"Historical command candidate; current session not verified"),researchOnly=false)
         }
@@ -70,9 +71,37 @@ class W960ThermostatEngine {
      * after actual port/session binding is implemented. */
     fun prepareDiagnostic(target:W960Target,syntax:String):PreparedDiagnostic {
         require(target.state==W960TargetState.CONFIRMED_W960T_MG12_ZIGBEE)
-        require(syntax in diagnosticAllowlist)
+        require(syntax in diagnosticAllowlist || syntax in liveQueries)
         check(!SecurityPolicy.nativeAllowed("serial",listOf(syntax)))
         return PreparedDiagnostic(requireNotNull(target.binding),CommandPayloadPreview.fromAscii(syntax,CommandLineEnding.LF))
+    }
+    /** Live diagnostic result for transient UI display; serial numbers and raw RX
+     * must not be persisted in standard exports. No target promotion from USB VID/PID. */
+    data class LiveDiagnostic(val result: CommandCenterEngine.SerialCommandResult,
+        val telemetry: W960Telemetry)
+    private val liveCenter=CommandCenterEngine()
+    fun executeDiagnostic(manager: SerialConsoleManager,target: W960Target,syntax: String,
+        currentBinding: () -> CommandTargetBinding?,confirmationToken: String,
+        timeoutMillis: Long = 5000,cancelled: () -> Boolean = { false }): LiveDiagnostic {
+        require(syntax in liveQueries)
+        val binding=requireNotNull(target.binding)
+        require(binding.transport==DiscoveryTransport.USB_SERIAL)
+        // Permit an explicitly confirmed version query for a candidate, but never
+        // infer downstream identity or display thermostat telemetry from a bridge alone.
+        require(target.state==W960TargetState.CONFIRMED_W960T_MG12_ZIGBEE ||
+            (syntax=="custom CheckVersion" && target.state in setOf(W960TargetState.SERIAL_BRIDGE_ONLY,W960TargetState.DOWNSTREAM_CANDIDATE)))
+        check(!SecurityPolicy.nativeAllowed("serial",listOf(syntax)))
+        val preview=CommandPayloadPreview.fromAscii(syntax,CommandLineEnding.LF)
+        val command=DiscoveredCommand(syntax,effect=CommandEffect.READ,transport=DiscoveryTransport.USB_SERIAL)
+        val request=CommandExecutionRequest(binding,command,preview)
+        val result=liveCenter.executeSerial(manager,request,currentBinding,confirmationToken,
+            timeoutMillis=timeoutMillis,idleMillis=minOf(250L,timeoutMillis),cancelled=cancelled)
+        val valid=result.response.state==CommandResponseState.COMPLETED && result.txSucceeded &&
+            result.receivedByteCount>0 && currentBinding()==binding && !cancelled() &&
+            syntax=="custom CheckSHTC3"
+        val telemetry=if(valid) parseTelemetry(target,result.rxBytes(),true,result.response.endedAtUtc)
+            else W960Telemetry(target)
+        return LiveDiagnostic(result,telemetry)
     }
     /** Called only from an explicit user confirmation action, after a future
      * serial adapter establishes actual port identity. No token issued here
