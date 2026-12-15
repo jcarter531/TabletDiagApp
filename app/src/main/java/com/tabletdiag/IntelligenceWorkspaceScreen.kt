@@ -30,7 +30,8 @@ fun IntelligenceWorkspaceScreen(
         DynamicDeviceControlInterface.Selection) -> SerialConsoleManager.IntelligenceObservation?)? = null,
     guardedLearning: (suspend (StudioBox25Coordinator.LiveBinding) ->
         SerialConsoleManager.IntelligenceObservation?)? = null,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    bleAddress: String? = null
 ) {
     val scope = rememberCoroutineScope()
     var binding by remember(transport) { mutableStateOf<StudioBox25Coordinator.LiveBinding?>(null) }
@@ -48,7 +49,14 @@ fun IntelligenceWorkspaceScreen(
     var pendingBinding by remember { mutableStateOf<StudioBox25Coordinator.LiveBinding?>(null) }
     var pendingRecord by remember { mutableStateOf<DeviceIntelligenceRecord?>(null) }
     var showSaved by remember { mutableStateOf(false) }
-    val latestLearning by rememberUpdatedState(guardedLearning)
+    var query by remember { mutableStateOf("help") }
+    var ending by remember { mutableStateOf(CommandLineEnding.CRLF) }
+    val authorized = transport.state().authorization == StudioBox25Coordinator.Authorization.EXTERNAL_GATE_ARMED
+    val learningReady = authorized && when (binding?.transport) {
+        StudioBox25Coordinator.Transport.USB_SERIAL -> device != null
+        StudioBox25Coordinator.Transport.BLE -> bleAddress != null
+        else -> false
+    }
 
     LaunchedEffect(coordinator, transport, device, refreshKey, refresh) {
         while (true) {
@@ -100,7 +108,8 @@ fun IntelligenceWorkspaceScreen(
     }
 
     fun execute(selection: DynamicDeviceControlInterface.Selection?, learning: Boolean,
-        expected: StudioBox25Coordinator.LiveBinding?, approvedRecord: DeviceIntelligenceRecord?) {
+        expected: StudioBox25Coordinator.LiveBinding?, approvedRecord: DeviceIntelligenceRecord?,
+        approvedQuery: String, approvedEnding: CommandLineEnding) {
         if (expected == null || binding !== expected) return
         if (busy || !transport.currentBinding(expected)) return
         busy = true
@@ -110,7 +119,28 @@ fun IntelligenceWorkspaceScreen(
             try {
                 check(transport.currentBinding(expected))
                 val observation = if (learning) {
-                    checkNotNull(latestLearning)(expected)
+                    val job = coroutineContext[kotlinx.coroutines.Job]
+                    withContext(Dispatchers.IO) {
+                        check(transport.currentBinding(expected))
+                        val protocol = when (expected.transport) {
+                            StudioBox25Coordinator.Transport.USB_SERIAL -> DiscoveryTransport.USB_SERIAL
+                            StudioBox25Coordinator.Transport.BLE -> DiscoveryTransport.BLE_UART
+                            else -> error("Unsupported learning transport")
+                        }
+                        val identity = if (protocol == DiscoveryTransport.USB_SERIAL) {
+                            val d = checkNotNull(device)
+                            check(hardware.usb.hasPermission(d))
+                            WriteGate.identity(d)
+                        } else BluetoothAuthorization.identity(checkNotNull(bleAddress))
+                        val target = CommandTargetBinding(expected.scope.identity.folderName,
+                            identity, expected.scope.sessionId, protocol)
+                        val payload = CommandPayloadPreview.fromAscii(approvedQuery,approvedEnding).bytes()
+                        val token = Confirmation.issue(identity,PayloadAction.serial(payload))
+                        val result = coordinator.learnCommands(target,approvedQuery,approvedEnding,token,
+                            cancelled = { job?.isActive == false || !transport.currentBinding(expected) })
+                        check(result.outcome == StudioBox26Coordinator.HardwareVerificationResult.VERIFIED)
+                        result.observation
+                    }
                 } else {
                     val selected = checkNotNull(selection)
                     val current = coordinator.refresh()
@@ -164,6 +194,16 @@ fun IntelligenceWorkspaceScreen(
                 Text("Framing: " + (profile?.framing?.confidence?.name ?: "Unknown"))
                 Text("Saved profile: " + if (snapshot != null) "Restored; revalidation required" else "None")
                 Text("Descriptor matches do not establish command compatibility or authorization.")
+                profile?.let { p ->
+                    Text("Adapter: " + (p.adapter?.model ?: "Unknown"))
+                    Text("Device: " + (p.downstream?.model ?: p.directDevice?.model ?: "Unknown"))
+                    p.gattServices.forEach { service ->
+                        Text("GATT service: " + service.uuid)
+                        service.characteristics.forEach { characteristic ->
+                            Text("Characteristic: " + characteristic.uuid + " · properties " + characteristic.properties)
+                        }
+                    }
+                }
                 profile?.limitations?.forEach { Text(it, style = MaterialTheme.typography.bodySmall) }
             }
         }
@@ -174,9 +214,20 @@ fun IntelligenceWorkspaceScreen(
             refresh++
             notice = "Reviewing observed transport and framing evidence; no automatic probes"
         }) { Text("Analyze Protocol") }
-        OutlinedButton(enabled = binding != null && guardedLearning != null && !busy,
+        Text("Read-only usage query (choose a query supported by your device)")
+        Row {
+            listOf("help","?","custom ?").forEach { q ->
+                TextButton(enabled = !busy && !pendingLearning,onClick = { query = q }) {
+                    Text(if (query == q) "✓ " + q else q)
+                }
+            }
+        }
+        TextButton(enabled = !busy && !pendingLearning,onClick = {
+            ending = CommandLineEnding.values()[(ending.ordinal + 1) % CommandLineEnding.values().size]
+        }) { Text("Line ending: " + ending.name) }
+        OutlinedButton(enabled = learningReady && !busy,
             onClick = { pendingBinding = binding; pendingRecord = snapshot?.record; pendingLearning = true }) { Text("Learn Commands") }
-        if (guardedLearning == null) Text("Learning requires a supported, individually confirmed usage-query backend.")
+        if (!learningReady) Text("Connect and authorize a supported serial target before learning. BLE requires the host to supply its connected address.")
         OutlinedButton(onClick = { showSaved = !showSaved; refresh++ }) { Text("Saved Intelligence") }
         if (showSaved) {
             Text(snapshot?.let { "Saved operations: " + it.record.operations.size } ?: "No saved intelligence for this attachment")
@@ -186,6 +237,7 @@ fun IntelligenceWorkspaceScreen(
         }
         learned.forEach {
             Text("Unverified candidate · " + it.definition.syntax, style = MaterialTheme.typography.bodySmall)
+            Text(it.definition.easyEnglish, style = MaterialTheme.typography.bodySmall)
         }
         Text(notice)
         DynamicDeviceControlInterface.Render(coordinator, snapshot, ids, response, busy,
@@ -201,7 +253,7 @@ fun IntelligenceWorkspaceScreen(
         AlertDialog(
             onDismissRequest = { pending = null; pendingLearning = false },
             title = { Text(if (learning) "Request command learning?" else "Request device operation?") },
-            text = { Text(if (learning) "Request a supported usage query through the guarded learning backend."
+            text = { Text(if (learning) "Send one usage query: " + query + " (" + ending.name + "). Existing target authorization is required. Listed commands will remain unverified."
                 else "Target: " + (expected?.scope?.identity?.folderName ?: "Unavailable") +
                     "\nOperation: " + (spec?.label ?: "Unavailable") +
                     (spec?.choices?.firstOrNull { it.id == selection?.choiceId }?.let { "\nSelection: " + it.label } ?: "") +
@@ -212,7 +264,7 @@ fun IntelligenceWorkspaceScreen(
                 pendingLearning = false
                 pendingBinding = null
                 pendingRecord = null
-                execute(selection, learning, expected, approvedRecord)
+                execute(selection, learning, expected, approvedRecord, query, ending)
             }) { Text("Confirm once") } }
         )
     }
