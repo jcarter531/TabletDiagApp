@@ -310,14 +310,22 @@ class PersistentToolOutput(context:android.content.Context) {
   Text(result,fontFamily=FontFamily.Monospace)
  }}
  if(confirm && valid && n!=null) AlertDialog(onDismissRequest={confirm=false},title={Text("Confirm USB bulk transfer")},text={Text("Target: "+WriteGate.identity(d)+"\nInterface: "+index+" Endpoint: "+endpoint+"\nBytes: "+n+" "+if(inbound) "IN" else "OUT\n"+clean)},dismissButton={TextButton(onClick={confirm=false}){Text("Cancel")}},confirmButton={Button(onClick={
-  confirm=false;running=true
+  confirm=false;running=true;result=""
   val i=index;val e=endpoint;val h=clean;val size=n;val read=inbound
   scope.launch{try{val bytes=withContext(Dispatchers.IO){
    val payload=if(read) byteArrayOf() else ByteArray(size){h.substring(it*2,it*2+2).toInt(16).toByte()}
    WriteGate.checkDevice(context,d)
    val token=Confirmation.issue(WriteGate.identity(d),PayloadAction.bulk(i,e,read,size,payload))
    UsbBulkTransport.performAuthorizedBulkTransfer(context,d,i,e,read,size,h,token)
-  };result=bytes.joinToString(" "){"%02X".format(it)};status("Bulk transfer completed: "+bytes.size+" bytes")}catch(e:Exception){status(e.message ?: "Bulk transfer failed")}finally{running=false}}
+  };val iface=d.getInterface(i)
+   val sensitive=iface.interfaceClass==255 && iface.interfaceSubclass==66 && iface.interfaceProtocol==1
+   val counts="TX "+(if(read) 0 else bytes.size)+" / RX "+(if(read) bytes.size else 0)+" bytes"
+   result=counts+when {
+    sensitive -> "\nRaw ADB payload display suppressed (may contain authentication material)."
+    !read -> "\nOutbound transfer; no response read."
+    else -> "\nASCII: "+bytes.joinToString(""){val v=it.toInt() and 255;if(v in 32..126) v.toChar().toString() else "."}+
+      "\nHEX: "+bytes.joinToString(" "){"%02X".format(it.toInt() and 255)}
+   };status("Bulk transfer completed: "+counts)}catch(e:Exception){result="Transfer failed; exact partial counts unavailable";status(e.message ?: "Bulk transfer failed")}finally{running=false}}
  }){Text("Transfer")}})
 }
 @Composable private fun ActiveAdbPanel(d:android.hardware.usb.UsbDevice,armed:Boolean,busy:Boolean,status:(String)->Unit,log:(String)->Unit){
@@ -327,12 +335,12 @@ class PersistentToolOutput(context:android.content.Context) {
  var confirm by remember(d.deviceName){mutableStateOf(false)}
  val supported=(0 until d.interfaceCount).any{d.getInterface(it).let{f->f.interfaceClass==255 && f.interfaceSubclass==66 && f.interfaceProtocol==1}}
  val active=!SecurityPolicy.adbAllowed(command)
- fun execute(cmd:String){running=true;scope.launch{try{withContext(Dispatchers.IO){
+ fun execute(cmd:String){running=true;scope.launch{try{val measured=withContext(Dispatchers.IO){
   val token=if(!SecurityPolicy.adbAllowed(cmd)){WriteGate.checkDevice(context,d);Confirmation.issue(WriteGate.identity(d),"adb:shell:"+cmd)}else null
   val usb=context.getSystemService(android.hardware.usb.UsbManager::class.java)
   val connection=usb.openDevice(d) ?: error("Cannot open ADB device")
-  try{UsbBulkTransport(context,connection,d,1).use{it.adbShell(cmd,token,log)}}finally{connection.close()}
- };status("ADB shell completed")}catch(e:Exception){status(e.message ?: "ADB shell failed")}finally{running=false}}}
+  try{UsbBulkTransport(context,connection,d,1).use{it.adbShell(cmd,token,log);it.transferSnapshot()}}finally{connection.close()}
+ };status("ADB shell completed: TX "+measured.transmittedByteCount+" / RX "+measured.receivedByteCount+" bytes")}catch(e:Exception){status(e.message ?: "ADB shell failed")}finally{running=false}}}
  OutlinedCard(Modifier.fillMaxWidth()){Column(Modifier.padding(12.dp)){
   Text("Active ADB Shell")
   OutlinedTextField(command,{command=it.take(1024)},label={Text("ADB shell command")},enabled=!running)
@@ -456,7 +464,7 @@ private fun UniversalCommandCenterWorkspace(hw:UsbHardwareManager,device:android
     var selected by remember(target,revision) { mutableStateOf<DiscoveredCommand?>(null) }
     var values by remember(selected,target,revision) { mutableStateOf<List<String>>(selected?.parameters?.map { "" }.orEmpty()) }
     var ending by remember(selected) { mutableStateOf(CommandLineEnding.NONE) }
-    var response by remember(target,revision) { mutableStateOf<CommandDeviceResponse?>(null) }
+    var response by remember(target,revision) { mutableStateOf<CommandCenterEngine.NativeCommandResult?>(null) }
     var status by remember(target,revision) { mutableStateOf("No device response received") }
     var busy by remember { mutableStateOf(false) }
     val scope=rememberCoroutineScope()
@@ -522,9 +530,9 @@ private fun UniversalCommandCenterWorkspace(hw:UsbHardwareManager,device:android
                         val transport=if(protocol==1) StudioBox25Coordinator.Transport.ADB else StudioBox25Coordinator.Transport.FASTBOOT
                         val attached=coordinator.activeBinding()?.takeIf{it.transport==transport && coordinator.currentBinding(it)} ?: coordinator.attachNative(d,hw.identify(d),hw,transport)
                         val binding=CommandTargetBinding(attached.scope.identity.folderName,WriteGate.identity(d),attached.scope.sessionId,command.transport)
-                        engine.executeActiveNative(coordinator,attached,context,hw,d,CommandExecutionRequest(binding,command,payload),cancelled={cancellation.get()}).response
+                        engine.executeActiveNative(coordinator,attached,context,hw,d,CommandExecutionRequest(binding,command,payload),cancelled={cancellation.get()})
                     }
-                    if(!cancellation.get() && coordinator.activeBinding()?.scope?.sessionId==result.target.connectionSession) { response=result;status=result.sanitizedSummary }
+                    if(!cancellation.get() && coordinator.activeBinding()?.scope?.sessionId==result.response.target.connectionSession) { response=result;status=result.response.sanitizedSummary }
                 } catch(e:kotlinx.coroutines.CancellationException) { cancellation.set(true);throw e }
                 catch(e:Exception) { status="Execution failed: "+e.javaClass.simpleName }
                 finally { busy=false }
@@ -535,11 +543,19 @@ private fun UniversalCommandCenterWorkspace(hw:UsbHardwareManager,device:android
     OutlinedCard(Modifier.fillMaxWidth()) { Column(Modifier.padding(12.dp)) {
         Text("Device Response",style=MaterialTheme.typography.titleMedium)
         Text(status)
-        response?.let { result ->
+        response?.takeIf { coordinator.activeBinding()?.scope?.sessionId==it.response.target.connectionSession }?.let { measured ->
+            val result=measured.response
             Text("Transport result: "+result.state.name)
             Text("Started: "+result.startedAtUtc)
             Text("Ended: "+result.endedAtUtc)
-            Text("Raw bulk TX/RX counts and response text unavailable; existing transport journal is separate.")
+            Text("Wire TX: "+(measured.exactTransmittedByteCount?.let{"$it bytes"} ?: "Unavailable"))
+            Text("Wire RX: "+(measured.exactReceivedByteCount?.let{"$it bytes"} ?: "Unavailable"))
+            if(measured.ascii!=null || measured.hex!=null) Text("Captured response: "+result.receivedByteCount+" bytes"+(if(measured.responseTruncated) " (truncated)" else ""))
+            if(measured.authenticationBytesExcluded) Text("ADB authentication payloads excluded from response capture.")
+            Text("Response ASCII")
+            Text(measured.ascii ?: "Unavailable",fontFamily=FontFamily.Monospace)
+            Text("Response HEX")
+            Text(measured.hex ?: "Unavailable",fontFamily=FontFamily.Monospace)
         }
     } }
 }
