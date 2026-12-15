@@ -14,6 +14,10 @@ internal interface GuardedTransportSession : AutoCloseable {
     val protocol: DiscoveryTransport
 
     fun activeDeviceIdentity(): DeviceIdentity?
+
+    /** Live passive intelligence only; null when unavailable or disconnected.
+     * Default fails closed until the platform owner supplies its live profile. */
+    fun activeIntelligenceProfile(): HardwareIntelligenceProfile? = null
     fun isSessionActive(): Boolean
     fun activePortFraming(): SerialBleConnectionEngine.Framing?
     fun candidateFraming(): SerialFramingCandidate?
