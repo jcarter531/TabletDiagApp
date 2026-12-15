@@ -51,7 +51,8 @@ fun IntelligenceWorkspaceScreen(
     var showSaved by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("help") }
     var ending by remember { mutableStateOf(CommandLineEnding.CRLF) }
-    val authorized = transport.state().authorization == StudioBox25Coordinator.Authorization.EXTERNAL_GATE_ARMED
+    var authorized by remember(transport) { mutableStateOf(false) }
+    var verificationNotice by remember { mutableStateOf<String?>(null) }
     val learningReady = authorized && when (binding?.transport) {
         StudioBox25Coordinator.Transport.USB_SERIAL -> device != null
         StudioBox25Coordinator.Transport.BLE -> bleAddress != null
@@ -62,7 +63,9 @@ fun IntelligenceWorkspaceScreen(
         while (true) {
             val current = transport.activeBinding()
             capability = transport.state().capability.name
+            authorized = transport.state().authorization == StudioBox25Coordinator.Authorization.EXTERNAL_GATE_ARMED
             if (binding !== current) {
+                verificationNotice = null
                 binding = current
                 snapshot = null
                 profile = null
@@ -114,10 +117,12 @@ fun IntelligenceWorkspaceScreen(
         if (busy || !transport.currentBinding(expected)) return
         busy = true
         response = null
-        learned = emptyList()
+        if (learning) learned = emptyList()
+        verificationNotice = null
         scope.launch {
             try {
                 check(transport.currentBinding(expected))
+                val runtimeVerification = learning && approvedQuery in setOf("Custom CheckVersion","Custom readSN","Custom usbConfigGet")
                 val observation = if (learning) {
                     val job = coroutineContext[kotlinx.coroutines.Job]
                     withContext(Dispatchers.IO) {
@@ -136,6 +141,12 @@ fun IntelligenceWorkspaceScreen(
                             identity, expected.scope.sessionId, protocol)
                         val payload = CommandPayloadPreview.fromAscii(approvedQuery,approvedEnding).bytes()
                         val token = Confirmation.issue(identity,PayloadAction.serial(payload))
+                        if (runtimeVerification) {
+                            val outcome = coordinator.verifyRuntimeCommand(target,approvedQuery,approvedEnding,token,
+                                cancelled = { job?.isActive == false || !transport.currentBinding(expected) })
+                            check(outcome == StudioBox26Coordinator.HardwareVerificationResult.VERIFIED)
+                            return@withContext null
+                        }
                         val result = coordinator.learnCommands(target,approvedQuery,approvedEnding,token,
                             cancelled = { job?.isActive == false || !transport.currentBinding(expected) })
                         check(result.outcome == StudioBox26Coordinator.HardwareVerificationResult.VERIFIED)
@@ -169,8 +180,10 @@ fun IntelligenceWorkspaceScreen(
                 }
                 if (transport.currentBinding(expected)) {
                     response = observation?.decoded
-                    learned = observation?.learned.orEmpty()
-                    notice = if (observation == null) "No decoded response returned"
+                    if (learning && !runtimeVerification) learned = observation?.learned.orEmpty()
+                    if (runtimeVerification) verificationNotice = if (approvedQuery == "Custom CheckVersion")
+                        "Version response validated. Next verify serial identity." else "Response validated; refreshing verified controls."
+                    notice = if (runtimeVerification) verificationNotice.orEmpty() else if (observation == null) "No decoded response returned"
                         else "Observed response received through guarded transport"
                     refresh++
                 }
@@ -192,7 +205,11 @@ fun IntelligenceWorkspaceScreen(
                 Text("Live transport: " + (binding?.transport?.name ?: "None"))
                 Text("Protocol candidates: " + (profile?.transportCandidates?.joinToString() ?: "Unknown"))
                 Text("Framing: " + (profile?.framing?.confidence?.name ?: "Unknown"))
-                Text("Saved profile: " + if (snapshot != null) "Restored; revalidation required" else "None")
+                Text("Saved profile: " + if (ids.isNotEmpty()) "Current-session operations verified" else if (snapshot != null) "Restored; revalidation required" else "None")
+                snapshot?.record?.runtimeIdentity?.let { identity ->
+                    Text("Target: " + identity.targetModel + " · firmware " + identity.firmwareVersion)
+                    Text(if (identity.sessionId == binding?.scope?.sessionId && ids.isNotEmpty()) "Current-session identity" else "Historical identity; revalidation required")
+                }
                 Text("Descriptor matches do not establish command compatibility or authorization.")
                 profile?.let { p ->
                     Text("Adapter: " + (p.adapter?.model ?: "Unknown"))
@@ -225,8 +242,15 @@ fun IntelligenceWorkspaceScreen(
         TextButton(enabled = !busy && !pendingLearning,onClick = {
             ending = CommandLineEnding.values()[(ending.ordinal + 1) % CommandLineEnding.values().size]
         }) { Text("Line ending: " + ending.name) }
-        OutlinedButton(enabled = learningReady && !busy,
+        OutlinedButton(enabled = learningReady && !busy && query in setOf("help","?","custom ?"),
             onClick = { pendingBinding = binding; pendingRecord = snapshot?.record; pendingLearning = true }) { Text("Learn Commands") }
+        Text("W960T documented read-only verification (select only for a known W960T target)")
+        listOf("Custom CheckVersion" to "1. Verify firmware version",
+            "Custom readSN" to "2. Verify serial identity",
+            "Custom usbConfigGet" to "3. Verify USB configuration").forEach { (command,label) ->
+            OutlinedButton(enabled = learningReady && !busy && !pendingLearning && pending == null,
+                onClick = { query = command; pendingBinding = binding; pendingRecord = snapshot?.record; pendingLearning = true }) { Text(label) }
+        }
         if (!learningReady) Text("Connect and authorize a supported serial target before learning. BLE requires the host to supply its connected address.")
         OutlinedButton(onClick = { showSaved = !showSaved; refresh++ }) { Text("Saved Intelligence") }
         if (showSaved) {
@@ -252,8 +276,8 @@ fun IntelligenceWorkspaceScreen(
         val spec = approvedRecord?.operations?.firstOrNull { it.control.operationId == selection?.operationId }?.control
         AlertDialog(
             onDismissRequest = { pending = null; pendingLearning = false },
-            title = { Text(if (learning) "Request command learning?" else "Request device operation?") },
-            text = { Text(if (learning) "Send one usage query: " + query + " (" + ending.name + "). Existing target authorization is required. Listed commands will remain unverified."
+            title = { Text(if (learning && query.startsWith("Custom ")) "Verify documented read-only command?" else if (learning) "Request command learning?" else "Request device operation?") },
+            text = { Text(if (learning) "Send exactly one command: " + query + " (" + ending.name + "). Existing target authorization is required. Only structurally validated documented responses can support verification; usage listings remain unverified."
                 else "Target: " + (expected?.scope?.identity?.folderName ?: "Unavailable") +
                     "\nOperation: " + (spec?.label ?: "Unavailable") +
                     (spec?.choices?.firstOrNull { it.id == selection?.choiceId }?.let { "\nSelection: " + it.label } ?: "") +
