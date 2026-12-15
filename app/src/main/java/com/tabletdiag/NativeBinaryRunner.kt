@@ -37,7 +37,7 @@ class NativeBinaryRunner(private val context: Context) {
   journal.operation("Native command attempt tool=$safeTool root=$root kind="+if(args==listOf("version")) "version" else "targeted")
   try {
    require(SecurityPolicy.nativeAllowed(tool,args)){"Native command blocked by read-only policy"}; check(available(tool));val dir=context.applicationInfo.nativeLibraryDir;val tmp=context.cacheDir.absolutePath;val argv=listOf(File(dir,"lib$tool.so").absolutePath)+args
-   val cmd=if(root){check(RootHardwareManager().detect());listOf("su","-c","export LD_LIBRARY_PATH=${quote(dir)} TMPDIR=${quote(tmp)}; exec "+argv.joinToString(" "){quote(it)})}else argv
+   val cmd=if(root){check(RootHardwareManager(context.applicationContext).detect());listOf("su","-c","export LD_LIBRARY_PATH=${quote(dir)} TMPDIR=${quote(tmp)}; exec "+argv.joinToString(" "){quote(it)})}else argv
    val builder=ProcessBuilder(cmd).redirectErrorStream(true);builder.environment()["LD_LIBRARY_PATH"]=dir;builder.environment()["TMPDIR"]=tmp
    val p=builder.start()
    journal.operation("Native process started; stdout/stderr merged")
