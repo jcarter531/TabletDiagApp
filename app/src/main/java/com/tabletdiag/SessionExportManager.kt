@@ -25,7 +25,7 @@ class SessionExportManager(private val history:SessionHistoryEngine) {
         val staged=linkedMapOf<String,ByteArray>()
         var total=0L
         fun add(ref:HistorySessionRef,kind:HistoryExportKind,name:String,text:String) {
-            val path=ref.deviceFolder+"/"+ref.sessionId+"/"+name
+            val path="Device_"+sha(ref.deviceFolder.toByteArray(Charsets.UTF_8))+"/"+ref.sessionId+"/"+name
             val bytes=text.toByteArray(Charsets.UTF_8)
             require(bytes.size.toLong()<=options.maxBundleBytes-total)
             require(entries.size<2000 && path !in staged)
@@ -41,6 +41,7 @@ class SessionExportManager(private val history:SessionHistoryEngine) {
             if(options.logKinds.isNotEmpty()) {
                 require(budget>0)
                 history.sanitizedLogs(ref,options.logKinds,budget).forEach { (name,text) ->
+                    require(name in setOf("Complete_Session.txt","Operations.txt","Errors.txt"))
                     add(ref,HistoryExportKind.SANITIZED_LOG,name,text)
                 }
             }
@@ -66,7 +67,7 @@ class SessionExportManager(private val history:SessionHistoryEngine) {
         }
         val preview=HistoryExportPreview(UUID.randomUUID(),Instant.now(),options,entries.toList(),
             listOf("Raw TX/RX bytes","Firmware and memory binaries","Free-form payloads and profile labels","Unstructured diagnostic files"),
-            listOf("Device folder and session identifiers remain visible","Dump verification is recorded status, not a fresh binary check"),
+            listOf("Hashed device folder aliases and session identifiers remain visible","Dump verification is recorded status, not a fresh binary check"),
             if(entries.isEmpty()) HistoryPreviewState.BLOCKED else HistoryPreviewState.READY)
         val buffer=ByteArrayOutputStream()
         val bounded=object:OutputStream() {
