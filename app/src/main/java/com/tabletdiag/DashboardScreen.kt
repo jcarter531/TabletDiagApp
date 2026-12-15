@@ -86,7 +86,7 @@ import kotlinx.coroutines.withContext
  Row(Modifier.fillMaxWidth().padding(12.dp),horizontalArrangement=Arrangement.SpaceBetween) { Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){OutlinedButton(enabled=back.isNotEmpty(),onClick={goBack()}){Text("‹ Back")};OutlinedButton(enabled=forward.isNotEmpty(),onClick={goForward()}){Text("Forward ›")};OutlinedButton(onClick={navigate("Dashboard")}){Text("Home")}}; Surface(color=MaterialTheme.colorScheme.secondaryContainer,shape=MaterialTheme.shapes.small){Text(when(rooted){true->"ROOTED";false->"UNROOTED (USB HOST)";null->"CHECKING ROOT"},Modifier.padding(8.dp))} }
  Row(Modifier.fillMaxWidth().padding(horizontal=12.dp).border(1.dp,MaterialTheme.colorScheme.outline,MaterialTheme.shapes.small).padding(10.dp),horizontalArrangement=Arrangement.SpaceBetween){Text(if(armed) "USER-ARMED WRITE MODE • ACTIVE" else "USER-ARMED WRITE MODE • LOCKED",color=MaterialTheme.colorScheme.primary);Text(device?.let{ "%04X:%04X".format(it.vendorId,it.productId)} ?: "No target selected");OutlinedButton(enabled=device!=null,onClick={if(armed){WriteGate.disarm();armed=false}else armDialog=true}){Text(if(armed) "Disarm" else "Arm target")}}
  Row(Modifier.weight(1f).fillMaxWidth().background(MaterialTheme.colorScheme.background).padding(12.dp),horizontalArrangement=Arrangement.spacedBy(12.dp)) {
- Column(Modifier.width(184.dp).border(1.dp,MaterialTheme.colorScheme.outline,MaterialTheme.shapes.medium).padding(10.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(8.dp)){StudioBoxEmblem(Modifier.fillMaxWidth().height(112.dp)); Text("StudioBox 2.3 Beta",color=MaterialTheme.colorScheme.primary,style=MaterialTheme.typography.titleLarge); listOf("Dashboard","USB","BLE","Files","Tools","Root","Export","Reports","Workspace","Settings").forEach { name -> FilledTonalButton(onClick={navigate(name)}, modifier=Modifier.fillMaxWidth().heightIn(min=48.dp), colors=ButtonDefaults.filledTonalButtonColors(containerColor=if(page==name) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant)){Text(name)} };  OutlinedButton(onClick={task{serial.close()};setStatus("Disconnected")}){Text("Close")} }
+ Column(Modifier.width(184.dp).border(1.dp,MaterialTheme.colorScheme.outline,MaterialTheme.shapes.medium).padding(10.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(8.dp)){StudioBoxEmblem(Modifier.fillMaxWidth().height(112.dp)); Text("StudioBox 2.3 Beta",color=MaterialTheme.colorScheme.primary,style=MaterialTheme.typography.titleLarge); listOf("Dashboard","USB","BLE","Files","Tools","Root","Export","Reports","Workspace","Discovery","Settings").forEach { name -> FilledTonalButton(onClick={navigate(name)}, modifier=Modifier.fillMaxWidth().heightIn(min=48.dp), colors=ButtonDefaults.filledTonalButtonColors(containerColor=if(page==name) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant)){Text(name)} };  OutlinedButton(onClick={task{serial.close()};setStatus("Disconnected")}){Text("Close")} }
  Column(Modifier.weight(1f).fillMaxHeight().verticalScroll(scrolls.getOrPut(page){ScrollState(0)}),verticalArrangement=Arrangement.spacedBy(8.dp)) { Text(if(page=="USB") (if(device==null) "Select a USB device" else deviceKind(device)) else status,color=MaterialTheme.colorScheme.primary); when(page){
   "Dashboard" -> {
     Text("Dashboard",style=MaterialTheme.typography.headlineLarge)
@@ -104,6 +104,7 @@ import kotlinx.coroutines.withContext
  if(fileWriteConfirm) AlertDialog(onDismissRequest={fileWriteConfirm=false},title={Text("Replace document contents?")},text={Text("Armed USB: "+device?.let{WriteGate.identity(it)}+"\nDestination: "+fileWriteUri+"\nExisting content will be replaced. Provider destination is independently selected.")},dismissButton={TextButton(onClick={fileWriteConfirm=false}){Text("Cancel")}},confirmButton={Button(onClick={fileWriteConfirm=false;val d=device;val uri=fileWriteUri;val bytes=fileWriteText.toByteArray();task{check(d!=null && uri!=null);val writer=DocumentWriter(context);val token=Confirmation.issue(WriteGate.identity(d),writer.action(uri,bytes));writer.replace(d,uri,bytes,token);setStatus("Document written")}}){Text("Replace")}})
  ; Button(onClick={fileTree.launch(null)}){Text("Choose accessible device folder")}; Text(fileLocation); fileEntries.forEach{entry->Text(entry)}}
   "Export","Reports" -> {Text("Diagnostic export");Button(onClick={export.launch("StudioBox-diagnostics.txt")}){Text("Save diagnostic report")};Text(log.takeLast(12000),fontFamily=FontFamily.Monospace)}
+  "Discovery" -> { CommandDiscoveryWorkspace(hw,device,revision,log) }
   "Workspace" -> {Text("Local workspace");Text(context.filesDir.absolutePath);Text("Available bytes: "+context.filesDir.usableSpace)}
   "Settings" -> {Text("Safety settings");Text(if(armed) "USB writes armed" else "Physical writes locked")
  OutlinedTextField(controlSpec,{controlSpec=it},label={Text("USB control: type request value index (hex)")})
@@ -214,4 +215,104 @@ class PersistentToolOutput(context:android.content.Context) {
   Button(enabled=supported && !busy && !running && (!active || armed) && command.matches(Regex("[A-Za-z0-9_./: =,-]+")),onClick={if(active) confirm=true else execute(command)}){Text(if(active) "Confirm shell command" else "Run shell")}
  }}
  if(confirm) AlertDialog(onDismissRequest={confirm=false},title={Text("Confirm ADB shell")},text={Text(WriteGate.identity(d)+"\n"+command)},dismissButton={TextButton(onClick={confirm=false}){Text("Cancel")}},confirmButton={Button(onClick={confirm=false;execute(command)}){Text("Execute")}})
+}
+
+
+/** Offline catalog and passive parsing only. Existing transport controls retain their guards. */
+@Composable
+private fun CommandDiscoveryWorkspace(hw:UsbHardwareManager,device:android.hardware.usb.UsbDevice?,revision:Int,serialLog:String) {
+    val context=LocalContext.current.applicationContext
+    val scope=rememberCoroutineScope()
+    val engine=remember { CommandDiscoveryEngine() }
+    val target= device?.let { WriteGate.identity(it) }
+    var packs by remember { mutableStateOf<List<CommandDiscoveryEngine.Pack>>(emptyList()) }
+    var selectedPack by remember(target) { mutableStateOf("") }
+    var filter by remember { mutableStateOf("") }
+    var detected by remember(target,revision) { mutableStateOf<List<DiscoveredCommand>>(emptyList()) }
+    var session by remember(target,revision) { mutableStateOf(java.util.UUID.randomUUID()) }
+    var started by remember(target,revision) { mutableStateOf(java.time.Instant.now()) }
+    var status by remember(target,revision) { mutableStateOf("Offline catalog; no automatic hardware commands.") }
+    var job by remember(target,revision) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    var busy by remember(target,revision) { mutableStateOf(false) }
+    DisposableEffect(target,revision) {
+        onDispose { job?.cancel() }
+    }
+    LaunchedEffect(engine) {
+        try { packs=withContext(Dispatchers.IO) { engine.load(context) } }
+        catch(e:kotlinx.coroutines.CancellationException) { throw e }
+        catch(e:Exception) { status="Catalog unavailable: "+e.javaClass.simpleName }
+    }
+    Text("Universal Command Discovery",style=MaterialTheme.typography.titleLarge,color=MaterialTheme.colorScheme.primary)
+    Text("Offline command packs and passive serial usage parsing. No command is transmitted from this workspace.")
+    Text("Target: "+(device?.let { "%04X:%04X".format(it.vendorId,it.productId) } ?: "None"))
+    Text(status)
+    packs.forEach { pack ->
+        OutlinedButton(enabled=!busy,onClick={selectedPack=pack.id}) {
+            Text((if(selectedPack==pack.id) "Selected: " else "")+pack.id+" ("+pack.commands.size+")")
+        }
+    }
+    OutlinedTextField(value=filter,onValueChange={filter=it.take(128)},label={Text("Search commands")},modifier=Modifier.fillMaxWidth())
+    Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+        Button(enabled=!busy && device!=null && serialLog.isNotBlank(),onClick={
+            val snapshot=serialLog.takeLast(16000)
+            val currentSession=java.util.UUID.randomUUID()
+            session=currentSession; started=java.time.Instant.now(); busy=true
+            job=scope.launch {
+                try {
+                    // The existing console buffer is not target-bound. Do not claim detected
+                    // evidence or persist it under the selected device until transport integration.
+                    val parsed=withContext(Dispatchers.Default) {
+                        engine.parseUsage(snapshot,currentSession,DiscoveryTransport.USB_SERIAL)
+                    }
+                    detected=parsed.map { it.copy(evidence=emptyList()) }
+                    status="Parsed "+detected.size+" unbound console candidates; not verified for this target."
+                } catch(e:kotlinx.coroutines.CancellationException) { throw e }
+                catch(e:Exception) { status="Parsing failed: "+e.javaClass.simpleName }
+                finally { busy=false }
+            }
+        }) { Text("Inspect console usage") }
+        OutlinedButton(enabled=busy,onClick={job?.cancel();status="Discovery cancelled"}) { Text("Cancel Discovery") }
+    }
+    val catalog=packs.firstOrNull { it.id==selectedPack }?.commands.orEmpty()
+    val visible=(catalog+detected).filter { it.syntax.contains(filter,true) || it.easyEnglish.contains(filter,true) }
+    visible.groupBy { it.groupPath.joinToString(" / ").ifBlank { "General" } }.forEach { (group,commands) ->
+        Text(group,style=MaterialTheme.typography.titleMedium)
+        commands.forEach { command ->
+            OutlinedCard(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(12.dp),verticalArrangement=Arrangement.spacedBy(4.dp)) {
+                    Text(command.syntax,fontFamily=FontFamily.Monospace)
+                    Text(engine.explain(command))
+                    Text("Effect: "+command.effect.name)
+                    Text("Evidence: "+command.evidence.joinToString { it.tier.name }.ifBlank { "Unbound candidate" },
+                        color=MaterialTheme.colorScheme.primary)
+                    command.parameters.forEach { p ->
+                        Text(p.name+" : "+p.type.name+" "+p.originalSignature)
+                        Text(p.easyEnglish)
+                    }
+                    if(command.effect!=CommandEffect.READ) Text("Execution unavailable here. Existing programming controls require authorization.")
+                }
+            }
+        }
+    }
+    Button(enabled=!busy && device!=null && catalog.isNotEmpty(),onClick={
+        val d=device ?: return@Button
+        val pack=selectedPack
+        val entries=catalog.toList()
+        busy=true
+        job=scope.launch {
+            try {
+                val file=withContext(Dispatchers.IO) {
+                    check(hw.devices().any { WriteGate.identity(it)==WriteGate.identity(d) })
+                    val identity=hw.identify(d)
+                    val profile=DiscoveredCommandProfile(identity.folderName,session,DiscoveryTransport.OFFLINE,started,
+                        ungroupedCommands=entries.map { it.copy(groupPath=emptyList()) },protocolPackIds=listOf(pack))
+                    engine.save(context.noBackupFilesDir,identity,profile)
+                }
+                status="Offline catalog saved: "+file.name
+            } catch(e:kotlinx.coroutines.CancellationException) { throw e }
+            catch(e:Exception) { status="Save failed: "+e.javaClass.simpleName }
+            finally { busy=false }
+        }
+    }) { Text("Save offline catalog for target") }
+    Text("Live discovery is unavailable until a bounded, authorized transport adapter is connected.")
 }
