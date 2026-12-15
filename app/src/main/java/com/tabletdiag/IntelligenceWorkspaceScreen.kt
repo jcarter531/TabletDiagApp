@@ -15,7 +15,8 @@ import kotlinx.coroutines.CancellationException
 /**
  * The dashboard owns both coordinators and the live transport. This workspace
  * never arms a target, opens another connection or promotes learned syntax.
- * The host supplies current-session executable IDs and a guarded dispatcher.
+ * Dynamic operations resolve exclusively through the coordinator registry.
+ * Legacy host arguments remain source-compatible; learning needs a guarded usage-query backend.
  */
 @Composable
 fun IntelligenceWorkspaceScreen(
@@ -44,9 +45,9 @@ fun IntelligenceWorkspaceScreen(
     var refresh by remember { mutableIntStateOf(0) }
     var pending by remember { mutableStateOf<DynamicDeviceControlInterface.Selection?>(null) }
     var pendingLearning by remember { mutableStateOf(false) }
+    var pendingBinding by remember { mutableStateOf<StudioBox25Coordinator.LiveBinding?>(null) }
+    var pendingRecord by remember { mutableStateOf<DeviceIntelligenceRecord?>(null) }
     var showSaved by remember { mutableStateOf(false) }
-    val latestIds by rememberUpdatedState(executableIds)
-    val latestRequest by rememberUpdatedState(guardedRequest)
     val latestLearning by rememberUpdatedState(guardedLearning)
 
     LaunchedEffect(coordinator, transport, device, refreshKey, refresh) {
@@ -61,6 +62,8 @@ fun IntelligenceWorkspaceScreen(
                 learned = emptyList()
                 pending = null
                 pendingLearning = false
+                pendingBinding = null
+                pendingRecord = null
                 ids = emptySet()
             }
             val restored = withContext(Dispatchers.IO) {
@@ -84,8 +87,9 @@ fun IntelligenceWorkspaceScreen(
                         }?.let { coordinator.inspectUsb(hardware, it) }
                     }.getOrNull()
                 }
-                ids = if (latestRequest != null && transport.currentBinding(current))
-                    runCatching { latestIds(current) }.getOrDefault(emptySet()) else emptySet()
+                ids = if (transport.currentBinding(current)) withContext(Dispatchers.IO) {
+                    coordinator.executableOperationIds()
+                } else emptySet()
             } else {
                 snapshot = null
                 profile = null
@@ -95,10 +99,13 @@ fun IntelligenceWorkspaceScreen(
         }
     }
 
-    fun execute(selection: DynamicDeviceControlInterface.Selection?, learning: Boolean) {
-        val expected = binding ?: return
+    fun execute(selection: DynamicDeviceControlInterface.Selection?, learning: Boolean,
+        expected: StudioBox25Coordinator.LiveBinding?, approvedRecord: DeviceIntelligenceRecord?) {
+        if (expected == null || binding !== expected) return
         if (busy || !transport.currentBinding(expected)) return
         busy = true
+        response = null
+        learned = emptyList()
         scope.launch {
             try {
                 check(transport.currentBinding(expected))
@@ -107,20 +114,34 @@ fun IntelligenceWorkspaceScreen(
                 } else {
                     val selected = checkNotNull(selection)
                     val current = coordinator.refresh()
-                    val control = DynamicDeviceControlInterface.controls(current?.record, latestIds(expected))
+                    check(current?.record == approvedRecord)
+                    val control = DynamicDeviceControlInterface.controls(current?.record, coordinator.executableOperationIds())
                         .firstOrNull { it.available && it.operation.control.operationId == selected.operationId }
                     checkNotNull(control) { "Operation requires current-session evidence" }
                     val spec = control.operation.control
                     check(if (spec.kind == IntelligenceControlKind.BUTTON) selected.choiceId == null
                         else spec.choices.any { it.id == selected.choiceId })
                     check(transport.currentBinding(expected))
-                    checkNotNull(latestRequest)(expected, selected)
+                    val job = coroutineContext[kotlinx.coroutines.Job]
+                    withContext(Dispatchers.IO) {
+                        check(transport.currentBinding(expected))
+                        check(coordinator.refresh()?.record == approvedRecord)
+                        val token = coordinator.prepareOperationConfirmation(selected.operationId, selected.choiceId)
+                        check(transport.currentBinding(expected))
+                        var captured: SerialConsoleManager.IntelligenceObservation? = null
+                        val result = coordinator.requestOperationExecution(
+                            selected.operationId, selected.choiceId, token,
+                            cancelled = { job?.isActive == false || !transport.currentBinding(expected) }
+                        ) { captured = it }
+                        check(result.txSucceeded && !result.deliveryUncertain) { "Transmission not confirmed" }
+                        captured
+                    }
                 }
                 if (transport.currentBinding(expected)) {
                     response = observation?.decoded
                     learned = observation?.learned.orEmpty()
                     notice = if (observation == null) "No decoded response returned"
-                        else "Response received through guarded dispatcher"
+                        else "Observed response received through guarded transport"
                     refresh++
                 }
             } catch (e: CancellationException) {
@@ -154,7 +175,7 @@ fun IntelligenceWorkspaceScreen(
             notice = "Reviewing observed transport and framing evidence; no automatic probes"
         }) { Text("Analyze Protocol") }
         OutlinedButton(enabled = binding != null && guardedLearning != null && !busy,
-            onClick = { pendingLearning = true }) { Text("Learn Commands") }
+            onClick = { pendingBinding = binding; pendingRecord = snapshot?.record; pendingLearning = true }) { Text("Learn Commands") }
         if (guardedLearning == null) Text("Learning requires a supported, individually confirmed usage-query backend.")
         OutlinedButton(onClick = { showSaved = !showSaved; refresh++ }) { Text("Saved Intelligence") }
         if (showSaved) {
@@ -168,22 +189,31 @@ fun IntelligenceWorkspaceScreen(
         }
         Text(notice)
         DynamicDeviceControlInterface.Render(coordinator, snapshot, ids, response, busy,
-            onRequest = { pending = it })
+            onRequest = { pendingBinding = binding; pendingRecord = snapshot?.record; pending = it })
     }
 
     if (pending != null || pendingLearning) {
         val selection = pending
         val learning = pendingLearning
+        val expected = pendingBinding
+        val approvedRecord = pendingRecord
+        val spec = approvedRecord?.operations?.firstOrNull { it.control.operationId == selection?.operationId }?.control
         AlertDialog(
             onDismissRequest = { pending = null; pendingLearning = false },
             title = { Text(if (learning) "Request command learning?" else "Request device operation?") },
-            text = { Text("The existing backend must resolve the current target and obtain any required payload-specific confirmation. This dialog does not authorize hardware writes.") },
+            text = { Text(if (learning) "Request a supported usage query through the guarded learning backend."
+                else "Target: " + (expected?.scope?.identity?.folderName ?: "Unavailable") +
+                    "\nOperation: " + (spec?.label ?: "Unavailable") +
+                    (spec?.choices?.firstOrNull { it.id == selection?.choiceId }?.let { "\nSelection: " + it.label } ?: "") +
+                    "\nApprove this selection for one payload-specific confirmation. Existing transport authorization is still required.") },
             dismissButton = { TextButton(onClick = { pending = null; pendingLearning = false }) { Text("Cancel") } },
             confirmButton = { Button(onClick = {
                 pending = null
                 pendingLearning = false
-                execute(selection, learning)
-            }) { Text("Continue") } }
+                pendingBinding = null
+                pendingRecord = null
+                execute(selection, learning, expected, approvedRecord)
+            }) { Text("Confirm once") } }
         )
     }
 }
