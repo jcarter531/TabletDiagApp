@@ -1,0 +1,189 @@
+package com.tabletdiag
+
+import android.hardware.usb.UsbDevice
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.CancellationException
+
+/**
+ * The dashboard owns both coordinators and the live transport. This workspace
+ * never arms a target, opens another connection or promotes learned syntax.
+ * The host supplies current-session executable IDs and a guarded dispatcher.
+ */
+@Composable
+fun IntelligenceWorkspaceScreen(
+    coordinator: StudioBox26Coordinator,
+    transport: StudioBox25Coordinator,
+    hardware: UsbHardwareManager,
+    device: UsbDevice?,
+    refreshKey: Int = 0,
+    executableIds: (StudioBox25Coordinator.LiveBinding) -> Set<String> = { emptySet() },
+    guardedRequest: (suspend (StudioBox25Coordinator.LiveBinding,
+        DynamicDeviceControlInterface.Selection) -> SerialConsoleManager.IntelligenceObservation?)? = null,
+    guardedLearning: (suspend (StudioBox25Coordinator.LiveBinding) ->
+        SerialConsoleManager.IntelligenceObservation?)? = null,
+    modifier: Modifier = Modifier
+) {
+    val scope = rememberCoroutineScope()
+    var binding by remember(transport) { mutableStateOf<StudioBox25Coordinator.LiveBinding?>(null) }
+    var snapshot by remember(coordinator) { mutableStateOf<DeviceIntelligenceDatabase.Snapshot?>(null) }
+    var profile by remember(coordinator) { mutableStateOf<HardwareIntelligenceProfile?>(null) }
+    var capability by remember { mutableStateOf("OFFLINE_ONLY") }
+    var ids by remember { mutableStateOf(emptySet<String>()) }
+    var response by remember { mutableStateOf<AutomaticResponseDecoder.Result?>(null) }
+    var learned by remember { mutableStateOf<List<AdaptiveCommandLearningEngine.LearnedCommand>>(emptyList()) }
+    var notice by remember { mutableStateOf("Waiting for a connected device") }
+    var busy by remember { mutableStateOf(false) }
+    var refresh by remember { mutableIntStateOf(0) }
+    var pending by remember { mutableStateOf<DynamicDeviceControlInterface.Selection?>(null) }
+    var pendingLearning by remember { mutableStateOf(false) }
+    var showSaved by remember { mutableStateOf(false) }
+    val latestIds by rememberUpdatedState(executableIds)
+    val latestRequest by rememberUpdatedState(guardedRequest)
+    val latestLearning by rememberUpdatedState(guardedLearning)
+
+    LaunchedEffect(coordinator, transport, device, refreshKey, refresh) {
+        while (true) {
+            val current = transport.activeBinding()
+            capability = transport.state().capability.name
+            if (binding !== current) {
+                binding = current
+                snapshot = null
+                profile = null
+                response = null
+                learned = emptyList()
+                pending = null
+                pendingLearning = false
+                ids = emptySet()
+            }
+            val restored = withContext(Dispatchers.IO) {
+                coordinator.refresh()
+            }
+            if (current != null && transport.currentBinding(current)) {
+                snapshot = restored
+                profile = withContext(Dispatchers.IO) {
+                    runCatching {
+                        when (current.transport) {
+                            StudioBox25Coordinator.Transport.BLE,
+                            StudioBox25Coordinator.Transport.USB_SERIAL ->
+                                transport.serialManager(current).intelligenceProfile()
+                            else -> null
+                        } ?: device?.takeIf {
+                            current.transport != StudioBox25Coordinator.Transport.BLE &&
+                            current.transport != StudioBox25Coordinator.Transport.ROOT &&
+                            it.vendorId == current.scope.identity.vendorId &&
+                            it.productId == current.scope.identity.productId &&
+                            hardware.usb.hasPermission(it)
+                        }?.let { coordinator.inspectUsb(hardware, it) }
+                    }.getOrNull()
+                }
+                ids = if (latestRequest != null && transport.currentBinding(current))
+                    runCatching { latestIds(current) }.getOrDefault(emptySet()) else emptySet()
+            } else {
+                snapshot = null
+                profile = null
+                ids = emptySet()
+            }
+            delay(500)
+        }
+    }
+
+    fun execute(selection: DynamicDeviceControlInterface.Selection?, learning: Boolean) {
+        val expected = binding ?: return
+        if (busy || !transport.currentBinding(expected)) return
+        busy = true
+        scope.launch {
+            try {
+                check(transport.currentBinding(expected))
+                val observation = if (learning) {
+                    checkNotNull(latestLearning)(expected)
+                } else {
+                    val selected = checkNotNull(selection)
+                    val current = coordinator.refresh()
+                    val control = DynamicDeviceControlInterface.controls(current?.record, latestIds(expected))
+                        .firstOrNull { it.available && it.operation.control.operationId == selected.operationId }
+                    checkNotNull(control) { "Operation requires current-session evidence" }
+                    val spec = control.operation.control
+                    check(if (spec.kind == IntelligenceControlKind.BUTTON) selected.choiceId == null
+                        else spec.choices.any { it.id == selected.choiceId })
+                    check(transport.currentBinding(expected))
+                    checkNotNull(latestRequest)(expected, selected)
+                }
+                if (transport.currentBinding(expected)) {
+                    response = observation?.decoded
+                    learned = observation?.learned.orEmpty()
+                    notice = if (observation == null) "No decoded response returned"
+                        else "Response received through guarded dispatcher"
+                    refresh++
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                notice = "Operation unavailable or rejected by current-session guards"
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("StudioBox 2.6 · Autonomous Discovery", style = MaterialTheme.typography.titleLarge)
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("Hardware: " + capability)
+                Text("Live transport: " + (binding?.transport?.name ?: "None"))
+                Text("Protocol candidates: " + (profile?.transportCandidates?.joinToString() ?: "Unknown"))
+                Text("Framing: " + (profile?.framing?.confidence?.name ?: "Unknown"))
+                Text("Saved profile: " + if (snapshot != null) "Restored; revalidation required" else "None")
+                Text("Descriptor matches do not establish command compatibility or authorization.")
+                profile?.limitations?.forEach { Text(it, style = MaterialTheme.typography.bodySmall) }
+            }
+        }
+        Button(enabled = !busy, onClick = { refresh++; notice = "Refreshing passive hardware metadata" }) {
+            Text("Discover Hardware")
+        }
+        OutlinedButton(enabled = binding != null && !busy, onClick = {
+            refresh++
+            notice = "Reviewing observed transport and framing evidence; no automatic probes"
+        }) { Text("Analyze Protocol") }
+        OutlinedButton(enabled = binding != null && guardedLearning != null && !busy,
+            onClick = { pendingLearning = true }) { Text("Learn Commands") }
+        if (guardedLearning == null) Text("Learning requires a supported, individually confirmed usage-query backend.")
+        OutlinedButton(onClick = { showSaved = !showSaved; refresh++ }) { Text("Saved Intelligence") }
+        if (showSaved) {
+            Text(snapshot?.let { "Saved operations: " + it.record.operations.size } ?: "No saved intelligence for this attachment")
+            snapshot?.record?.operations?.forEach { op ->
+                Text(op.control.label + " — " + if (op.hasExecutionEvidence) "Execution evidence recorded" else "Unverified candidate")
+            }
+        }
+        learned.forEach {
+            Text("Unverified candidate · " + it.definition.syntax, style = MaterialTheme.typography.bodySmall)
+        }
+        Text(notice)
+        DynamicDeviceControlInterface.Render(coordinator, snapshot, ids, response, busy,
+            onRequest = { pending = it })
+    }
+
+    if (pending != null || pendingLearning) {
+        val selection = pending
+        val learning = pendingLearning
+        AlertDialog(
+            onDismissRequest = { pending = null; pendingLearning = false },
+            title = { Text(if (learning) "Request command learning?" else "Request device operation?") },
+            text = { Text("The existing backend must resolve the current target and obtain any required payload-specific confirmation. This dialog does not authorize hardware writes.") },
+            dismissButton = { TextButton(onClick = { pending = null; pendingLearning = false }) { Text("Cancel") } },
+            confirmButton = { Button(onClick = {
+                pending = null
+                pendingLearning = false
+                execute(selection, learning)
+            }) { Text("Continue") } }
+        )
+    }
+}
