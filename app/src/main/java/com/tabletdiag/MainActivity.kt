@@ -1,5 +1,16 @@
 package com.tabletdiag
 import android.os.Bundle
+import android.os.Build
+import android.Manifest
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothManager
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -16,12 +27,79 @@ import androidx.compose.material3.*
 class MainActivity:ComponentActivity() {
  private lateinit var hardware:UsbHardwareManager
  private lateinit var serial:SerialConsoleManager
+ private lateinit var coordinator: StudioBox25Coordinator
+ private var receiverRegistered = false
+ private var bluetoothStatus by mutableStateOf("Bluetooth status unknown")
+ private var permissionPending by mutableStateOf(false)
+ private fun requiredBluetoothPermissions(): Array<String> =
+     if (Build.VERSION.SDK_INT >= 31) arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
+     else arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+ private fun missingBluetoothPermissions() = requiredBluetoothPermissions().filter {
+     ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+ }
+ private val bluetoothPermission = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+     permissionPending = false
+     refreshBluetooth()
+     if (missingBluetoothPermissions().isNotEmpty()) status = "Bluetooth permission denied; USB remains available"
+ }
+ private fun requestBluetooth() {
+     val missing = missingBluetoothPermissions()
+     if (missing.isNotEmpty() && !permissionPending) {
+         permissionPending = true
+         bluetoothPermission.launch(missing.toTypedArray())
+     } else refreshBluetooth()
+ }
+ private fun refreshBluetooth() {
+     val adapter = getSystemService(BluetoothManager::class.java)?.adapter
+     val missing = missingBluetoothPermissions()
+     val enabled = runCatching { adapter?.isEnabled == true }.getOrDefault(false)
+     bluetoothStatus = when {
+         adapter == null -> "Bluetooth unavailable"
+         missing.isNotEmpty() -> "Bluetooth permission required"
+         !enabled -> "Bluetooth disabled"
+         else -> "Bluetooth ready"
+     }
+     if (adapter == null || missing.isNotEmpty() || !enabled) {
+         if (::serial.isInitialized) serial.disarmBluetooth()
+         if (::coordinator.isInitialized) {
+             val state = coordinator.state()
+             if (state.capability in setOf(StudioBox25Coordinator.Capability.BLE_CONNECTING,
+                 StudioBox25Coordinator.Capability.BLE_READY, StudioBox25Coordinator.Capability.BLE_PERMISSION_MISSING))
+                 coordinator.reset()
+         }
+     }
+ }
+ private val bluetoothReceiver = object : BroadcastReceiver() {
+     override fun onReceive(context: Context, intent: Intent) {
+         if (intent.action == BluetoothAdapter.ACTION_STATE_CHANGED) {
+             refreshBluetooth()
+             revision++
+         }
+     }
+ }
  private var revision by mutableIntStateOf(0)
  private var log by mutableStateOf("")
  private var hex by mutableStateOf("")
  private var status by mutableStateOf("Disconnected")
- override fun onCreate(savedInstanceState:Bundle?) { super.onCreate(savedInstanceState); WindowCompat.setDecorFitsSystemWindows(window,false); immersive(); hardware=UsbHardwareManager(this){ runOnUiThread { revision++ } }; serial=SerialConsoleManager(this,hardware,{ b -> runOnUiThread { log=(log+b.toString(Charsets.UTF_8)).takeLast(100000); hex=(hex+b.joinToString(" "){ "%02X".format(it.toInt() and 255) }+" ").takeLast(300000) } },{ s -> runOnUiThread { status=s } }); setContent { MaterialTheme(colorScheme=darkColorScheme(primary=androidx.compose.ui.graphics.Color(0xFF00E676), onPrimary=androidx.compose.ui.graphics.Color(0xFF00382B), background=androidx.compose.ui.graphics.Color(0xFF070B09), surface=androidx.compose.ui.graphics.Color(0xFF101B15), primaryContainer=androidx.compose.ui.graphics.Color(0xFF10452F), onPrimaryContainer=androidx.compose.ui.graphics.Color(0xFFB6F8E3), outline=androidx.compose.ui.graphics.Color(0xFF10B981), surfaceVariant=androidx.compose.ui.graphics.Color(0xFF122019)), typography=Typography(bodyLarge=TextStyle(fontSize=18.sp),bodyMedium=TextStyle(fontSize=16.sp),bodySmall=TextStyle(fontSize=15.sp),labelLarge=TextStyle(fontSize=15.sp),titleLarge=TextStyle(fontSize=22.sp),headlineMedium=TextStyle(fontSize=26.sp),headlineLarge=TextStyle(fontSize=32.sp))) { var splash by remember { mutableStateOf(true) }; LaunchedEffect(Unit) { kotlinx.coroutines.delay(1200); splash=false }; Box(Modifier.fillMaxSize()) { Column(Modifier.fillMaxSize()) { Text("StudioBox 2.3 Beta — Android Edition", Modifier.padding(horizontal=12.dp, vertical=4.dp), color=MaterialTheme.colorScheme.primary); Box(Modifier.weight(1f)) { DashboardScreen(hardware,serial,revision,log,hex,status,{status=it}) } }; if(splash) Surface(Modifier.fillMaxSize(),color=MaterialTheme.colorScheme.background) { Column(Modifier.fillMaxSize(),verticalArrangement=Arrangement.Center,horizontalAlignment=Alignment.CenterHorizontally) { StudioBoxEmblem(Modifier.size(144.dp)); Text("StudioBox 2.3 Beta — Android Edition",color=MaterialTheme.colorScheme.primary,style=MaterialTheme.typography.headlineMedium) } } } } } }
+ override fun onCreate(savedInstanceState:Bundle?) { super.onCreate(savedInstanceState); WindowCompat.setDecorFitsSystemWindows(window,false); immersive(); coordinator=StudioBox25Coordinator(this); hardware=UsbHardwareManager(this){ runOnUiThread { coordinator.onPermissionChanged(); revision++ } }; serial=SerialConsoleManager(this,hardware,{ b -> runOnUiThread { log=(log+b.toString(Charsets.UTF_8)).takeLast(100000); hex=(hex+b.joinToString(" "){ "%02X".format(it.toInt() and 255) }+" ").takeLast(300000) } },{ s -> runOnUiThread { status=s } }); ContextCompat.registerReceiver(this, bluetoothReceiver, IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED), ContextCompat.RECEIVER_EXPORTED); receiverRegistered=true; refreshBluetooth(); setContent { MaterialTheme(colorScheme=darkColorScheme(primary=androidx.compose.ui.graphics.Color(0xFF00E676), onPrimary=androidx.compose.ui.graphics.Color(0xFF00382B), background=androidx.compose.ui.graphics.Color(0xFF070B09), surface=androidx.compose.ui.graphics.Color(0xFF101B15), primaryContainer=androidx.compose.ui.graphics.Color(0xFF10452F), onPrimaryContainer=androidx.compose.ui.graphics.Color(0xFFB6F8E3), outline=androidx.compose.ui.graphics.Color(0xFF10B981), surfaceVariant=androidx.compose.ui.graphics.Color(0xFF122019)), typography=Typography(bodyLarge=TextStyle(fontSize=18.sp),bodyMedium=TextStyle(fontSize=16.sp),bodySmall=TextStyle(fontSize=15.sp),labelLarge=TextStyle(fontSize=15.sp),titleLarge=TextStyle(fontSize=22.sp),headlineMedium=TextStyle(fontSize=26.sp),headlineLarge=TextStyle(fontSize=32.sp))) { var splash by remember { mutableStateOf(true) }; LaunchedEffect(Unit) { kotlinx.coroutines.delay(1200); splash=false }; Box(Modifier.fillMaxSize()) { Column(Modifier.fillMaxSize()) { Text("StudioBox 2.3 Beta — Android Edition", Modifier.padding(horizontal=12.dp, vertical=4.dp), color=MaterialTheme.colorScheme.primary); Row(Modifier.fillMaxWidth().padding(horizontal=12.dp), verticalAlignment=Alignment.CenterVertically) {
+ Text(bluetoothStatus, Modifier.weight(1f))
+ if (bluetoothStatus == "Bluetooth permission required") TextButton(onClick={requestBluetooth()}, enabled=!permissionPending){Text("Grant Bluetooth access")}
+ if (bluetoothStatus == "Bluetooth disabled") TextButton(onClick={startActivity(Intent(android.provider.Settings.ACTION_BLUETOOTH_SETTINGS))}){Text("Bluetooth settings")}
+ }; Box(Modifier.weight(1f)) { DashboardScreen(hardware,serial,revision,log,hex,status,{status=it}) } }; if(splash) Surface(Modifier.fillMaxSize(),color=MaterialTheme.colorScheme.background) { Column(Modifier.fillMaxSize(),verticalArrangement=Arrangement.Center,horizontalAlignment=Alignment.CenterHorizontally) { StudioBoxEmblem(Modifier.size(144.dp)); Text("StudioBox 2.3 Beta — Android Edition",color=MaterialTheme.colorScheme.primary,style=MaterialTheme.typography.headlineMedium) } } } } } }
  private fun immersive(){ WindowCompat.getInsetsController(window,window.decorView).apply { systemBarsBehavior=WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE; hide(WindowInsetsCompat.Type.systemBars()) } }
  override fun onWindowFocusChanged(hasFocus:Boolean){super.onWindowFocusChanged(hasFocus);if(hasFocus) immersive()}
- override fun onDestroy(){ WriteGate.disarm(); serial.close(); hardware.close(); super.onDestroy() }
+ override fun onResume() {
+     super.onResume()
+     refreshBluetooth()
+     if (::coordinator.isInitialized) coordinator.onPermissionChanged()
+     revision++
+ }
+ override fun onDestroy(){
+     WriteGate.disarm()
+     if(receiverRegistered) { unregisterReceiver(bluetoothReceiver); receiverRegistered=false }
+     if(::coordinator.isInitialized) coordinator.close()
+     if(::serial.isInitialized) serial.close()
+     if(::hardware.isInitialized) hardware.close()
+     super.onDestroy()
+ }
 }
