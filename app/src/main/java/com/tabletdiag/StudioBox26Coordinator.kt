@@ -32,6 +32,74 @@ class StudioBox26Coordinator(
         pending = null
     }
 
+    enum class HardwareVerificationResult { VERIFIED, REJECTED, HARDWARE_UNAVAILABLE }
+
+    /** Device-specific semantic verifier, not a transport or response generator.
+     * Implementations must independently establish firmware identity and validate
+     * the actual response for the exact read-only request. */
+    internal interface TrustedHardwareVerifier {
+        fun supports(identity: DeviceIdentity, profile: HardwareIntelligenceProfile): Boolean
+        fun verify(identity: DeviceIdentity, profile: HardwareIntelligenceProfile,
+            payload: ByteArray, response: ByteArray): DeviceIntelligenceDatabase.Snapshot?
+    }
+
+    /** Passive USB descriptors alone cannot verify command execution. */
+    fun hardwareVerificationAvailability(hardware: UsbHardwareManager,
+        device: android.hardware.usb.UsbDevice): HardwareVerificationResult {
+        val binding = transport.activeBinding() ?: return HardwareVerificationResult.HARDWARE_UNAVAILABLE
+        if (!transport.currentBinding(binding) || !hardware.usb.hasPermission(device))
+            return HardwareVerificationResult.HARDWARE_UNAVAILABLE
+        return HardwareVerificationResult.HARDWARE_UNAVAILABLE
+    }
+
+    /** Worker-thread verification through the actual serial manager. Only an
+     * individually confirmed, known read-only usage query is permitted here.
+     * A semantic verifier cannot substitute its own bytes for the observed RX. */
+    internal fun verifyHardwareOperation(verifier: TrustedHardwareVerifier?,
+        liveTarget: CommandTargetBinding, selection: DynamicDeviceControlInterface.Selection,
+        command: DiscoveredCommand, lineEnding: CommandLineEnding, confirmationToken: String,
+        cancelled: () -> Boolean = { false }): HardwareVerificationResult {
+        val binding = transport.activeBinding() ?: return HardwareVerificationResult.HARDWARE_UNAVAILABLE
+        if (verifier == null || binding.transport !in setOf(
+                StudioBox25Coordinator.Transport.USB_SERIAL, StudioBox25Coordinator.Transport.BLE))
+            return HardwareVerificationResult.HARDWARE_UNAVAILABLE
+        return try {
+            val profile = transport.serialManager(binding).intelligenceProfile()
+                ?: return HardwareVerificationResult.HARDWARE_UNAVAILABLE
+            if (!verifier.supports(binding.scope.identity,profile))
+                return HardwareVerificationResult.HARDWARE_UNAVAILABLE
+            check(liveTarget.deviceFolder == binding.scope.identity.folderName &&
+                liveTarget.connectionSession == binding.scope.sessionId &&
+                liveTarget.transport == command.transport &&
+                command.transport == if (binding.transport == StudioBox25Coordinator.Transport.BLE)
+                    DiscoveryTransport.BLE_UART else DiscoveryTransport.USB_SERIAL)
+            check(command.effect == CommandEffect.READ && command.parameters.isEmpty() &&
+                command.syntax in setOf("help","?","custom ?"))
+            check(transport.state().authorization == StudioBox25Coordinator.Authorization.EXTERNAL_GATE_ARMED)
+            val payload = CommandCenterEngine().preview(CommandCenterSelection(command,emptyList(),
+                lineEnding=lineEnding)).bytes()
+            val stop = { cancelled() || !transport.currentBinding(binding) }
+            val result = confirmedSerialRequest(liveTarget.authorizationIdentity,payload,confirmationToken,
+                cancelled=stop) {}
+            check(!stop() && result.txSucceeded && !result.deliveryUncertain &&
+                result.txBytes == payload.size && result.rx.isNotEmpty() &&
+                result.end in setOf(SerialConsoleManager.ResponseEnd.IDLE,SerialConsoleManager.ResponseEnd.DELIMITER))
+            val digest = java.security.MessageDigest.getInstance("SHA-256").digest(result.rx)
+                .joinToString("") { "%02x".format(it.toInt() and 255) }
+            val verified = checkNotNull(verifier.verify(binding.scope.identity,profile,payload.copyOf(),result.rx.copyOf()))
+            val item = verified.templates.single()
+            check(item.selection == selection && item.template.command.copy(evidence=emptyList()) ==
+                command.copy(evidence=emptyList()) && item.template.parameters.isEmpty() &&
+                item.template.lineEnding == lineEnding && item.template.evidence.responseSha256 == digest)
+            check(!stop())
+            acceptVerifiedProfile(binding,verified,liveTarget)
+            HardwareVerificationResult.VERIFIED
+        } catch (_: Exception) {
+            if (!transport.currentBinding(binding)) HardwareVerificationResult.HARDWARE_UNAVAILABLE
+            else HardwareVerificationResult.REJECTED
+        }
+    }
+
     /** Historical templates are candidates only, never executable registrations. */
     @Synchronized internal fun restorationCandidates(): List<DeviceIntelligenceDatabase.StoredTemplate> {
         refresh()
@@ -41,7 +109,7 @@ class StudioBox26Coordinator(
     /** Trusted verifier entry point. The caller must supply fresh execution evidence
      * for the exact selection, observed firmware and live framing. This method
      * performs no probes and never promotes a usage listing or historical evidence. */
-    @Synchronized internal fun acceptVerifiedProfile(
+    @Synchronized private fun acceptVerifiedProfile(
         expected: StudioBox25Coordinator.LiveBinding,
         verified: DeviceIntelligenceDatabase.Snapshot,
         liveTarget: CommandTargetBinding
@@ -88,35 +156,6 @@ class StudioBox26Coordinator(
         } catch (e: Exception) {
             clearOperations()
             saved = if (valid(a)) runCatching { database.load(expected.scope.identity) }.getOrNull() else null
-            throw e
-        }
-    }
-
-    /** Trusted backend registration only; never promote learned usage text.
-     * The live authorization identity is supplied by the existing transport owner. */
-    @Synchronized internal fun registerVerifiedOperation(
-        selection: DynamicDeviceControlInterface.Selection,
-        template: VerifiedOperationRegistry.Template,
-        liveTarget: CommandTargetBinding
-    ) {
-        val a = current()
-        require(liveTarget.deviceFolder == a.binding.scope.identity.folderName &&
-            liveTarget.connectionSession == a.binding.scope.sessionId &&
-            liveTarget.transport == template.command.transport)
-        if (target != null && target != liveTarget) clearOperations()
-        val profile = checkNotNull(saved)
-        val next = profile.copy(templates = profile.templates.filterNot { it.selection == selection } +
-            DeviceIntelligenceDatabase.StoredTemplate(selection,template))
-        registry.register(selection, template)
-        try {
-            database.save(a.binding.scope.identity,next)
-            check(valid(a))
-            saved = next
-            target = liveTarget
-            pending = null
-        } catch (e: Exception) {
-            clearOperations()
-            saved = if (valid(a)) runCatching { database.load(a.binding.scope.identity) }.getOrNull() else null
             throw e
         }
     }
