@@ -73,7 +73,8 @@ private fun ProfessionalHealthTrends(samples: List<ProfessionalHealthSample>?, n
         Text("Measured 24-hour trend unavailable")
         return
     }
-    Text("CPU (blue) · Memory (green) · 0–100%")
+    Text(listOfNotNull(if (cpu.size >= 2) "CPU (blue)" else null,
+        if (memory.size >= 2) "Memory (green)" else null).joinToString(" · ") + " · 0–100%")
     val accent = StudioBoxProfessionalTokens.Accent
     val operational = StudioBoxProfessionalTokens.Operational
     Canvas(Modifier.fillMaxWidth().height(100.dp)) {
@@ -89,7 +90,7 @@ private fun ProfessionalHealthTrends(samples: List<ProfessionalHealthSample>?, n
         drawSeries(memory, operational)
     }
     val temp = recent.mapNotNull { it.metrics.temperatureC }
-    Text(if (temp.isEmpty()) "Temperature history unavailable" else "Recorded temperature range: ${temp.minOrNull()}–${temp.maxOrNull()} °C")
+    Text(if (temp.isEmpty()) "Battery temperature history unavailable" else "Recorded battery temperature range: ${temp.minOrNull()}–${temp.maxOrNull()} °C")
 }
 
 @Composable
@@ -134,12 +135,14 @@ fun ProfessionalHealthCenter(
             val left: @Composable (Modifier) -> Unit = { m ->
                 Column(m, verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     ProfessionalPanel("System Health Metrics", Modifier.fillMaxWidth()) {
+                        Text("Measured RAM and app storage utilization; battery sensor temperature. Device-wide CPU usage may be unavailable.",
+                            style = MaterialTheme.typography.bodySmall)
                         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                             listOf("CPU" to metrics?.cpuPercent, "Memory" to metrics?.memoryPercent,
                                 "Storage" to metrics?.storagePercent).forEach { (label, value) ->
                                 ProfessionalHealthGauge(label, value?.div(100f), value?.let { "${it}%" })
                             }
-                            ProfessionalHealthGauge("Temperature", null, metrics?.temperatureC?.let { "${it}°C" })
+                            ProfessionalHealthGauge("Battery temp", null, metrics?.temperatureC?.let { "${it}°C" })
                         }
                     }
                     ProfessionalPanel("Device Diagnostics", Modifier.fillMaxWidth()) {
