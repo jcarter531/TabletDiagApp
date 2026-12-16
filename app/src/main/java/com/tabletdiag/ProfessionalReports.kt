@@ -8,6 +8,11 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import org.json.JSONArray
+import org.json.JSONObject
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -43,6 +48,71 @@ fun professionalReportStatus(result: ProfessionalReportResult): ProfessionalStat
     ProfessionalReportResult.UNKNOWN -> ProfessionalStatus.UNAVAILABLE
 }
 
+/** Re-sanitize every supplied record before display, persistence or external export. */
+fun requireProfessionalSanitizedReport(report: SanitizedDiagnosticReport): SanitizedDiagnosticReport {
+    val regenerated = OperationsSupportEngine().generateSanitizedReport(
+        report.reportId, report.generatedEpochMs, report.topologySummary,
+        report.healthSummary, report.incidentSummaries)
+    require(report.verifyChecksum() && regenerated.canonicalSha256 == report.canonicalSha256) {
+        "Report is invalid or contains non-allowlisted metadata"
+    }
+    return regenerated
+}
+
+fun professionalReportJson(report: SanitizedDiagnosticReport): JSONObject {
+    val safe = requireProfessionalSanitizedReport(report)
+    return JSONObject().put("schema", 1).put("reportId", safe.reportId)
+        .put("generatedEpochMs", safe.generatedEpochMs).put("productIdentity", safe.productIdentity)
+        .put("topology", safe.topologySummary).put("health", safe.healthSummary)
+        .put("incidents", JSONArray(safe.incidentSummaries)).put("redactionApplied", true)
+        .put("sha256", safe.canonicalSha256)
+}
+
+private fun restoreProfessionalReport(json: JSONObject): SanitizedDiagnosticReport {
+    require(json.getInt("schema") == 1 && json.getBoolean("redactionApplied"))
+    val incidents = json.getJSONArray("incidents")
+    require(incidents.length() <= 256)
+    return requireProfessionalSanitizedReport(SanitizedDiagnosticReport(
+        json.getString("reportId"), json.getString("productIdentity"), json.getLong("generatedEpochMs"),
+        json.getString("topology"), json.getString("health"),
+        List(incidents.length()) { incidents.getString(it) }, true, json.getString("sha256")))
+}
+
+/** Bounded archive in an app-private directory. Failed or corrupt reads are not silently replaced. */
+class ProfessionalReportHistory(private val directory: File) {
+    private val archive = File(directory, "sanitized-reports.json")
+    private val maxBytes = 4 * 1024 * 1024
+    @Synchronized fun load(): List<SanitizedDiagnosticReport> {
+        if (!archive.exists()) return emptyList()
+        check(archive.isFile && archive.length() in 1L..maxBytes.toLong()) { "Invalid report archive" }
+        val bytes = archive.readBytes()
+        check(bytes.size <= maxBytes)
+        val array = JSONArray(bytes.toString(Charsets.UTF_8))
+        require(array.length() <= 200)
+        val reports = List(array.length()) { restoreProfessionalReport(array.getJSONObject(it)) }
+        require(reports.map { it.reportId }.distinct().size == reports.size)
+        return reports.sortedByDescending { it.generatedEpochMs }
+    }
+
+    @Synchronized fun append(report: SanitizedDiagnosticReport): List<SanitizedDiagnosticReport> {
+        val safe = requireProfessionalSanitizedReport(report)
+        val old = load()
+        require(old.none { it.reportId == safe.reportId }) { "Report timestamp already recorded" }
+        val next = (old + safe).sortedByDescending { it.generatedEpochMs }.take(200)
+        val bytes = JSONArray(next.map { professionalReportJson(it) }).toString().toByteArray(Charsets.UTF_8)
+        check(bytes.size <= maxBytes)
+        check(directory.isDirectory || directory.mkdirs()) { "Report directory unavailable" }
+        val temp = File.createTempFile("report-", ".tmp", directory)
+        try {
+            temp.outputStream().use { it.write(bytes); it.fd.sync() }
+            Files.move(temp.toPath(), archive.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } finally {
+            temp.delete()
+        }
+        return next
+    }
+}
+
 @Composable
 fun ProfessionalReports(
     reports: List<ProfessionalReportEntry>?,
@@ -76,7 +146,7 @@ fun ProfessionalReports(
             }
         }
         ProfessionalPanel("Report History", Modifier.fillMaxWidth()) {
-            Text("Recent and archived reports")
+            Text("Up to 200 locally archived sanitized reports")
             OutlinedTextField(value = query, onValueChange = { query = it }, label = { Text("Search reports") },
                 singleLine = true, modifier = Modifier.fillMaxWidth())
             Column(Modifier.horizontalScroll(rememberScrollState()).widthIn(min = 850.dp)) {
