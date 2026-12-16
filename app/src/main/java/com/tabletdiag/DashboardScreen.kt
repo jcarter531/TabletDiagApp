@@ -14,7 +14,8 @@ import androidx.compose.ui.text.font.FontFamily
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-@Composable fun DashboardScreen(hw:UsbHardwareManager,serial:SerialConsoleManager,revision:Int,log:String,hex:String,status:String,setStatus:(String)->Unit, sharedSessionController:CentralSessionController? = null, sharedCoordinator:StudioBox25Coordinator? = null, sharedIntelligenceCoordinator:StudioBox26Coordinator? = null) {
+@Composable fun DashboardScreen(hw:UsbHardwareManager,serial:SerialConsoleManager,revision:Int,log:String,hex:String,status:String,setStatus:(String)->Unit, sharedSessionController:CentralSessionController? = null, sharedCoordinator:StudioBox25Coordinator? = null, sharedIntelligenceCoordinator:StudioBox26Coordinator? = null,
+ bluetoothStatusLabel:String = "Bluetooth status unavailable", onBluetoothStatusAction:(()->Unit)? = null) {
  val rootContext=LocalContext.current.applicationContext
  val sessionController=sharedSessionController ?: remember { CentralSessionController() }
  val centralSnapshot by sessionController.state.collectAsState()
@@ -45,7 +46,7 @@ import kotlinx.coroutines.withContext
    if(sharedSessionController == null) kotlinx.coroutines.CoroutineScope(Dispatchers.Default).launch { sessionController.shutdown() }
  }}
  val back=remember{mutableStateListOf<String>()}; val forward=remember{mutableStateListOf<String>()}
- fun navigate(target:String){if(target!=page){back.add(page);forward.clear();page=target}}
+ fun navigate(target:String){if(target!=page && professionalDestinationForPage(target)!=null){back.add(page);forward.clear();page=target}}
  fun goBack(){if(back.isNotEmpty()){forward.add(page);page=back.removeAt(back.lastIndex)}}
  fun goForward(){if(forward.isNotEmpty()){back.add(page);page=forward.removeAt(forward.lastIndex)}}
  androidx.activity.compose.BackHandler(enabled=back.isNotEmpty()){goBack()}
@@ -89,7 +90,15 @@ import kotlinx.coroutines.withContext
      val cb=object:android.bluetooth.le.ScanCallback(){
        override fun onScanResult(callbackType:Int,result:android.bluetooth.le.ScanResult){
          val mac=try { result.device.address } catch(_:SecurityException) { return }
-         main.post { if(scanning && scanToken==token && scanEngine.scanResult(token,mac,result.rssi)) scanRows=scanEngine.scanSnapshot() }
+         val record=result.scanRecord
+         val companies=record?.manufacturerSpecificData?.let{data->(0 until data.size()).map{data.keyAt(it)}}.orEmpty()
+         val advertisement=BleAdvertisement(record?.deviceName,companies,record?.serviceUuids?.map{it.uuid.toString()}.orEmpty())
+         main.post {
+           if(scanning && scanToken==token && scanEngine.scanResult(token,mac,result.rssi)){
+             advertisements[mac.uppercase(java.util.Locale.ROOT)]=advertisement
+             scanRows=scanEngine.scanSnapshot()
+           }
+         }
        }
        override fun onScanFailed(errorCode:Int){main.post { if(scanToken==token && scanning){stopScan();setStatus("BLE scan failed: "+errorCode)} }}
      }
@@ -225,7 +234,8 @@ import kotlinx.coroutines.withContext
 
  // The professional pages reuse the actual attachment and authorization owner.
  val professionalHealthController=remember(sessionController,coordinator,intelligenceCoordinator){
-   StudioBox30ShellController(sessionController,coordinator,intelligenceCoordinator)
+   StudioBox30ShellController(sessionController,coordinator,intelligenceCoordinator,
+     java.io.File(rootContext.noBackupFilesDir,"professional-health"))
  }
  val professionalHealth by professionalHealthController.healthSnapshot.collectAsState()
  val professionalIncidents by professionalHealthController.incidentSnapshot.collectAsState()
@@ -234,7 +244,7 @@ import kotlinx.coroutines.withContext
  DisposableEffect(professionalHealthController){onDispose{
    kotlinx.coroutines.CoroutineScope(Dispatchers.Default).launch { professionalHealthController.shutdown() }
  }}
- fun refreshProfessionalHealth(){
+ fun refreshProfessionalHealth(announce:Boolean=true){
    val s=sessionController.state.value
    if(professionalHealthBusy || busy || s.isOperationInFlight || s.uncertainInFlightOperationId!=null ||
       s.authorizationState==CentralAuthorizationState.ARMED ||
@@ -244,12 +254,14 @@ import kotlinx.coroutines.withContext
      try {
        withContext(Dispatchers.IO){professionalHealthController.onRefreshHealthAndAdapters()}
        professionalHealthReady=true
-       setStatus("Available service observations refreshed; physical verification not performed")
+       if(announce)setStatus("Available service observations refreshed; physical verification not performed")
      } catch(e:kotlinx.coroutines.CancellationException){throw e}
-     catch(_:Exception){professionalHealthReady=false;setStatus("Health observations unavailable")}
+     catch(_:Exception){professionalHealthReady=false;if(announce)setStatus("Health observations unavailable")}
      finally{professionalHealthBusy=false}
    }
  }
+ // Initialize passive adapter observations once, without transmitting or arming.
+ LaunchedEffect(professionalHealthController){refreshProfessionalHealth(false)}
  val professionalReportHistory=remember(rootContext){
    ProfessionalReportHistory(java.io.File(rootContext.noBackupFilesDir,"professional-reports"))
  }
@@ -355,9 +367,9 @@ import kotlinx.coroutines.withContext
    }
  }
  var savedProfileObservation by remember { mutableStateOf<Pair<java.util.UUID,String>?>(null) }
- LaunchedEffect(page,active?.generation){
+ LaunchedEffect(active?.generation){
    savedProfileObservation=null
-   if(page=="Settings"){
+   if(active!=null){
      val observed=active
      if(observed!=null){
        try {
@@ -386,25 +398,128 @@ import kotlinx.coroutines.withContext
  val professionalProfileLabel=active?.let { binding ->
    savedProfileObservation?.takeIf{it.first==binding.generation}?.second ?: "Checking saved metadata"
  } ?: "No active device profile"
+
+ // Inventory combines actual Android USB enumeration with observed BLE advertisements.
+ // A descriptor or advertisement is not evidence of a verified downstream device.
+ val professionalRows=devices.map{d->
+   val permitted=runCatching{hw.usb.hasPermission(d)}.getOrNull()
+   val name=runCatching{listOfNotNull(d.manufacturerName,d.productName).joinToString(" ").trim()}.getOrNull()
+   ProfessionalDeviceRow("usb:"+d.deviceName,name?.takeIf{it.isNotBlank()} ?: "%04X:%04X".format(d.vendorId,d.productId),
+     deviceKind(d),"USB",when(permitted){true->"Attached · permitted";false->"Attached · permission required";null->"Permission unknown"})
+ }+scanRows.map{row->
+   val ad=advertisements[row.address.uppercase(java.util.Locale.ROOT)]
+   val ready=bleTarget==row.address && liveState in setOf(SerialBleConnectionEngine.State.TransportReady,SerialBleConnectionEngine.State.UserAuthorized)
+   ProfessionalDeviceRow("ble:"+row.address,ad?.name?.takeIf{it.isNotBlank()} ?: row.address,
+     "BLE advertisement","Bluetooth",if(ready)"Transport ready · target unverified" else "Observed in scan",row.rssi.toString()+" dBm")
+ }
+ fun inspectProfessionalDevice(id:String){
+   val usb=hw.devices().firstOrNull{"usb:"+it.deviceName==id}
+   if(usb!=null){selected=usb.deviceName;navigate("USB");return}
+   val ble=scanRows.firstOrNull{"ble:"+it.address==id}
+   if(ble!=null){address=ble.address;navigate("BLE");return}
+   setStatus("Device observation expired; refresh inventory")
+ }
+ val professionalBindings=professionalHostToolBindings(::navigate,{refresh++})
+ var activityHistory by remember { mutableStateOf<List<ProfessionalActivityEvent>?>(null) }
+ var activityLoading by remember { mutableStateOf(false) }
+ var activityReload by remember { mutableIntStateOf(0) }
+ LaunchedEffect(page,activityReload){
+   if(page=="Activity"){
+     activityHistory=null;activityLoading=true
+     try {
+       activityHistory=withContext(Dispatchers.IO){
+         coordinator.history.search(HistorySearchQuery(maxResults=200,maxScanBytes=8L*1024*1024))
+           .map(::professionalHistoryEvent)
+       }
+     } catch(e:kotlinx.coroutines.CancellationException){throw e}
+     catch(_:Exception){activityHistory=null;setStatus("Recorded activity unavailable")}
+     finally{activityLoading=false}
+   }
+ }
+ val activityIncidents=professionalIncidents.takeIf{professionalHealthReady}
+ val activityEvents=if(activityHistory==null && activityIncidents==null)null else
+   activityHistory.orEmpty()+activityIncidents?.incidents.orEmpty().map(::professionalIncidentEvent)
+ var detailIncidentId by remember { mutableStateOf<String?>(null) }
+ detailIncidentId?.let{id->
+   val incident=professionalIncidents.incidents.firstOrNull{it.incidentId==id}
+   AlertDialog(onDismissRequest={detailIncidentId=null},title={Text("Incident details")},
+     text={Column(Modifier.heightIn(max=360.dp).verticalScroll(rememberScrollState())){
+       if(incident==null)Text("Incident evidence no longer available")
+       else{
+         Text(incident.category.name);Text(incident.severity.name);Text(incident.resolutionState.name)
+         Text(incident.evidenceSummary);Text("Known reason: "+(incident.knownReason ?: "Unknown"))
+         Text("Recovery: "+incident.recoveryStatus);Text("Next action: "+incident.recommendedNextAction)
+       }
+     }},confirmButton={TextButton(onClick={detailIncidentId=null}){Text("Close")}})
+ }
  if(controlConfirm) AlertDialog(onDismissRequest={controlConfirm=false},title={Text("Confirm outbound USB control")},text={Text("Target: "+device?.let{WriteGate.identity(it)}+"\nSetup: "+controlSpec+"\nPayload: "+controlData)},dismissButton={TextButton(onClick={controlConfirm=false}){Text("Cancel")}},confirmButton={Button(onClick={controlConfirm=false;val d=device;val spec=controlSpec;val data=controlData;task{check(d!=null);val a=spec.trim().split(Regex(" +")).map{it.toInt(16)};require(a.size==4);val b=data.trim().split(Regex(" +")).filter{it.isNotEmpty()}.map{require(it.length==2);it.toInt(16).toByte()}.toByteArray();val writer=UsbControlWriter(context);val token=Confirmation.issue(WriteGate.identity(d),writer.action(a[0],a[1],a[2],a[3],b));writer.write(hw,d,a[0],a[1],a[2],a[3],b,token);setStatus("Control transfer completed")}}){Text("Send")}})
  if(armDialog) AlertDialog(onDismissRequest={armDialog=false},title={Text("Arm USB writes?")},text={Text(device?.let{ "Target: "+WriteGate.identity(it)+" • "+runCatching{it.serialNumber}.getOrNull() } ?: "No target")},confirmButton={Button(onClick={device?.let{if(hw.usb.hasPermission(it)){WriteGate.arm(WriteGate.identity(it));armed=true}};armDialog=false}){Text("Arm")}},dismissButton={TextButton(onClick={armDialog=false}){Text("Cancel")}})
 
  val picker=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()){imageUri=it}
  pending?.let{ request -> AlertDialog(onDismissRequest={pending=null},title={Text("Confirm ${request.action}")},text={Text("Device: ${WriteGate.identity(request.device)}\nPartition: ${request.partition}\nImage: ${request.uri ?: "none"}\nMode: ${if(request.root) "root" else "USB host"}\nThis may erase data or render the target unusable.")},dismissButton={TextButton(onClick={pending=null}){Text("Cancel")}},confirmButton={Button(onClick={val token=Confirmation.issue(WriteGate.identity(request.device),request.action+":"+request.partition);pending=null;busy=true;scope.launch{try{withContext(Dispatchers.IO){var temp:java.io.File?=null;try{check(hw.supportsFastboot(request.device));if(request.action in listOf("flash","boot")){temp=java.io.File.createTempFile("firmware-",".img",context.cacheDir);context.contentResolver.openInputStream(request.uri!!)?.use{source->temp!!.outputStream().use{dest->val buffer=ByteArray(65536);var total=0L;while(true){val n=source.read(buffer);if(n<0)break;total+=n;check(total<=0xffffffffL){"Image too large"};dest.write(buffer,0,n)}}}?:error("Cannot read image")};runner.fastbootAction(hw,request.device,request.action,request.partition,temp,request.root,token){line->android.os.Handler(android.os.Looper.getMainLooper()).post{rootOutput=(rootOutput+line+"\n").takeLast(50000);appendToolOutput("fastboot",line)}}}finally{temp?.delete()}};setStatus("Fastboot ${request.action} completed")}catch(e:Exception){setStatus(e.message?:"Fastboot failed")}finally{busy=false}}}){Text("Confirm")}}) }
- Surface(Modifier.fillMaxSize(), color=MaterialTheme.colorScheme.background, contentColor=MaterialTheme.colorScheme.onBackground) { Column(Modifier.fillMaxSize()) {
- Text("StudioBox 2.6 Beta — Android Edition",Modifier.padding(horizontal=12.dp),color=MaterialTheme.colorScheme.primary); Row(Modifier.fillMaxWidth().padding(12.dp),horizontalArrangement=Arrangement.SpaceBetween) { Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){OutlinedButton(enabled=back.isNotEmpty(),onClick={goBack()}){Text("‹ Back")};OutlinedButton(enabled=forward.isNotEmpty(),onClick={goForward()}){Text("Forward ›")};OutlinedButton(onClick={navigate("Dashboard")}){Text("Home")}}; Surface(color=MaterialTheme.colorScheme.secondaryContainer,shape=MaterialTheme.shapes.small){Text(when(rooted){true->"ROOTED";false->"UNROOTED (USB HOST)";null->"CHECKING ROOT"},Modifier.padding(8.dp))} }
- Row(Modifier.fillMaxWidth().padding(horizontal=12.dp).border(1.dp,MaterialTheme.colorScheme.outline,MaterialTheme.shapes.small).padding(10.dp),horizontalArrangement=Arrangement.SpaceBetween){Text(if(armed) "USER-ARMED WRITE MODE • ACTIVE" else "USER-ARMED WRITE MODE • LOCKED",color=MaterialTheme.colorScheme.primary);Text(device?.let{ "%04X:%04X".format(it.vendorId,it.productId)} ?: "No target selected");OutlinedButton(enabled=device!=null,onClick={if(armed){disarmDashboard()}else armDialog=true}){Text(if(armed) "Disarm" else "Arm target")}}
- Row(Modifier.weight(1f).fillMaxWidth().background(MaterialTheme.colorScheme.background).padding(12.dp),horizontalArrangement=Arrangement.spacedBy(12.dp)) {
- Column(Modifier.width(184.dp).border(1.dp,MaterialTheme.colorScheme.outline,MaterialTheme.shapes.medium).padding(10.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(8.dp)){StudioBoxEmblem(Modifier.fillMaxWidth().height(112.dp)); Text("StudioBox 2.6 Beta",color=MaterialTheme.colorScheme.primary,style=MaterialTheme.typography.titleLarge); listOf("Dashboard","Intelligence","USB","BLE","Files","Tools","Root","Export","Reports","Workspace","Discovery","Command Center","W960T","Memory Explorer","Session History","Health Center","Settings","USB Control").forEach { name -> FilledTonalButton(onClick={navigate(name)}, modifier=Modifier.fillMaxWidth().heightIn(min=48.dp), colors=ButtonDefaults.filledTonalButtonColors(containerColor=if(page==name) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant)){Text(name)} };  OutlinedButton(onClick={val generation=sessionController.state.value.generation;WriteGate.disarm();intelligenceCoordinator.cancel();clearPendingConfirmations();coordinator.reset();shared=null;attachmentKey=null;selected="";cleanupEpoch++;armed=false;pending=null;task{serial.close()};scope.launch { sessionController.onTransportDisconnected(generation, "user_disconnect") };setStatus("Disconnected")}){Text("Disconnect")} }
- val professionalPage=page in setOf("Reports","Settings","Health Center")
+ // The professional shell is the only top-level navigation surface. All guarded
+ // legacy workspaces remain in this host so selecting tabs does not re-own hardware.
+ StudioBoxProfessionalShell(
+   selected=professionalDestinationForPage(page) ?: ProfessionalDestination.DASHBOARD,
+   onSelect={navigate(professionalPageForDestination(it))},
+   snapshot=centralSnapshot,gateArmed=professionalGateArmed,
+   systemStatus=capabilityStatus,bluetoothStatus=bluetoothStatusLabel,
+   onBluetoothAction=onBluetoothStatusAction,onDisarm=::disarmDashboard,
+   profileLabel=professionalProfileLabel,buildLabel=professionalBuildLabel
+ ) { _ -> Column(Modifier.fillMaxSize()) {
+ Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(8.dp)){
+   OutlinedButton(enabled=back.isNotEmpty(),onClick={goBack()}){Text("‹ Back")}
+   OutlinedButton(enabled=forward.isNotEmpty(),onClick={goForward()}){Text("Forward ›")}
+   OutlinedButton(onClick={navigate("Dashboard")}){Text("Home")}
+   OutlinedButton(enabled=device!=null && bleTarget==null && !professionalGateArmed && !busy,onClick={armDialog=true}){Text("Arm USB target")}
+   OutlinedButton(onClick={val generation=sessionController.state.value.generation;WriteGate.disarm();intelligenceCoordinator.cancel();clearPendingConfirmations();coordinator.reset();shared=null;attachmentKey=null;selected="";cleanupEpoch++;armed=false;pending=null;stopScan();task{serial.close()};scope.launch { sessionController.onTransportDisconnected(generation, "user_disconnect") };setStatus("Disconnected")}){Text("Disconnect")}
+ }
+ Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(8.dp)){
+   Text("Transport: "+capabilityStatus)
+   Text(device?.let{"USB %04X:%04X".format(it.vendorId,it.productId)} ?: "No USB target selected")
+   Text(when(rooted){true->"ROOTED";false->"UNROOTED (USB HOST)";null->"CHECKING ROOT"})
+ }
+ Row(Modifier.weight(1f).fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(12.dp)) {
+ val professionalPage=page in setOf("Reports","Settings","Health Center","Professional Tools","Workspace","Activity")
  Column(Modifier.weight(1f).fillMaxHeight().then(if(professionalPage) Modifier else Modifier.verticalScroll(scrolls.getOrPut(page){ScrollState(0)})),verticalArrangement=Arrangement.spacedBy(8.dp)) { Text(if(page=="USB") (if(device==null) "Select a USB device" else deviceKind(device)) else status,color=MaterialTheme.colorScheme.primary); if(guidedMode==true){professionalWorkspaceGuidance(page)?.let{Text(it,style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)}}; when(page){
   "Dashboard" -> {
-    Text("StudioBox 2.6 Beta",style=MaterialTheme.typography.titleMedium); Text("Dashboard",style=MaterialTheme.typography.headlineLarge)
-    Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(12.dp)){ OutlinedCard(Modifier.weight(1f),border=BorderStroke(1.dp,MaterialTheme.colorScheme.outline)){Column(Modifier.padding(16.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){Text("Connected USB devices: "+devices.size); Button(onClick={refresh++}){Text("Scan devices")}; devices.forEach{d->OutlinedButton(onClick={selected=d.deviceName;navigate("USB")}){Text(deviceKind(d)+" • "+ "%04X:%04X".format(d.vendorId,d.productId))}}}}
-    OutlinedCard(Modifier.weight(1f),border=BorderStroke(1.dp,MaterialTheme.colorScheme.outline)){Column(Modifier.padding(16.dp)){Text("System status");Text("StudioBox Android 2.6 Beta • development build");Text("USB capability: "+capabilityStatus);Text("Central session: "+centralSnapshot.connectionState.name);Text("Hardware certification: pending");Text("Root: "+(rooted?.toString() ?: "Checking"));Text("ADB bundled: "+runner.available("adb"));Text("Fastboot bundled: "+runner.available("fastboot"));Text("Write authorization is shown in the top status bar")}}
+    ProfessionalDashboard(centralSnapshot,professionalRows.size,null,null,null,
+      onScan={refresh++;navigate("Devices")},onTools={navigate("Professional Tools")})
+    ProfessionalPanel("System observations",Modifier.fillMaxWidth()){
+      Text("USB / BLE capability: "+capabilityStatus)
+      Text("Hardware certification: pending")
+      Text("ADB bundled: "+runner.available("adb"));Text("Fastboot bundled: "+runner.available("fastboot"))
+      Text("Available local storage: "+context.filesDir.usableSpace+" bytes")
+      ProfessionalAction("Device intelligence / Learn commands",true,{navigate("Intelligence")})
+      ProfessionalAction("Session history and export",true,{navigate("Export")})
     }
-    OutlinedCard(Modifier.fillMaxWidth(),border=BorderStroke(1.dp,MaterialTheme.colorScheme.outline)){Column(Modifier.padding(16.dp)){Text("Storage",style=MaterialTheme.typography.titleLarge);Text("Workspace available: "+context.filesDir.usableSpace+" bytes")}}
-    Button(onClick={navigate("Intelligence")}){Text("Device intelligence / Learn commands")}; Text("Quick actions"); Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){Button(onClick={navigate("USB")}){Text("USB")};Button(onClick={navigate("Tools")}){Text("Tools")};Button(onClick={navigate("Export")}){Text("Export")}}
+  }
+  "Devices" -> {
+    ProfessionalDevices(professionalRows,onScan={refresh++},onInspect=::inspectProfessionalDevice,
+      onBluetoothScan={navigate("BLE");requestBle("scan")})
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(8.dp)){
+      TextButton(onClick={navigate("USB")}){Text("Open USB controls")}
+      TextButton(onClick={navigate("BLE")}){Text("Open Bluetooth controls")}
+    }
+  }
+  "Professional Tools" -> {
+    // These links retain all the existing specialized workspaces; none executes a hardware command.
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(4.dp)){
+      listOf("BLE","Root","W960T","USB Control","Intelligence","Command Center","Session History").forEach{target->
+        TextButton(onClick={navigate(target)}){Text(target)}
+      }
+    }
+    ProfessionalTools(professionalBindings,modifier=Modifier.weight(1f).fillMaxWidth())
+  }
+  "Activity" -> {
+    Text(if(activityLoading)"Loading recorded activity" else "Bounded sanitized history and available incident evidence")
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())){
+      TextButton(onClick={navigate("Session History")}){Text("Open device session history")}
+      TextButton(onClick={navigate("Export")}){Text("Open sanitized export")}
+    }
+    ProfessionalActivity(activityEvents,activityIncidents,
+      onRefresh=if(!activityLoading)({activityReload++})else null,
+      onSanitizedExport={navigate("Export")},modifier=Modifier.weight(1f).fillMaxWidth())
   }
   "Files" -> {Text("Device file explorer",style=MaterialTheme.typography.headlineMedium);Text("Android document provider • explicit destination")
  Button(enabled=armed,onClick={fileDestination.launch(arrayOf("*/*"))}){Text("Choose existing file to edit")}
@@ -445,8 +560,10 @@ import kotlinx.coroutines.withContext
           health=professionalHealth.takeIf{professionalHealthReady},
           incidents=professionalIncidents.takeIf{professionalHealthReady},
           snapshot=centralSnapshot,
+          devices=professionalRows,
           onRefresh=if(!professionalHealthBusy && !busy && !professionalGateArmed && !centralSnapshot.isOperationInFlight &&
             centralSnapshot.uncertainInFlightOperationId==null) ({refreshProfessionalHealth()}) else null,
+          onIncidentDetails={detailIncidentId=it},
           modifier=Modifier.weight(1f).fillMaxWidth())
       }
     }
@@ -457,7 +574,11 @@ import kotlinx.coroutines.withContext
   "W960T" -> { LiveSerialWorkspace("W960T",serial,hw,device,serialTarget,bleTarget,armed,bleArmed,liveState,coordinator); W960ControlCenterWorkspace(hw,device,revision,armed,coordinator,shared) }
   "Memory Explorer" -> { key(cleanupEpoch){FlashMemoryExplorerWorkspace(hw,device,revision,coordinator)} }
   "Session History" -> { SessionHistoryWorkspace(coordinator) }
-  "Workspace" -> {Text("Local workspace");Text("Private app storage • use document pickers to import or export");Text("Available bytes: "+context.filesDir.usableSpace)}
+  "Workspace" -> {
+    Text("Private app storage • document pickers for imports and exports · "+context.filesDir.usableSpace+" bytes available")
+    ProfessionalWorkspace(centralSnapshot,professionalBindings,onViewHistory={navigate("Session History")},
+      modifier=Modifier.weight(1f).fillMaxWidth())
+  }
   "Settings" -> {
      StudioBoxProfessionalTheme {
        ProfessionalSettings(
@@ -473,7 +594,7 @@ import kotlinx.coroutines.withContext
    "USB Control" -> {Text("Guarded USB control");Text(if(armed) "USB writes armed" else "Physical writes locked")
  OutlinedTextField(controlSpec,{controlSpec=it},label={Text("USB control: type request value index (hex)")})
  OutlinedTextField(controlData,{controlData=it},label={Text("Outbound payload (hex bytes)")})
- Button(enabled=armed && device!=null,onClick={controlConfirm=true}){Text("Confirm USB control transfer")};Text("StudioBox 2.6 Beta — Android Edition")}
+ Button(enabled=armed && device!=null,onClick={controlConfirm=true}){Text("Confirm USB control transfer")};Text("StudioBox 3.0 — Professional Edition")}
   "USB" -> { Button(onClick={refresh++}){Text("Refresh USB")}; devices.forEach { d -> OutlinedButton(onClick={selected=d.deviceName}){Text(deviceKind(d)+" • "+"%04X:%04X".format(d.vendorId,d.productId))} }; device?.let { d -> Text(deviceKind(d), color=MaterialTheme.colorScheme.primary); var expanded by remember(d.deviceName){mutableStateOf(false)}; Text("VID %04X  PID %04X".format(d.vendorId,d.productId)); Text(listOfNotNull(d.manufacturerName,d.productName).joinToString(" ")); if(d.vendorId==0x10c4 && d.productId==0xea60){Text("Silicon Labs CP210x USB-to-UART bridge");Text("Downstream target: unknown until independently identified")}; Button(onClick={navigate("Intelligence")}){Text("Identify hardware / Learn commands")}; TextButton(onClick={expanded=!expanded}){Text(if(expanded) "Hide USB details" else "Show USB details")}; if(expanded) { var details by remember(d.deviceName){mutableStateOf(hw.inspect(d))}; LaunchedEffect(d.deviceName,revision){details=withContext(Dispatchers.IO){hw.inspectWithStatus(d)}};Text(details) }; Button(onClick={hw.request(d)}){Text("Grant USB access")}; if(hw.supportsSerial(d)){ OutlinedTextField(baud,{baud=it},label={Text("Baud rate")}); Row { TextButton(onClick={bits=if(bits==8)7 else 8}){Text("Data: "+bits)}; TextButton(onClick={parity=SerialBleConnectionEngine.Parity.values()[(parity.ordinal+1)%3]}){Text("Parity: "+parity.name)}; TextButton(onClick={stops=if(stops==1)2 else 1}){Text("Stop: "+stops)} }; Button(onClick={val framing=runCatching{SerialBleConnectionEngine.Framing(baud.toInt(),bits,parity,stops).validate()}.getOrElse{setStatus("Unsupported serial framing");null};if(framing!=null){bleTarget=null;bleArmed=false;serialTarget=null;scope.launch{try{withContext(Dispatchers.IO){serial.close();coordinator.attachUsbSerial(d,hw.identify(d),hw,framing,::receiveOwned,setStatus)};shared=coordinator.state().scope;active=coordinator.activeBinding();serialTarget=WriteGate.identity(d)}catch(e:Exception){setStatus(e.message ?: "Serial connection failed")}}}}){Text("Connect serial")} } else { Text("Serial not supported by this device. Use its compatible protocol.") } ; BulkHexPanel(d,armed,busy,setStatus,hw,coordinator,active) } }; "BLE" -> { Row { Button(enabled=!scanning,onClick={requestBle("scan")}){Text("Start BLE scan")}; OutlinedButton(enabled=scanning,onClick={stopScan()}){Text("Stop scan")} }; scanRows.forEach{row->OutlinedButton(onClick={address=row.address;stopScan()}){Column {
  val ad=advertisements[row.address.uppercase(java.util.Locale.ROOT)]
  Text(ad?.name ?: "Unknown BLE device")
