@@ -18,13 +18,22 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 /**
- * Additive lifecycle foundation. Existing transport owners remain authoritative
- * until integration. Never use snapshot authorization as a hardware write grant.
+ * Central lifecycle foundation. Existing transport owners remain authoritative.
+ * Never use snapshot authorization as a hardware write grant. The Activity uses
+ * owner projection mode; manual central authorization APIs are unavailable there.
  */
 class CentralSessionController(
     private val disarmHook: () -> Unit = {},
     private val revokeHook: () -> Unit = {}
 ) {
+    companion object {
+        /** The observed owner remains the sole authority for actual transport I/O. */
+        fun forTransportOwner(): CentralSessionController =
+            CentralSessionController().apply { ownerManaged = true }
+    }
+
+    private var ownerManaged = false
+    private var lastOwnerRevision = -1L
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val mutex = Mutex()
     private val mutableState = MutableStateFlow(CentralSessionSnapshot())
@@ -45,9 +54,71 @@ class CentralSessionController(
             lastUpdatedEpochMs = System.currentTimeMillis())
     }
 
+    /**
+     * Serialize owner observations, discard stale callbacks and bind each
+     * projection to the owner's actual attachment generation. No gate calls,
+     * commands, or revocation hooks are executed here: replacement ownership
+     * may already have been established by the real transport.
+     */
+    suspend fun observeTransportOwner(observation: TransportOwnerObservation): Boolean = mutex.withLock {
+        if (!ownerManaged || closed || revoking || observation.revision <= lastOwnerRevision)
+            return@withLock false
+        val previous = state.value
+        // A binding cannot silently change physical identity or its protocol.
+        if (observation.bindingId != null && observation.bindingId == previous.ownerBindingId &&
+            (observation.sessionId != previous.sessionId ||
+                observation.targetDeviceId != previous.targetDeviceId ||
+                observation.transportType != previous.transportType)) return@withLock false
+        // StateFlow can conflate intermediate transitions; invalidate conservatively
+        // whenever a previously observed owner skipped an evidence revision.
+        val revisionGap = lastOwnerRevision >= 0 && observation.revision - lastOwnerRevision > 1 &&
+            previous.ownerBindingId != null
+        lastOwnerRevision = observation.revision
+        val connection = when {
+            observation.bindingId == null -> CentralConnectionState.DISCONNECTED
+            observation.transportReady -> CentralConnectionState.CONNECTED
+            else -> CentralConnectionState.ATTACHING
+        }
+        val replacement = observation.bindingId != previous.ownerBindingId
+        val authorityLost = previous.authorizationState == CentralAuthorizationState.ARMED &&
+            !observation.gateArmed
+        val readinessLost = previous.connectionState == CentralConnectionState.CONNECTED &&
+            connection != CentralConnectionState.CONNECTED
+        val invalidate = replacement || authorityLost || readinessLost || revisionGap
+        val generation = if (invalidate) Math.addExact(previous.generation, 1L)
+                         else previous.generation
+        val authorization = when {
+            observation.gateArmed -> CentralAuthorizationState.ARMED
+            observation.bindingId == null -> CentralAuthorizationState.DISARMED
+            authorityLost || (!replacement && previous.authorizationState == CentralAuthorizationState.REVOKED) ->
+                CentralAuthorizationState.REVOKED
+            else -> CentralAuthorizationState.DISARMED
+        }
+        val next = previous.copy(
+            sessionId = observation.sessionId ?: "",
+            generation = generation,
+            connectionState = connection,
+            authorizationState = authorization,
+            transportType = observation.transportType,
+            targetDeviceId = observation.targetDeviceId,
+            ownerBindingId = observation.bindingId
+        )
+        val reason = when (connection) {
+            CentralConnectionState.DISCONNECTED -> "Owner disconnected"
+            CentralConnectionState.CONNECTED -> "Owner reported transport ready"
+            else -> "Owner attached; transport not verified"
+        }
+        if (invalidate) synchronized(taskLock) {
+            generationJob.cancel()
+            publish(next, reason)
+            generationJob = SupervisorJob(scope.coroutineContext[Job])
+        } else publish(next, reason)
+        true
+    }
+
     suspend fun beginSession(transportType: String, targetDeviceId: String): Long =
         mutex.withLock {
-            check(!closed && !revoking)
+            check(!ownerManaged && !closed && !revoking)
             check(state.value.connectionState == CentralConnectionState.DISCONNECTED)
             require(transportType.isNotBlank() && targetDeviceId.isNotBlank())
             val generation = Math.addExact(state.value.generation, 1L)
@@ -60,7 +131,7 @@ class CentralSessionController(
 
     suspend fun markConnected(generation: Long): Boolean = mutex.withLock {
         val s = state.value
-        if (closed || revoking || !s.isGenerationCurrent(generation) ||
+        if (ownerManaged || closed || revoking || !s.isGenerationCurrent(generation) ||
             s.connectionState != CentralConnectionState.ATTACHING) return@withLock false
         publish(s.copy(connectionState = CentralConnectionState.CONNECTED), "Connected")
         true
@@ -69,7 +140,7 @@ class CentralSessionController(
     /** Reflect an already authorized external gate; never arm it implicitly. */
     suspend fun armSession(generation: Long, expectedIdentity: String): Boolean = mutex.withLock {
         val s = state.value
-        if (closed || revoking || !s.isGenerationCurrent(generation) ||
+        if (ownerManaged || closed || revoking || !s.isGenerationCurrent(generation) ||
             s.connectionState != CentralConnectionState.CONNECTED ||
             s.targetDeviceId != expectedIdentity || !WriteGate.allowed(expectedIdentity, true))
             return@withLock false
@@ -79,7 +150,7 @@ class CentralSessionController(
 
     suspend fun beginOperation(generation: Long, id: String): Boolean = mutex.withLock {
         val s = state.value
-        if (closed || revoking || !s.isGenerationCurrent(generation) ||
+        if (ownerManaged || closed || revoking || !s.isGenerationCurrent(generation) ||
             s.connectionState != CentralConnectionState.CONNECTED ||
             s.authorizationState != CentralAuthorizationState.ARMED ||
             s.isOperationInFlight || s.uncertainInFlightOperationId != null || id.isBlank())
@@ -92,7 +163,7 @@ class CentralSessionController(
     suspend fun finishOperation(generation: Long, id: String, deliveryCertain: Boolean): Boolean {
         val accepted = mutex.withLock {
             val s = state.value
-            if (closed || revoking || !s.isGenerationCurrent(generation) || operationId != id)
+            if (ownerManaged || closed || revoking || !s.isGenerationCurrent(generation) || operationId != id)
                 return@withLock false
             operationId = null
             if (!deliveryCertain) WriteGate.disarm()
@@ -109,7 +180,7 @@ class CentralSessionController(
     }
 
     suspend fun addRevocationListener(listener: () -> Unit): Boolean = mutex.withLock {
-        if (closed || revoking) false else listeners.add(listener)
+        if (ownerManaged || closed || revoking) false else listeners.add(listener)
     }
 
     suspend fun removeRevocationListener(listener: () -> Unit) {
@@ -138,7 +209,9 @@ class CentralSessionController(
         var owner = false
         var callbacks = emptyList<() -> Unit>()
         val done = mutex.withLock {
-            if (closed) return@withLock null
+            // Activity actions already revoke the real owner synchronously.
+            // A delayed central callback must not revoke its replacement.
+            if (ownerManaged || closed) return@withLock null
             val s = state.value
             if (expectedGeneration != null && !s.isGenerationCurrent(expectedGeneration) &&
                 !(revoking && expectedGeneration == revokingGeneration)) return@withLock null
@@ -210,6 +283,18 @@ class CentralSessionController(
         }
 
     suspend fun shutdown() {
-        revoke("Shutdown", CentralConnectionState.DISCONNECTED, true, null)
+        if (!ownerManaged) {
+            revoke("Shutdown", CentralConnectionState.DISCONNECTED, true, null)
+            return
+        }
+        // The host closes its real owners before releasing this projection.
+        // Never disarm an external gate that may belong to a recreated Activity.
+        mutex.withLock {
+            if (closed) return@withLock
+            closed = true
+            val generation = Math.addExact(state.value.generation, 1L)
+            publish(CentralSessionSnapshot(generation = generation), "Owner projection shut down")
+            synchronized(taskLock) { scope.cancel() }
+        }
     }
 }
