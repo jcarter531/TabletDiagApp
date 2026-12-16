@@ -15,7 +15,8 @@ data class ProfessionalSettingsState(
     val profileLabel: String?,
     val gateArmed: Boolean?,
     val loggingEnabled: Boolean?,
-    val guidedMode: Boolean?
+    val guidedMode: Boolean?,
+    val loggingHealthy: Boolean? = null
 )
 
 @Composable
@@ -58,6 +59,11 @@ fun ProfessionalSettings(
             Text("Logging: " + when (state.loggingEnabled) {
                 true -> "Enabled"
                 false -> "Disabled"
+                null -> "Unavailable"
+            })
+            Text("Log storage health: " + when (state.loggingHealthy) {
+                true -> "Healthy"
+                false -> "Storage failure reported"
                 null -> "Unavailable"
             })
             ProfessionalAction("Open Health Center", onOpenDiagnostics != null,
