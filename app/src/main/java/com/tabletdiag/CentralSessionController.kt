@@ -89,17 +89,24 @@ class CentralSessionController(
         true
     }
 
-    suspend fun finishOperation(generation: Long, id: String, deliveryCertain: Boolean): Boolean =
-        mutex.withLock {
+    suspend fun finishOperation(generation: Long, id: String, deliveryCertain: Boolean): Boolean {
+        val accepted = mutex.withLock {
             val s = state.value
             if (closed || revoking || !s.isGenerationCurrent(generation) || operationId != id)
                 return@withLock false
             operationId = null
+            if (!deliveryCertain) WriteGate.disarm()
             publish(s.copy(isOperationInFlight = false,
+                authorizationState = if (deliveryCertain) s.authorizationState else CentralAuthorizationState.REVOKED,
                 uncertainInFlightOperationId = if (deliveryCertain) s.uncertainInFlightOperationId else id),
                 "Operation ended")
             true
         }
+        if (accepted && !deliveryCertain) {
+            revoke("Uncertain operation delivery", null, false, generation)
+        }
+        return accepted
+    }
 
     suspend fun addRevocationListener(listener: () -> Unit): Boolean = mutex.withLock {
         if (closed || revoking) false else listeners.add(listener)
