@@ -178,8 +178,9 @@ jobs:
                                'app/src/main/java/com/tabletdiag/ProfessionalHealthCenter.kt',
                                'app/src/test/java/com/tabletdiag/ProfessionalActivityHealthTest.kt',
                                'app/src/main/java/com/tabletdiag/ProfessionalReports.kt',
-                               'app/src/main/java/com/tabletdiag/ProfessionalSettings.kt']
-              expected_overlays = 157 if branch == '3.0-ui-redesign' else (140 if branch == '3.0-dev' else 82)
+                               'app/src/main/java/com/tabletdiag/ProfessionalSettings.kt',
+                               'app/src/test/java/com/tabletdiag/ProfessionalStartupIntegrationTest.kt']
+              expected_overlays = 158 if branch == '3.0-ui-redesign' else (140 if branch == '3.0-dev' else 82)
               assert len(protected) == expected_overlays, f'Expected {expected_overlays} protected overlays, found {len(protected)}'
               assert all(root / p in protected and (root / p).is_file() for p in required), 'Missing 2.6 overlay'
               assert sum(p.suffix == '.kt' for p in protected) >= 60, 'Missing Kotlin overlays'
@@ -267,7 +268,7 @@ jobs:
           roots=[ET.parse(p).getroot() for p in glob.glob('app/build/test-results/testDebugUnitTest/TEST-*.xml')]
           assert roots, 'No JUnit XML results'
           counts={k:sum(int(r.get(k,0)) for r in roots) for k in ('tests','failures','errors','skipped')}
-          assert counts['tests']=={'3.0-dev':1317,'3.0-ui-redesign':1377,'2.6-beta':821,'2.5-beta':539,'main':25}[os.environ['GITHUB_REF_NAME']] and all(counts[k]==0 for k in ('failures','errors','skipped')), counts
+          assert counts['tests']=={'3.0-dev':1317,'3.0-ui-redesign':1392,'2.6-beta':821,'2.5-beta':539,'main':25}[os.environ['GITHUB_REF_NAME']] and all(counts[k]==0 for k in ('failures','errors','skipped')), counts
           if os.environ['GITHUB_REF_NAME']=='3.0-ui-redesign':
               professional=[r for r in roots if r.get('name')=='com.tabletdiag.StudioBoxProfessionalDesignTest']
               assert len(professional)==1 and int(professional[0].get('tests',0))==30, 'All 30 professional design and settings tests required'
@@ -275,6 +276,8 @@ jobs:
               assert len(tools_workspace)==1 and int(tools_workspace[0].get('tests',0))==15, 'All 15 professional tools/workspace tests required'
               activity_health=[r for r in roots if r.get('name')=='com.tabletdiag.ProfessionalActivityHealthTest']
               assert len(activity_health)==1 and int(activity_health[0].get('tests',0))==15, 'All 15 professional activity/health tests required'
+              startup=[r for r in roots if r.get('name')=='com.tabletdiag.ProfessionalStartupIntegrationTest']
+              assert len(startup)==1 and int(startup[0].get('tests',0))==15, 'All 15 professional startup integration tests required'
           if os.environ['GITHUB_REF_NAME']=='2.5-beta':
               memory_ui=[r for r in roots if r.get('name')=='com.tabletdiag.MemoryExplorerUiIntegrationTest']
               assert len(memory_ui)==1 and int(memory_ui[0].get('tests',0))==30, 'MemoryExplorerUiIntegrationTest must run all 30 tests'

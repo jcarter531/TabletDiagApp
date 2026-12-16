@@ -1,0 +1,137 @@
+package com.tabletdiag
+
+import java.io.File
+import org.junit.Assert.*
+import org.junit.Test
+
+/** Route/controller contracts plus source-level checks of Android-only mounting.
+ * Physical device, rendering and lifecycle acceptance still require a tablet.
+ */
+class ProfessionalStartupIntegrationTest {
+    private fun source(name: String): String {
+        val path = "src/main/java/com/tabletdiag/$name.kt"
+        return listOf(File(path), File("app", path)).first { it.isFile }.readText()
+    }
+    private fun assertContains(source: String, vararg fragments: String) {
+        fragments.forEach { assertTrue("Missing integration: $it", source.contains(it)) }
+    }
+
+    @Test fun allEightDestinationsHaveUniqueRoundTripRoutes() {
+        val destinations = ProfessionalDestination.values()
+        assertEquals(8, destinations.size)
+        assertEquals(8, destinations.map(::professionalPageForDestination).toSet().size)
+        destinations.forEach {
+            assertEquals(it, professionalDestinationForPage(professionalPageForDestination(it)))
+        }
+    }
+
+    @Test fun everyLegacyScreenRemainsAddressable() {
+        listOf("Dashboard","Intelligence","USB","BLE","Files","Tools","Root","Export",
+            "Reports","Workspace","Discovery","Command Center","W960T","Memory Explorer",
+            "Session History","Health Center","Settings","USB Control").forEach {
+            assertNotNull(it, professionalDestinationForPage(it))
+        }
+    }
+
+    @Test fun professionalToolsDoesNotShadowGuardedNativeTools() {
+        assertEquals("Professional Tools", professionalPageForDestination(ProfessionalDestination.TOOLS))
+        assertEquals("Tools", professionalToolPage(ProfessionalToolRoute.ADB_FASTBOOT))
+        assertEquals(ProfessionalDestination.TOOLS, professionalDestinationForPage("Tools"))
+    }
+
+    @Test fun invalidPageIsNotAddressable() {
+        assertNull(professionalDestinationForPage("unknown fixture"))
+        assertNull(professionalDestinationForPage(""))
+    }
+
+    @Test fun allToolRoutesResolveToReachableHostPages() {
+        val history = mutableListOf<String>()
+        val b = professionalHostToolBindings({history.add(it)}, {})
+        ProfessionalToolRoute.values().forEach { route ->
+            history.clear()
+            assertTrue(route.name, b.has(route))
+            assertTrue(b.open(route))
+            assertEquals(listOf(professionalToolPage(route)), history)
+            assertNotNull(professionalDestinationForPage(history.single()))
+        }
+    }
+
+    @Test fun scannerRefreshesOnceThenOpensInventory() {
+        val actions = mutableListOf<String>()
+        val b = professionalHostToolBindings({actions.add(it)}, {actions.add("refresh")})
+        assertTrue(actions.isEmpty())
+        assertTrue(b.open(ProfessionalToolRoute.SCANNER))
+        assertEquals(listOf("refresh", "Devices"), actions)
+    }
+
+    @Test fun recoveryOpensHealthWithoutRunningScanOrRepair() {
+        val actions = mutableListOf<String>()
+        val b = professionalHostToolBindings({actions.add(it)}, {actions.add("refresh")})
+        assertTrue(b.open(ProfessionalToolRoute.RECOVERY))
+        assertEquals(listOf("Health Center"), actions)
+    }
+
+    @Test fun serialAndAdbFiltersUseActualInterfaceType() {
+        val serial = ProfessionalDeviceRow("s","Bridge","USB serial","USB","Attached")
+        val adb = ProfessionalDeviceRow("a","Android","Android ADB","USB","Attached")
+        assertTrue(professionalDeviceMatches(serial,"Serial"))
+        assertFalse(professionalDeviceMatches(serial,"ADB/Fastboot"))
+        assertTrue(professionalDeviceMatches(adb,"ADB/Fastboot"))
+        assertTrue(professionalDeviceMatches(adb,"USB"))
+        assertFalse(professionalDeviceMatches(adb,"Bluetooth"))
+    }
+
+    @Test fun bluetoothAdvertisementDoesNotMatchUnrelatedTransport() {
+        val row = ProfessionalDeviceRow("b","Advertiser","BLE advertisement","Bluetooth","Observed in scan","-50 dBm")
+        assertTrue(professionalDeviceMatches(row,"All devices"))
+        assertTrue(professionalDeviceMatches(row,"Bluetooth"))
+        assertFalse(professionalDeviceMatches(row,"Ethernet"))
+        assertFalse(professionalDeviceMatches(row,"USB"))
+    }
+
+    @Test fun startupUsesProfessionalThemeAndOneSharedHost() {
+        val s = source("MainActivity")
+        assertContains(s,"setContent {","StudioBoxProfessionalTheme {","StudioBoxProfessionalLogo(Modifier.size(144.dp))",
+            "sharedSessionController=sessionController","sharedCoordinator=coordinator",
+            "sharedIntelligenceCoordinator=intelligenceCoordinator","onBluetoothStatusAction=bluetoothAction")
+        assertEquals(1, Regex("DashboardScreen\\(").findAll(s).count())
+        assertFalse(s.contains("StudioBoxEmblem("))
+    }
+
+    @Test fun hostMountsAllEightProfessionalScreens() {
+        val s = source("DashboardScreen")
+        assertContains(s,"StudioBoxProfessionalShell(","ProfessionalDashboard(","ProfessionalDevices(",
+            "ProfessionalTools(","ProfessionalWorkspace(","ProfessionalActivity(","ProfessionalHealthCenter(",
+            "ProfessionalReports(","ProfessionalSettings(","onSelect={navigate(professionalPageForDestination(it))}")
+    }
+
+    @Test fun actualInventoryAndStaleScanGuardsRemainBound() {
+        val s = source("DashboardScreen")
+        assertContains(s,"hw.devices()","hw.usb.hasPermission(d)","scanEngine.scanResult(token,mac,result.rssi)",
+            "scanToken==token","record?.manufacturerSpecificData","record?.serviceUuids",
+            "onInspect=::inspectProfessionalDevice","Device observation expired; refresh inventory")
+    }
+
+    @Test fun activityUsesBoundedSanitizedHistoryAndExistingExport() {
+        assertContains(source("DashboardScreen"),"coordinator.history.search(HistorySearchQuery(maxResults=200,maxScanBytes=8L*1024*1024))",
+            ".map(::professionalHistoryEvent)","onSanitizedExport={navigate(\"Export\")}",
+            "SessionHistoryWorkspace(coordinator)")
+        assertContains(source("SessionHistoryEngine"),"sanitizeForExport(line)")
+    }
+
+    @Test fun persistentDisarmAndGuardedLegacyConfirmationRemainBound() {
+        val s = source("DashboardScreen")
+        assertContains(s,"onDisarm=::disarmDashboard","WriteGate.disarm(); armed=false",
+            "clearPendingConfirmations()","sessionController.disarmAndRevoke","Confirmation.issue",
+            "writer.write(hw,d","coordinator.sendSerial(checkNotNull(shared),bytes,token)")
+        val shell = source("StudioBoxProfessionalShell")
+        assertFalse(shell.contains("WriteGate.arm("))
+        assertFalse(shell.contains("Confirmation.issue("))
+    }
+
+    @Test fun passiveHealthStartupAndUnknownMetricsRemainExplicit() {
+        assertContains(source("DashboardScreen"),"LaunchedEffect(professionalHealthController){refreshProfessionalHealth(false)}",
+            "s.uncertainInFlightOperationId!=null","professionalRows.size,null,null,null",
+            "Hardware certification: pending","onIncidentDetails={detailIncidentId=it}")
+    }
+}
