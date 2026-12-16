@@ -161,7 +161,9 @@ jobs:
                       'app/src/main/java/com/tabletdiag/ReleaseSignOffCoordinator.kt',
                       'app/src/test/java/com/tabletdiag/ReleasePackagingCertificationTest.kt',
                   ]
-              expected_overlays = 140 if branch in ('3.0-dev','3.0-ui-redesign') else 82
+              if branch == '3.0-ui-redesign':
+                  required += ['app/src/main/java/com/tabletdiag/StudioBoxProfessionalTheme.kt']
+              expected_overlays = 141 if branch == '3.0-ui-redesign' else (140 if branch == '3.0-dev' else 82)
               assert len(protected) == expected_overlays, f'Expected {expected_overlays} protected overlays, found {len(protected)}'
               assert all(root / p in protected and (root / p).is_file() for p in required), 'Missing 2.6 overlay'
               assert sum(p.suffix == '.kt' for p in protected) >= 60, 'Missing Kotlin overlays'
@@ -192,7 +194,7 @@ jobs:
               assert (root / 'app/src/main/assets/studiobox/workspaces.json').is_file()
               assert (root / 'app/src/test/java/com/tabletdiag/Phase4AssetsTest.kt').is_file()
           if branch in ('3.0-dev','3.0-ui-redesign'):
-              assert len(saved) == 140 and all(root / p in saved for p in required), 'Missing protected overlay byte snapshots'
+              assert len(saved) == expected_overlays and all(root / p in saved for p in required), 'Missing protected overlay byte snapshots'
           for p, data in saved.items():
               p.parent.mkdir(parents=True, exist_ok=True)
               assert p.read_bytes() == data, f'Protected overlay changed: {p}'
