@@ -12,7 +12,7 @@ class FinalReleaseSignOffReport(
     val blockingReasons: List<String> = Collections.unmodifiableList(ArrayList(blockingReasons))
 
     init {
-        require(productBanner == "StudioBox 3.0")
+        require(productBanner == "$STUDIOBOX_PRODUCT_NAME — $STUDIOBOX_EDITION_LABEL")
         require(this.summaryBullets.isNotEmpty() && this.summaryBullets.all { it.isNotBlank() })
         require(this.blockingReasons.all { it.isNotBlank() })
         require(isApprovedForRelease == this.blockingReasons.isEmpty())
@@ -21,9 +21,10 @@ class FinalReleaseSignOffReport(
 
 /** Combines supplied release evidence; does not independently certify hardware or scan UI resources. */
 class ReleaseSignOffCoordinator {
-    private val product = "StudioBox 3.0"
+    private val product = STUDIOBOX_PRODUCT_NAME
+    private val banner = "$STUDIOBOX_PRODUCT_NAME — $STUDIOBOX_EDITION_LABEL"
     private val legacy = Regex("""(?<!\d)2\.6(?!\d)""")
-    private val placeholder = Regex("""\bTODO\b|\bcoming\s+soon\b""", RegexOption.IGNORE_CASE)
+    private val placeholder = Regex("""\bTODO\b|\bcoming\s+soon\b|\bplaceholder\b""", RegexOption.IGNORE_CASE)
     private val brand = Regex("""\bStudioBox\s+\d+(?:\.\d+)*\b""", RegexOption.IGNORE_CASE)
 
     fun evaluate(
@@ -62,6 +63,6 @@ class ReleaseSignOffCoordinator {
             "Security certification: " + if (securityReport.allInvariantsPassed && securityReport.productIdentity == product) "PASS" else "BLOCKED",
             "Build hardening: " + if (hardeningReport.isReleaseCompliant && hardeningReport.evidence.productIdentity == product) "PASS" else "BLOCKED"
         )
-        return FinalReleaseSignOffReport(reasons.isEmpty(), product, summary, reasons)
+        return FinalReleaseSignOffReport(reasons.isEmpty(), banner, summary, reasons)
     }
 }
