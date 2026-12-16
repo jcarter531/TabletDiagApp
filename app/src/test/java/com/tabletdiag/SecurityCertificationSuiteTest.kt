@@ -55,15 +55,19 @@ class SecurityCertificationSuiteTest {
         assertFalse(report(emptyList()).allInvariantsPassed)
     }
     private suspend fun connected(c: CentralSessionController): Long {
-        val g = c.beginSession("USB", "target")
+        val g = c.beginSession("USB_SERIAL", "target")
         assertTrue(c.markConnected(g))
         return g
     }
     private fun session(block: suspend (CentralSessionController, Long) -> Unit) = runBlocking {
+        WriteGate.disarm()
         val c = CentralSessionController()
-        try { block(c, connected(c)) } finally { c.shutdown(); WriteGate.disarm() }
+        try { block(c, connected(c)) } finally {
+            try { c.shutdown() } finally { WriteGate.disarm() }
+        }
     }
     private suspend fun arm(c: CentralSessionController, g: Long) {
+        WriteGate.arm("target")
         assertTrue(c.armSession(g, "target"))
         assertEquals(CentralAuthorizationState.ARMED, c.state.value.authorizationState)
     }
@@ -80,7 +84,8 @@ class SecurityCertificationSuiteTest {
         var calls = 0
         assertTrue(c.addRevocationListener { calls++ })
         c.disarmAndRevoke("fixture")
-        assertEquals(CentralAuthorizationState.DISARMED, c.state.value.authorizationState)
+        assertEquals(CentralAuthorizationState.REVOKED, c.state.value.authorizationState)
+        assertFalse(WriteGate.allowed("target", true))
         assertTrue(c.state.value.generation > g)
         assertEquals(1, calls)
     }
@@ -88,7 +93,8 @@ class SecurityCertificationSuiteTest {
         arm(c, g)
         c.onTransportDisconnected(g)
         assertEquals(CentralConnectionState.DISCONNECTED, c.state.value.connectionState)
-        assertEquals(CentralAuthorizationState.DISARMED, c.state.value.authorizationState)
+        assertEquals(CentralAuthorizationState.REVOKED, c.state.value.authorizationState)
+        assertFalse(WriteGate.allowed("target", true))
         assertTrue(c.state.value.generation > g)
     }
     @Test fun uncertainOperationRevokes() = session { c, g ->
