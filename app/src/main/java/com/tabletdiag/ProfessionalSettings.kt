@@ -19,13 +19,45 @@ data class ProfessionalSettingsState(
     val loggingHealthy: Boolean? = null
 )
 
+/** Presentation preference only; never changes authorization or enables an operation. */
+fun professionalWorkspaceGuidance(page: String): String? = when (page) {
+    "Dashboard" -> "Start by scanning for attached devices. Detection does not verify the downstream target."
+    "USB" -> "Select your USB device and grant Android permission. A serial bridge is not the target device."
+    "BLE" -> "Start a Bluetooth scan and select a device. Compatible services must be verified before communicating."
+    "Intelligence" -> "Inspect device evidence and saved profiles. Restored information must be verified for this session."
+    "Discovery", "Command Center", "W960T" -> "Use independently verified operations. Review the actual device response before continuing."
+    "Memory Explorer" -> "Inspect available storage or partition information. Unknown access remains unavailable."
+    "Files" -> "Use the Android document picker to choose a destination. Existing write checks still apply."
+    "Tools" -> "Choose the tool that matches the device interface. Connecting does not authorize writes."
+    "Root" -> "Root diagnostics require actual root access and do not establish target write access."
+    "Reports" -> "Generate a sanitized report from available observations. Unknown outcomes remain unknown."
+    "Session History", "Export" -> "Review recorded device sessions and choose a destination for sanitized exports."
+    "Health Center" -> "Refresh available service observations. A service check is not physical hardware certification."
+    "Settings" -> "Change display guidance or review authorization and saved profiles."
+    "USB Control" -> "Review the selected target and transfer details. Existing authorization and confirmation are mandatory."
+    "Workspace" -> "Use private local storage and the document pickers for imports and exports."
+    else -> null
+}
+
+/** Display stored metadata only. It is never an identity or authorization proof. */
+fun professionalSavedProfileLabel(snapshot: DeviceIntelligenceDatabase.Snapshot?): String {
+    if (snapshot == null) return "No saved profile available"
+    val record = snapshot.record
+    val label = (record.runtimeIdentity?.targetModel ?: record.hardware.downstream?.model
+        ?: record.hardware.directDevice?.model)?.filterNot { it.isISOControl() }?.trim()?.take(80)
+    return if (label.isNullOrBlank()) "Saved profile • revalidation required"
+        else "$label • saved metadata, revalidation required"
+}
+
 @Composable
 fun ProfessionalSettings(
     state: ProfessionalSettingsState,
     onGuidedMode: ((Boolean) -> Unit)? = null,
     onDisarm: (() -> Unit)? = null,
     onOpenDiagnostics: (() -> Unit)? = null,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onOpenProfiles: (() -> Unit)? = null,
+    onOpenIntelligence: (() -> Unit)? = null
 ) {
     Column(modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text("Settings", style = MaterialTheme.typography.headlineMedium)
@@ -33,11 +65,13 @@ fun ProfessionalSettings(
         ProfessionalPanel("Application", Modifier.fillMaxWidth()) {
             Text("Build: " + (state.buildLabel ?: "Unavailable"))
             Text("Profile: " + (state.profileLabel ?: "Unavailable"))
-            Text("Appearance: Professional dark theme")
+            ProfessionalAction("View saved device profiles", onOpenProfiles != null, { onOpenProfiles?.invoke() })
+            ProfessionalAction("Open device intelligence", onOpenIntelligence != null, { onOpenIntelligence?.invoke() })
+            Text("Settings appearance: Professional dark theme")
             Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text("Guided mode")
-                    Text(if (state.guidedMode == null) "Unavailable" else "Easy English guidance")
+                    Text(if (state.guidedMode == null) "Unavailable" else "Show Easy English tips in workspaces")
                 }
                 if (state.guidedMode != null) {
                     Switch(checked = state.guidedMode, onCheckedChange = { onGuidedMode?.invoke(it) },
