@@ -333,6 +333,59 @@ import kotlinx.coroutines.withContext
    runCatching{context.packageManager.getPackageInfo(context.packageName,0).versionName}.getOrNull()
  }
  val professionalGateArmed=armed || bleArmed || centralSnapshot.authorizationState==CentralAuthorizationState.ARMED
+ // This preference only controls optional guidance; all hardware/security paths stay identical.
+ val guidancePreferences=remember(rootContext){runCatching{rootContext.getSharedPreferences("professional-ui",android.content.Context.MODE_PRIVATE)}.getOrNull()}
+ var guidedMode by remember { mutableStateOf<Boolean?>(null) }
+ var guidanceSaving by remember { mutableStateOf(false) }
+ LaunchedEffect(guidancePreferences){
+   guidedMode=withContext(Dispatchers.IO){runCatching{guidancePreferences?.getBoolean("guided-mode",true)}.getOrNull()}
+ }
+ fun changeGuidance(enabled:Boolean){
+   if(guidanceSaving || guidedMode==null)return
+   val preferences=guidancePreferences ?: return
+   guidanceSaving=true
+   scope.launch {
+     try {
+       val saved=withContext(Dispatchers.IO){preferences.edit().putBoolean("guided-mode",enabled).commit()}
+       if(saved){guidedMode=enabled;setStatus("Guidance preference saved")}
+       else setStatus("Could not save guidance preference")
+     } catch(e:kotlinx.coroutines.CancellationException){throw e}
+     catch(_:Exception){setStatus("Could not save guidance preference")}
+     finally{guidanceSaving=false}
+   }
+ }
+ var savedProfileObservation by remember { mutableStateOf<Pair<java.util.UUID,String>?>(null) }
+ LaunchedEffect(page,active?.generation){
+   savedProfileObservation=null
+   if(page=="Settings"){
+     val observed=active
+     if(observed!=null){
+       try {
+         val label=withContext(Dispatchers.IO){
+           if(!coordinator.currentBinding(observed)) "Saved metadata unavailable: device changed"
+           else {
+             val restored=intelligenceCoordinator.refresh()?.takeIf{
+               it.record.deviceFolder==observed.scope.identity.folderName
+             }
+             if(coordinator.currentBinding(observed)) professionalSavedProfileLabel(restored)
+             else "Saved metadata unavailable: device changed"
+           }
+         }
+         if(active?.generation==observed.generation){
+           savedProfileObservation=observed.generation to label
+         }
+       } catch(e:kotlinx.coroutines.CancellationException){throw e}
+       catch(_:Exception){
+         if(active?.generation==observed.generation){
+           savedProfileObservation=observed.generation to "Saved metadata unavailable"
+         }
+       }
+     }
+   }
+ }
+ val professionalProfileLabel=active?.let { binding ->
+   savedProfileObservation?.takeIf{it.first==binding.generation}?.second ?: "Checking saved metadata"
+ } ?: "No active device profile"
  if(controlConfirm) AlertDialog(onDismissRequest={controlConfirm=false},title={Text("Confirm outbound USB control")},text={Text("Target: "+device?.let{WriteGate.identity(it)}+"\nSetup: "+controlSpec+"\nPayload: "+controlData)},dismissButton={TextButton(onClick={controlConfirm=false}){Text("Cancel")}},confirmButton={Button(onClick={controlConfirm=false;val d=device;val spec=controlSpec;val data=controlData;task{check(d!=null);val a=spec.trim().split(Regex(" +")).map{it.toInt(16)};require(a.size==4);val b=data.trim().split(Regex(" +")).filter{it.isNotEmpty()}.map{require(it.length==2);it.toInt(16).toByte()}.toByteArray();val writer=UsbControlWriter(context);val token=Confirmation.issue(WriteGate.identity(d),writer.action(a[0],a[1],a[2],a[3],b));writer.write(hw,d,a[0],a[1],a[2],a[3],b,token);setStatus("Control transfer completed")}}){Text("Send")}})
  if(armDialog) AlertDialog(onDismissRequest={armDialog=false},title={Text("Arm USB writes?")},text={Text(device?.let{ "Target: "+WriteGate.identity(it)+" • "+runCatching{it.serialNumber}.getOrNull() } ?: "No target")},confirmButton={Button(onClick={device?.let{if(hw.usb.hasPermission(it)){WriteGate.arm(WriteGate.identity(it));armed=true}};armDialog=false}){Text("Arm")}},dismissButton={TextButton(onClick={armDialog=false}){Text("Cancel")}})
 
@@ -344,7 +397,7 @@ import kotlinx.coroutines.withContext
  Row(Modifier.weight(1f).fillMaxWidth().background(MaterialTheme.colorScheme.background).padding(12.dp),horizontalArrangement=Arrangement.spacedBy(12.dp)) {
  Column(Modifier.width(184.dp).border(1.dp,MaterialTheme.colorScheme.outline,MaterialTheme.shapes.medium).padding(10.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(8.dp)){StudioBoxEmblem(Modifier.fillMaxWidth().height(112.dp)); Text("StudioBox 2.6 Beta",color=MaterialTheme.colorScheme.primary,style=MaterialTheme.typography.titleLarge); listOf("Dashboard","Intelligence","USB","BLE","Files","Tools","Root","Export","Reports","Workspace","Discovery","Command Center","W960T","Memory Explorer","Session History","Health Center","Settings","USB Control").forEach { name -> FilledTonalButton(onClick={navigate(name)}, modifier=Modifier.fillMaxWidth().heightIn(min=48.dp), colors=ButtonDefaults.filledTonalButtonColors(containerColor=if(page==name) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant)){Text(name)} };  OutlinedButton(onClick={val generation=sessionController.state.value.generation;WriteGate.disarm();intelligenceCoordinator.cancel();clearPendingConfirmations();coordinator.reset();shared=null;attachmentKey=null;selected="";cleanupEpoch++;armed=false;pending=null;task{serial.close()};scope.launch { sessionController.onTransportDisconnected(generation, "user_disconnect") };setStatus("Disconnected")}){Text("Disconnect")} }
  val professionalPage=page in setOf("Reports","Settings","Health Center")
- Column(Modifier.weight(1f).fillMaxHeight().then(if(professionalPage) Modifier else Modifier.verticalScroll(scrolls.getOrPut(page){ScrollState(0)})),verticalArrangement=Arrangement.spacedBy(8.dp)) { Text(if(page=="USB") (if(device==null) "Select a USB device" else deviceKind(device)) else status,color=MaterialTheme.colorScheme.primary); when(page){
+ Column(Modifier.weight(1f).fillMaxHeight().then(if(professionalPage) Modifier else Modifier.verticalScroll(scrolls.getOrPut(page){ScrollState(0)})),verticalArrangement=Arrangement.spacedBy(8.dp)) { Text(if(page=="USB") (if(device==null) "Select a USB device" else deviceKind(device)) else status,color=MaterialTheme.colorScheme.primary); if(guidedMode==true){professionalWorkspaceGuidance(page)?.let{Text(it,style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)}}; when(page){
   "Dashboard" -> {
     Text("StudioBox 2.6 Beta",style=MaterialTheme.typography.titleMedium); Text("Dashboard",style=MaterialTheme.typography.headlineLarge)
     Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(12.dp)){ OutlinedCard(Modifier.weight(1f),border=BorderStroke(1.dp,MaterialTheme.colorScheme.outline)){Column(Modifier.padding(16.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){Text("Connected USB devices: "+devices.size); Button(onClick={refresh++}){Text("Scan devices")}; devices.forEach{d->OutlinedButton(onClick={selected=d.deviceName;navigate("USB")}){Text(deviceKind(d)+" • "+ "%04X:%04X".format(d.vendorId,d.productId))}}}}
@@ -408,10 +461,12 @@ import kotlinx.coroutines.withContext
   "Settings" -> {
      StudioBoxProfessionalTheme {
        ProfessionalSettings(
-         ProfessionalSettingsState(professionalBuildLabel,null,professionalGateArmed,
-           shared?.let{true},null,reportLoggingHealthy),
+         ProfessionalSettingsState(professionalBuildLabel,professionalProfileLabel,professionalGateArmed,
+           shared?.let{true},guidedMode,reportLoggingHealthy),
+         onGuidedMode=if(!guidanceSaving && guidedMode!=null) ({enabled->changeGuidance(enabled)}) else null,
          onDisarm=::disarmDashboard,onOpenDiagnostics={navigate("Health Center")},
-         modifier=Modifier.weight(1f).fillMaxWidth())
+         modifier=Modifier.weight(1f).fillMaxWidth(),
+         onOpenProfiles={navigate("Session History")},onOpenIntelligence={navigate("Intelligence")})
      }
      TextButton(onClick={navigate("USB Control")}){Text("Open guarded USB control")}
    }
