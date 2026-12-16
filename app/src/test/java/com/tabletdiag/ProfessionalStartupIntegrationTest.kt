@@ -129,6 +129,34 @@ class ProfessionalStartupIntegrationTest {
         assertFalse(shell.contains("Confirmation.issue("))
     }
 
+    @Test fun globalDisarmRevokesCoordinatorOwnedBleAndStandaloneGate() {
+        val dashboard = source("DashboardScreen").substringAfter("fun disarmDashboard(){")
+            .substringBefore("// The professional pages")
+        assertContains(dashboard,"WriteGate.disarm()", "coordinator.disarmWrites()",
+            "serial.disarmBluetooth()", "bleArmed=false", "clearPendingConfirmations()",
+            "sessionController.disarmAndRevoke")
+        val coordinator = source("StudioBox25Coordinator").substringAfter("@Synchronized fun disarmWrites()")
+            .substringBefore("/** Call from the USB detach receiver")
+        assertContains(coordinator,"WriteGate.disarm()", "if (bleAddress != null) reset()")
+        assertContains(source("StudioBox25Coordinator"),"serialOwner = null", "owner?.close()")
+        assertContains(source("SerialConsoleManager"),"if (gatt != null) close() else bleAuthorization.disarm()")
+    }
+
+    @Test fun shellDisarmAlsoRevokesBothExternalGatesAndCancelsLearning() {
+        val shell = source("StudioBox30ShellController").substringAfter("suspend fun onDisarmRequested()")
+            .substringBefore("suspend fun onDisconnectRequested()")
+        assertContains(shell,"WriteGate.disarm()", "coordinator.disarmWrites()",
+            "intelligenceCoordinator.cancel()", "finally { sessionController.disarmAndRevoke")
+    }
+
+    @Test fun queuedBleArmRetainsTheConfirmedScopeNotAReplacementSession() {
+        assertContains(source("DashboardScreen"),"val target=bleTarget;val expected=shared;task",
+            "coordinator.armBle(checkNotNull(expected))")
+        val coordinator = source("StudioBox25Coordinator").substringAfter("@Synchronized fun armBle(expected: Scope)")
+            .substringBefore("@Synchronized fun revokeSerial")
+        assertContains(coordinator,"check(current(expected))", "checkNotNull(serialOwner).armBluetooth(address)")
+    }
+
     @Test fun passiveHealthStartupAndUnknownMetricsRemainExplicit() {
         assertContains(source("DashboardScreen"),"LaunchedEffect(professionalHealthController){refreshProfessionalHealth(false)}",
             "s.uncertainInFlightOperationId!=null","professionalRows.size,null,null,null",

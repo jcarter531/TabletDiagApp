@@ -138,7 +138,7 @@ import kotlinx.coroutines.withContext
    kotlinx.coroutines.delay(250)
  } }
  var bleArmDialog by remember { mutableStateOf(false) }
- if(bleArmDialog) AlertDialog(onDismissRequest={bleArmDialog=false},title={Text("Authorize BLE writes?")},text={Text(bleTarget ?: "No target")},dismissButton={TextButton(onClick={bleArmDialog=false}){Text("Cancel")}},confirmButton={Button(onClick={bleArmDialog=false;val target=bleTarget;task{check(target!=null);coordinator.armBle(checkNotNull(shared))}}){Text("Authorize")}})
+ if(bleArmDialog) AlertDialog(onDismissRequest={bleArmDialog=false},title={Text("Authorize BLE writes?")},text={Text(bleTarget ?: "No target")},dismissButton={TextButton(onClick={bleArmDialog=false}){Text("Cancel")}},confirmButton={Button(onClick={bleArmDialog=false;val target=bleTarget;val expected=shared;task{check(target!=null);coordinator.armBle(checkNotNull(expected))}}){Text("Authorize")}})
 
 
  var fileWriteText by remember{mutableStateOf("")}; var fileWriteUri by remember{mutableStateOf<android.net.Uri?>(null)}; var fileWriteConfirm by remember{mutableStateOf(false)}; var fileLocation by remember{mutableStateOf("No folder selected")}
@@ -228,6 +228,10 @@ import kotlinx.coroutines.withContext
  }
  fun disarmDashboard(){
    WriteGate.disarm(); armed=false
+   coordinator.disarmWrites()
+   serial.disarmBluetooth()
+   bleArmed=false
+   if(bleTarget!=null){bleTarget=null;shared=null;active=null;liveState=SerialBleConnectionEngine.State.Disconnected}
    intelligenceCoordinator.cancel(); clearPendingConfirmations()
    scope.launch { sessionController.disarmAndRevoke("user_disarm") }
  }

@@ -404,6 +404,15 @@ class StudioBox25Coordinator(context: Context) : AutoCloseable {
         }
     }
 
+    /** Global disarm must cover the separate coordinator-owned Bluetooth gate as well as USB.
+     * BLE revocation disconnects the owned transport (its existing fail-closed behavior).
+     * A USB attachment remains available for read-only work.
+     */
+    @Synchronized fun disarmWrites() {
+        WriteGate.disarm()
+        if (bleAddress != null) reset()
+    }
+
     /** Call from the USB detach receiver; unrelated detach events do not end the session. */
     @Synchronized fun onDetach(detached: UsbDevice) {
         if (device?.let { WriteGate.identity(it) == WriteGate.identity(detached) } == true) reset()
