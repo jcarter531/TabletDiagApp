@@ -38,13 +38,13 @@ class ReleasePackagingCertificationTest {
         val report = evaluate()
         assertTrue(report.isApprovedForRelease)
         assertTrue(report.blockingReasons.isEmpty())
-        assertEquals(product, report.productBanner)
+        assertEquals(edition, report.productBanner)
         assertEquals(listOf("Branding audit: PASS", "Feature accountability: PASS",
             "Security certification: PASS", "Build hardening: PASS"), report.summaryBullets)
     }
-    @Test fun editionCopyAcceptedButBannerRemainsCanonical() {
+    @Test fun editionCopyAcceptedAndBannerIncludesEdition() {
         assertTrue(evaluate(listOf(product, edition)).isApprovedForRelease)
-        assertEquals(product, evaluate().productBanner)
+        assertEquals(edition, evaluate().productBanner)
         blocked(evaluate(listOf(edition)), "Exact StudioBox 3.0 product banner is missing.")
     }
     @Test fun legacyVersionRejected() = blocked(evaluate(listOf(product, "2.6")),
@@ -70,9 +70,9 @@ class ReleasePackagingCertificationTest {
         for (copy in listOf("coming soon", "Coming Soon", "coming   soon"))
             blocked(evaluate(listOf(product, copy)), "Placeholder release string at index 1.")
     }
-    @Test fun literalPlaceholderCoverageGap() {
-        // Characterization: current production regex does not reject this literal.
-        assertTrue(evaluate(listOf(product, "placeholder")).isApprovedForRelease)
+    @Test fun literalPlaceholderRejected() {
+        for (copy in listOf("placeholder", "PLACEHOLDER", "Placeholder text"))
+            blocked(evaluate(listOf(product, copy)), "Placeholder release string at index 1.")
     }
     @Test fun blankCopyRejected() {
         for (copy in listOf("", " ", "\t"))
@@ -112,30 +112,30 @@ class ReleasePackagingCertificationTest {
         assertEquals(first.summaryBullets, second.summaryBullets)
     }
     @Test fun inconsistentApprovalRejected() {
-        rejects { FinalReleaseSignOffReport(true, product, listOf("Summary"), listOf("Blocked")) }
-        rejects { FinalReleaseSignOffReport(false, product, listOf("Summary"), emptyList()) }
+        rejects { FinalReleaseSignOffReport(true, edition, listOf("Summary"), listOf("Blocked")) }
+        rejects { FinalReleaseSignOffReport(false, edition, listOf("Summary"), emptyList()) }
     }
     @Test fun invalidBannerRejected() {
-        for (banner in listOf("", "StudioBox 2.6", edition))
+        for (banner in listOf("", "StudioBox 2.6", product))
             rejects { FinalReleaseSignOffReport(true, banner, listOf("Summary"), emptyList()) }
     }
     @Test fun invalidSummaryRejected() {
-        rejects { FinalReleaseSignOffReport(true, product, emptyList(), emptyList()) }
-        rejects { FinalReleaseSignOffReport(true, product, listOf(" "), emptyList()) }
+        rejects { FinalReleaseSignOffReport(true, edition, emptyList(), emptyList()) }
+        rejects { FinalReleaseSignOffReport(true, edition, listOf(" "), emptyList()) }
     }
     @Test fun blankReasonRejected() {
-        rejects { FinalReleaseSignOffReport(false, product, listOf("Summary"), listOf(" ")) }
+        rejects { FinalReleaseSignOffReport(false, edition, listOf("Summary"), listOf(" ")) }
     }
     @Test fun defensiveCopies() {
         val summary = mutableListOf("Summary")
         val reasons = mutableListOf("Blocked")
-        val report = FinalReleaseSignOffReport(false, product, summary, reasons)
+        val report = FinalReleaseSignOffReport(false, edition, summary, reasons)
         summary.clear(); reasons.clear()
         assertEquals(listOf("Summary"), report.summaryBullets)
         assertEquals(listOf("Blocked"), report.blockingReasons)
     }
     @Test fun unmodifiableCollections() {
-        val report = FinalReleaseSignOffReport(false, product, listOf("Summary"), listOf("Blocked"))
+        val report = FinalReleaseSignOffReport(false, edition, listOf("Summary"), listOf("Blocked"))
         for (items in listOf(report.summaryBullets, report.blockingReasons)) {
             try { (items as MutableList<String>).clear(); fail("Expected immutable list") }
             catch (_: UnsupportedOperationException) {}
