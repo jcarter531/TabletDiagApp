@@ -239,6 +239,21 @@ import kotlinx.coroutines.withContext
  }
  val professionalHealth by professionalHealthController.healthSnapshot.collectAsState()
  val professionalIncidents by professionalHealthController.incidentSnapshot.collectAsState()
+ val resourceSampler=remember(rootContext){ProfessionalResourceSampler(rootContext)}
+ var professionalResourceSamples by remember { mutableStateOf<List<ProfessionalHealthSample>>(emptyList()) }
+ // Read Android system observations only while Health Center is visible; do not poll hardware.
+ LaunchedEffect(page,resourceSampler){
+   if(page=="Health Center"){
+     while(true){
+       val observation=withContext(Dispatchers.IO){resourceSampler.sample()}
+       if(observation!=null)professionalResourceSamples=professionalAppendResourceSample(professionalResourceSamples,observation)
+       kotlinx.coroutines.delay(30000)
+     }
+   }
+ }
+ val latestResourceMetrics=professionalResourceSamples.lastOrNull()?.takeIf{
+   System.currentTimeMillis()-it.epochMs in 0L..65000L
+ }?.metrics
  var professionalHealthReady by remember { mutableStateOf(false) }
  var professionalHealthBusy by remember { mutableStateOf(false) }
  DisposableEffect(professionalHealthController){onDispose{
@@ -420,6 +435,66 @@ import kotlinx.coroutines.withContext
    setStatus("Device observation expired; refresh inventory")
  }
  val professionalBindings=professionalHostToolBindings(::navigate,{refresh++})
+
+ // Private project metadata is deliberately independent from the device/session owner.
+ val projectStore=remember(rootContext){ProfessionalProjectStore(java.io.File(rootContext.noBackupFilesDir,"professional-projects"))}
+ var projectArchive by remember { mutableStateOf<ProfessionalProjectArchive?>(null) }
+ var projectBusy by remember { mutableStateOf(false) }
+ var projectReload by remember { mutableIntStateOf(0) }
+ var projectMessage by remember { mutableStateOf("Loading local projects") }
+ var createProjectDialog by remember { mutableStateOf(false) }
+ var openProjectDialog by remember { mutableStateOf(false) }
+ var projectName by remember { mutableStateOf("") }
+ var projectObjective by remember { mutableStateOf("") }
+ LaunchedEffect(projectStore,projectReload){
+   projectBusy=true
+   try {
+     projectArchive=withContext(Dispatchers.IO){projectStore.load()}
+     projectMessage="Projects stored locally on this tablet"
+   } catch(e:kotlinx.coroutines.CancellationException){throw e}
+   catch(_:Exception){projectArchive=null;projectMessage="Project archive unavailable; existing data was not replaced"}
+   finally{projectBusy=false}
+ }
+ fun changeLocalProject(action:()->ProfessionalProjectArchive){
+   if(projectBusy || projectArchive==null)return
+   projectBusy=true
+   scope.launch {
+     try {
+       projectArchive=withContext(Dispatchers.IO){action()}
+       projectMessage="Local project selection saved"
+     } catch(e:kotlinx.coroutines.CancellationException){throw e}
+     catch(_:Exception){projectMessage="Project change could not be saved; existing archive retained"}
+     finally{projectBusy=false}
+   }
+ }
+ if(createProjectDialog){
+   val valid=projectName.trim().isNotBlank() && projectName.trim().length<=80 &&
+     projectName.none{it.isISOControl()} && projectObjective.trim().length<=512 && projectObjective.none{it.isISOControl()}
+   AlertDialog(onDismissRequest={createProjectDialog=false},title={Text("New local project")},
+     text={Column(verticalArrangement=Arrangement.spacedBy(8.dp)){
+       OutlinedTextField(projectName,{projectName=it.take(80)},label={Text("Project name")},singleLine=true)
+       OutlinedTextField(projectObjective,{projectObjective=it.take(512)},label={Text("Objective (optional)")},singleLine=true)
+       Text("Project metadata does not connect or authorize a device.")
+     }},dismissButton={TextButton(onClick={createProjectDialog=false}){Text("Cancel")}},
+     confirmButton={Button(enabled=valid && !projectBusy,onClick={
+       val name=projectName;val objective=projectObjective;createProjectDialog=false
+       changeLocalProject{projectStore.create(name,objective)}
+     }){Text("Create")}})
+ }
+ if(openProjectDialog){
+   AlertDialog(onDismissRequest={openProjectDialog=false},title={Text("Open local project")},
+     text={Column(Modifier.heightIn(max=360.dp).verticalScroll(rememberScrollState())){
+       val state=projectArchive
+       if(state==null)Text("Project archive unavailable")
+       else if(state.projects.isEmpty())Text("No saved projects; create one in Workspace.")
+       else state.projects.forEach{project->
+         TextButton(enabled=!projectBusy,onClick={
+           openProjectDialog=false;changeLocalProject{projectStore.select(project.id)}
+         }){Text(project.name+if(state.activeId==project.id) " · Active" else "")}
+       }
+     }},confirmButton={TextButton(onClick={openProjectDialog=false}){Text("Cancel")}})
+ }
+
  var activityHistory by remember { mutableStateOf<List<ProfessionalActivityEvent>?>(null) }
  var activityLoading by remember { mutableStateOf(false) }
  var activityReload by remember { mutableIntStateOf(0) }
@@ -556,11 +631,12 @@ import kotlinx.coroutines.withContext
     StudioBoxProfessionalTheme {
       Column(Modifier.weight(1f).fillMaxWidth(),verticalArrangement=Arrangement.spacedBy(8.dp)){
         Text("Refresh checks available service adapters only; physical diagnostics require their existing workspaces.")
+        Text("Resource samples are collected while Health Center is visible; gaps do not indicate zero use.")
         ProfessionalHealthCenter(
           health=professionalHealth.takeIf{professionalHealthReady},
           incidents=professionalIncidents.takeIf{professionalHealthReady},
           snapshot=centralSnapshot,
-          devices=professionalRows,
+          devices=professionalRows,metrics=latestResourceMetrics,samples=professionalResourceSamples,
           onRefresh=if(!professionalHealthBusy && !busy && !professionalGateArmed && !centralSnapshot.isOperationInFlight &&
             centralSnapshot.uncertainInFlightOperationId==null) ({refreshProfessionalHealth()}) else null,
           onIncidentDetails={detailIncidentId=it},
@@ -576,8 +652,18 @@ import kotlinx.coroutines.withContext
   "Session History" -> { SessionHistoryWorkspace(coordinator) }
   "Workspace" -> {
     Text("Private app storage • document pickers for imports and exports · "+context.filesDir.usableSpace+" bytes available")
-    ProfessionalWorkspace(centralSnapshot,professionalBindings,onViewHistory={navigate("Session History")},
-      modifier=Modifier.weight(1f).fillMaxWidth())
+    Text(projectMessage)
+    if(projectArchive?.projects?.size==ProfessionalProjectStore.MAX_PROJECTS)Text("Local project capacity reached")
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())){
+      if(projectArchive==null && !projectBusy)TextButton(onClick={projectReload++}){Text("Reload projects")}
+      if(projectArchive?.activeProject!=null)
+        TextButton(enabled=!projectBusy,onClick={changeLocalProject{projectStore.closeProject()}}){Text("Close project")}
+    }
+    ProfessionalWorkspace(centralSnapshot,professionalBindings,project=projectArchive?.activeProject?.context(),
+      onNewProject=if(!projectBusy && projectArchive?.projects?.size?.let{it<ProfessionalProjectStore.MAX_PROJECTS}==true)
+        ({projectName="";projectObjective="";createProjectDialog=true})else null,
+      onOpenProject=if(!projectBusy && projectArchive!=null)({openProjectDialog=true})else null,
+      onViewHistory={navigate("Session History")},modifier=Modifier.weight(1f).fillMaxWidth())
   }
   "Settings" -> {
      StudioBoxProfessionalTheme {

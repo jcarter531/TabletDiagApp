@@ -69,7 +69,7 @@ fun ProfessionalWorkspace(
             Text("Session: " + (snapshot.sessionId ?: "None"))
             Text("Started: " + (project?.startedLabel ?: "Unavailable"))
             Text("Objective: " + (project?.objective ?: "Unavailable"))
-            if (onNewProject == null || onOpenProject == null) Text("Project management backend not bound.")
+            if (onNewProject == null || onOpenProject == null) Text("One or more project actions are currently unavailable; check the workspace status.")
         }
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             val devicePanel: @Composable (Modifier) -> Unit = { m ->
