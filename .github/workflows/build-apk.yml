@@ -169,8 +169,9 @@ jobs:
                                'app/src/main/java/com/tabletdiag/ProfessionalSidebar.kt',
                                'app/src/main/java/com/tabletdiag/ProfessionalShellBars.kt',
                                'app/src/main/java/com/tabletdiag/StudioBoxProfessionalShell.kt',
-                               'app/src/main/java/com/tabletdiag/ProfessionalDashboard.kt']
-              expected_overlays = 148 if branch == '3.0-ui-redesign' else (140 if branch == '3.0-dev' else 82)
+                               'app/src/main/java/com/tabletdiag/ProfessionalDashboard.kt',
+                               'app/src/main/java/com/tabletdiag/ProfessionalDevices.kt']
+              expected_overlays = 149 if branch == '3.0-ui-redesign' else (140 if branch == '3.0-dev' else 82)
               assert len(protected) == expected_overlays, f'Expected {expected_overlays} protected overlays, found {len(protected)}'
               assert all(root / p in protected and (root / p).is_file() for p in required), 'Missing 2.6 overlay'
               assert sum(p.suffix == '.kt' for p in protected) >= 60, 'Missing Kotlin overlays'
