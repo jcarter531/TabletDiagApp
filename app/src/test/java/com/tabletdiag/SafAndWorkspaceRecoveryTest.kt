@@ -62,7 +62,22 @@ class SafAndWorkspaceRecoveryTest {
     @Test fun importDashboardContract(){has("DashboardScreen","engine.importFromSaf","importCancel.set(true)","activity?.acceptSafResult")}
     @Test fun treeExportContract(){has("SessionExportManager","ACTION_OPEN_DOCUMENT_TREE","DocumentsContract.createDocument","DocumentsContract.isTreeUri","deleteDocument")}
     @Test fun verifiedExportContract(){has("SessionExportManager","writeVerified(context,p,uri)","verifySaved(context,p,uri)","MessageDigest.isEqual(digest.digest()")}
-    @Test fun sharedExportWorkspace(){has("DashboardScreen","\"Export\",\"Reports\" -> { SessionHistoryWorkspace(coordinator) }","\"Session History\" -> { SessionHistoryWorkspace(coordinator) }","exporter.saveToSafTree","exporter.saveToSaf")}
+    @Test fun sharedExportWorkspace(){
+        val s=source("DashboardScreen")
+        has("DashboardScreen","\"Export\" -> { SessionHistoryWorkspace(coordinator) }",
+            "\"Session History\" -> { SessionHistoryWorkspace(coordinator) }",
+            "exporter.saveToSafTree","exporter.saveToSaf")
+        // Reports now has its own sanitized archive; do not lose its original session-export access.
+        val reports=s.substringAfter("\n  \"Reports\" -> {","").substringBefore("\n  \"Health Center\" -> {")
+        assertTrue("Reports must open the professional report workspace",reports.contains("ProfessionalReports("))
+        assertTrue("Reports must still link to the shared session history/export workspace",
+            reports.contains("TextButton(onClick={navigate(\"Session History\")})"))
+        assertTrue("Report export must use the explicit document destination",
+            reports.contains("professionalReportDestination.launch("))
+        has("DashboardScreen","ActivityResultContracts.CreateDocument(\"application/json\")",
+            "uri.scheme!=\"content\"","professionalReportJson(report).toString(2)")
+        has("ProfessionalReports","requireProfessionalSanitizedReport(report)","report.verifyChecksum()")
+    }
     @Test fun pickerCancellationContract(){has("MainActivity","if(uri==null)","Document selection cancelled","safOperation=null")}
     @Test fun recreationContract(){has("MainActivity","override fun onSaveInstanceState","recoverSafState(savedInstanceState)","saf.kind","saf.phase","select again and review export preview")}
     @Test fun staleResultContract(){has("MainActivity","operation.id!=id","operation.phase!=SafPhase.PICKING","checkUriPermission")}
