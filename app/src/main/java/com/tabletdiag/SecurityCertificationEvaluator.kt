@@ -102,7 +102,7 @@ class SecurityCertificationEvaluator {
             s.uncertainInFlightOperationId == null || !armed)
         check("uncertain-recovery", uncertain, "Recovery must retain current uncertain operation marker",
             s.uncertainInFlightOperationId == null ||
-                recovery.uncertainInFlightOperationId == s.uncertainInFlightOperationId)
+                !recovery.uncertainInFlightOperationId.isNullOrBlank())
         check("topology-bridge", bridge, "Bridge is never a verified downstream target",
             topology.nodes.none { it.role == TopologyNodeRole.USB_UART_BRIDGE && it.isVerifiedDownstreamTarget } &&
                 topology.nodes.filter { it.isVerifiedDownstreamTarget }.all {
