@@ -1,0 +1,38 @@
+# StudioBox 3.0 Professional Engineering Edition — candidate acceptance
+
+## Scope
+
+The redesign branch is a development candidate. The CI evidence package records one exact source revision, its signed debug APK, the actual automated test totals, the protected-overlay hashes, the four locked security checksums, the APK v2 signer certificate fingerprint, and the resolved debug runtime dependency inventory. It is not a production release approval. The existing 3.0-dev release policy remains unchanged.
+
+## Verify the candidate before installation
+
+1. Check the workflow run succeeded on `3.0-ui-redesign`.
+2. Compare its head SHA with `verification.json`.
+3. Verify the SHA-256 of every packaged file against the manifest, especially `StudioBox-Android-3.0-Dev.apk` and `StudioBox-3.0-Source.tar.gz`.
+4. Verify the APK v2 signature and signer certificate identity. If persistent signing was unavailable, the manifest explicitly records that. Do not treat fallback debug signing as a stable production identity.
+5. Retain the source snapshot and evidence together. The source snapshot contains the tracked Git revision, including the baseline source archive and overlays. It does not contain private signing credentials. A rebuild must use the workflow's extraction/build process, compatible SDK and dependencies, and the owner's authorized signing configuration.
+
+## Backend integration and release gates
+
+| Area | Required evidence |
+|---|---|
+| Navigation | Launch the professional shell, open Dashboard, Devices, Tools, Workspace, Activity, Health Center, Reports, and Settings. Back and forward must preserve the correct host route. |
+| Visual acceptance | Compare all eight screens with the approved tablet references, including narrow and landscape layouts, color, typography, persistent security/session bar, scroll and touch controls. Record screenshots; unit tests do not prove rendered appearance. |
+| Real inventory | Plug in a known authorized USB device, verify VID/PID, permission handling, detach and reconnect. Scan BLE, verify observed RSSI/name/service evidence; advertisements do not prove downstream identity. |
+| Transport | Use an authorized test target for compatible read-only USB, UART/serial, and BLE diagnostics. Distinguish attachment, transport readiness and genuine downstream response. Test ADB/Fastboot only with the correct interfaces. |
+| Device intelligence | Reopen a saved profile, verify it is metadata only until session revalidation; inspect available read-only commands and actual responses. Do not infer command support from a bridge descriptor. |
+| Security | Verify the locked default, explicit target authorization, single-use confirmation, disarm, permission revocation, stale-target rejection and disconnect. Never simulate a successful hardware write or retry uncertain delivery. |
+| Workspace | Create and reopen local project metadata; closing a project must not affect device authorization. Confirm existing file, firmware and command workspaces are accessible. |
+| Activity and reports | Review persisted actual activity; use the existing sanitized export preview and explicitly selected document destination. Confirm reports contain no raw firmware, credentials or fabricated operation outcomes. |
+| Health | Observe real resource readings, unavailable metrics, incident details and stale evidence. A refresh is not proof of recovery; never claim repair without post-recovery evidence. |
+| Lifecycle and recovery | Exercise app background/resume, orientation changes, permission denial, target disconnect, interrupted document selection, and long-running operations on the authorized tablet. Record actual results. |
+
+Physical tablet checks and final visual acceptance start as **PENDING**. They must be recorded from a real tablet and authorized hardware, not inferred from CI, source contracts or a mock transport.
+
+## Known boundaries requiring explicit review
+
+The existing central session controller and actual transport owners must be audited end-to-end for session generation, authorization revocation, and uncertain-operation reporting. The existing feature-accountability registry requires real wiring evidence, not blanket readiness declarations. Not all specialized hardware operations are available on every target or Android device. Maintain the original release gate; do not promote this candidate or modify another branch without authorization.
+
+## Recovery checkpoint
+
+Keep the source archive, workflow link, commit SHA, APK digest, signer fingerprint, and verification manifest. To recover, inspect the authorized repository branch and restore from the exact certified Git commit in an isolated workspace. Re-run the exact regression and protected-overlay checks; build and verify the APK again. Do not overwrite a user's configuration, rearm writes, replay device operations, force-push protected branches, or reuse an uncertain hardware operation.
