@@ -15,6 +15,9 @@ import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.util.UUID
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * Shared attachment scope. Storage identity is never a hardware authorization token.
@@ -27,6 +30,38 @@ class StudioBox25Coordinator(context: Context) : AutoCloseable {
     enum class Transport { USB, USB_SERIAL, BLE, ADB, FASTBOOT, ROOT }
     data class LiveBinding(val scope: Scope, val transport: Transport, val generation: UUID)
     private var liveBinding: LiveBinding? = null
+    private val mutableTransportObservation = MutableStateFlow(TransportOwnerObservation())
+    val transportObservation: StateFlow<TransportOwnerObservation> =
+        mutableTransportObservation.asStateFlow()
+
+    /** Publish immutable owner evidence under the coordinator's existing lock.
+     * StateFlow conveys immutable evidence; consumers do not own transport I/O.
+     */
+    private fun publishTransportObservation(capability: Capability, authorization: Authorization) {
+        val previous = mutableTransportObservation.value
+        val binding = liveBinding?.takeIf { it.scope === scope }
+        val target = device?.let { WriteGate.identity(it) }
+            ?: bleAddress?.let { BluetoothAuthorization.identity(it) }
+            ?: if (binding?.transport == Transport.ROOT) "tablet-host-root" else null
+        val next = if (binding == null || target == null) TransportOwnerObservation(previous.revision)
+            else TransportOwnerObservation(
+                revision = previous.revision,
+                bindingId = binding.generation.toString(),
+                sessionId = binding.scope.sessionId.toString(),
+                transportType = binding.transport.name,
+                targetDeviceId = target,
+                transportReady = (binding.transport == Transport.USB_SERIAL && capability == Capability.USB_SERIAL_READY) ||
+                    (binding.transport == Transport.BLE && capability == Capability.BLE_READY),
+                gateArmed = authorization == Authorization.EXTERNAL_GATE_ARMED
+            )
+        if (next != previous)
+            mutableTransportObservation.value = next.copy(revision = Math.addExact(previous.revision, 1L))
+    }
+
+    private fun observed(result: State): State {
+        publishTransportObservation(result.capability, result.authorization)
+        return result
+    }
     private var rootAvailable: (() -> Boolean)? = null
     enum class Authorization { LOCKED, EXTERNAL_GATE_ARMED }
     data class Scope internal constructor(
@@ -66,6 +101,7 @@ class StudioBox25Coordinator(context: Context) : AutoCloseable {
         check(hardware.supportsSerial(d)) { "USB serial interface unavailable" }
         val next = attach(d, identity)
         liveBinding = LiveBinding(next, Transport.USB_SERIAL, UUID.randomUUID())
+        publishTransportObservation(Capability.USB_CONNECTED_UNVERIFIED, Authorization.LOCKED)
         val manager = ownedManager(next, hardware, receive, status)
         try {
             manager.connect(d, framing)
@@ -88,6 +124,7 @@ class StudioBox25Coordinator(context: Context) : AutoCloseable {
         scope = next
         bleAddress = normalized
         liveBinding = LiveBinding(next, Transport.BLE, UUID.randomUUID())
+        publishTransportObservation(Capability.BLE_CONNECTING, Authorization.LOCKED)
         val manager = ownedManager(next, hardware, receive, status)
         try {
             manager.connectBle(normalized)
@@ -115,6 +152,7 @@ class StudioBox25Coordinator(context: Context) : AutoCloseable {
         check(current(expected))
         val address = checkNotNull(bleAddress)
         checkNotNull(serialOwner).armBluetooth(address)
+        state()
     }
     @Synchronized fun revokeSerial(expected: Scope) {
         if (scope === expected) reset()
@@ -155,6 +193,7 @@ class StudioBox25Coordinator(context: Context) : AutoCloseable {
         device = d
         scope = next
         liveBinding = LiveBinding(next, Transport.USB, UUID.randomUUID())
+        publishTransportObservation(Capability.USB_CONNECTED_UNVERIFIED, Authorization.LOCKED)
         handler.removeCallbacks(monitor)
         handler.postDelayed(monitor, 500)
         logger.operation("Attachment session opened")
@@ -173,6 +212,7 @@ class StudioBox25Coordinator(context: Context) : AutoCloseable {
         val next = attach(d, identity)
         return LiveBinding(next, transport, UUID.randomUUID()).also {
             liveBinding = it
+            publishTransportObservation(Capability.USB_CONNECTED_UNVERIFIED, Authorization.LOCKED)
             next.logger.operation("Native interface selected: "+transport.name)
         }
     }
@@ -189,6 +229,7 @@ class StudioBox25Coordinator(context: Context) : AutoCloseable {
         rootAvailable = available
         return LiveBinding(next, Transport.ROOT, UUID.randomUUID()).also {
             liveBinding = it
+            publishTransportObservation(Capability.OFFLINE_ONLY, Authorization.LOCKED)
             next.logger.operation("Local root diagnostic session opened")
             handler.postDelayed(monitor, 500)
         }
@@ -317,8 +358,8 @@ class StudioBox25Coordinator(context: Context) : AutoCloseable {
     @Synchronized fun state(): State {
         if (liveBinding?.transport == Transport.ROOT) {
             if (runCatching { rootAvailable?.invoke() == true }.getOrDefault(false).not()) reset()
-            return State(Capability.OFFLINE_ONLY, Authorization.LOCKED, scope, workspace,
-                cleanupPending, scope?.logger?.storageFailure == false)
+            return observed(State(Capability.OFFLINE_ONLY, Authorization.LOCKED, scope, workspace,
+                cleanupPending, scope?.logger?.storageFailure == false))
         }
         val d = device
         val owner = serialOwner
@@ -336,8 +377,8 @@ class StudioBox25Coordinator(context: Context) : AutoCloseable {
             if (capability == Capability.BLE_PERMISSION_MISSING || capability == Capability.OFFLINE_ONLY) reset()
             val armed = capability == Capability.BLE_READY && scope != null &&
                 transport == SerialBleConnectionEngine.State.UserAuthorized && owner?.bluetoothArmed(address) == true
-            return State(capability, if (armed) Authorization.EXTERNAL_GATE_ARMED else Authorization.LOCKED,
-                scope, workspace, cleanupPending, scope?.logger?.storageFailure == false)
+            return observed(State(capability, if (armed) Authorization.EXTERNAL_GATE_ARMED else Authorization.LOCKED,
+                scope, workspace, cleanupPending, scope?.logger?.storageFailure == false))
         }
         val capability = when {
             d == null || !present(d) -> Capability.OFFLINE_ONLY
@@ -350,8 +391,8 @@ class StudioBox25Coordinator(context: Context) : AutoCloseable {
         val armed = d != null && scope != null &&
             capability in setOf(Capability.USB_CONNECTED_UNVERIFIED, Capability.USB_SERIAL_READY) &&
             WriteGate.allowed(WriteGate.identity(d), permitted(d))
-        return State(capability, if (armed) Authorization.EXTERNAL_GATE_ARMED else Authorization.LOCKED,
-            scope, workspace, cleanupPending, scope?.logger?.storageFailure == false)
+        return observed(State(capability, if (armed) Authorization.EXTERNAL_GATE_ARMED else Authorization.LOCKED,
+            scope, workspace, cleanupPending, scope?.logger?.storageFailure == false))
     }
 
     /** All workspaces receive the same attachment scope, never a new session on navigation. */
@@ -411,6 +452,7 @@ class StudioBox25Coordinator(context: Context) : AutoCloseable {
     @Synchronized fun disarmWrites() {
         WriteGate.disarm()
         if (bleAddress != null) reset()
+        else state()
     }
 
     /** Call from the USB detach receiver; unrelated detach events do not end the session. */
@@ -423,6 +465,7 @@ class StudioBox25Coordinator(context: Context) : AutoCloseable {
         val old = scope
         scope = null
         liveBinding = null
+        publishTransportObservation(Capability.OFFLINE_ONLY, Authorization.LOCKED)
         rootAvailable = null
         val owner = serialOwner
         serialOwner = null
