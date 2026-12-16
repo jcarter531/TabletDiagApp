@@ -9,6 +9,52 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 
+/**
+ * Explicit routing for the mounted shell. Legacy workspaces remain reachable inside the
+ * same host; choosing a destination does not create, arm, close or reconnect a transport.
+ */
+fun professionalPageForDestination(destination: ProfessionalDestination): String = when (destination) {
+    ProfessionalDestination.DASHBOARD -> "Dashboard"
+    ProfessionalDestination.DEVICES -> "Devices"
+    ProfessionalDestination.TOOLS -> "Professional Tools"
+    ProfessionalDestination.WORKSPACE -> "Workspace"
+    ProfessionalDestination.ACTIVITY -> "Activity"
+    ProfessionalDestination.HEALTH -> "Health Center"
+    ProfessionalDestination.REPORTS -> "Reports"
+    ProfessionalDestination.SETTINGS -> "Settings"
+}
+
+fun professionalDestinationForPage(page: String): ProfessionalDestination? =
+    ProfessionalDestination.values().firstOrNull { professionalPageForDestination(it) == page }
+        ?: when (page) {
+            "USB", "BLE" -> ProfessionalDestination.DEVICES
+            "Tools", "Root", "USB Control" -> ProfessionalDestination.TOOLS
+            "Intelligence", "Files", "Discovery", "Command Center", "W960T", "Memory Explorer" ->
+                ProfessionalDestination.WORKSPACE
+            "Session History" -> ProfessionalDestination.ACTIVITY
+            "Export" -> ProfessionalDestination.REPORTS
+            else -> null
+        }
+
+fun professionalToolPage(route: ProfessionalToolRoute): String? = when (route) {
+    ProfessionalToolRoute.SCANNER -> "Devices"
+    ProfessionalToolRoute.RECOVERY -> "Health Center" // Review evidence, not a hardware repair.
+    else -> route.existingPage
+}
+
+fun professionalHostToolBindings(navigate: (String) -> Unit, scanUsb: () -> Unit): ProfessionalToolBindings {
+    val routes = mutableMapOf<ProfessionalToolRoute, () -> Unit>()
+    for (route in ProfessionalToolRoute.values()) {
+        val page = professionalToolPage(route) ?: continue
+        if (professionalDestinationForPage(page) == null) continue
+        routes[route] = {
+            if (route == ProfessionalToolRoute.SCANNER) scanUsb()
+            navigate(page)
+        }
+    }
+    return ProfessionalToolBindings(routes)
+}
+
 /** Host owns all backend state and guarded callbacks. This shell never grants authorization. */
 @Composable
 fun StudioBoxProfessionalShell(

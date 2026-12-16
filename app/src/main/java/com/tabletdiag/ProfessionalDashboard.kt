@@ -1,6 +1,8 @@
 package com.tabletdiag
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
@@ -21,11 +23,12 @@ fun ProfessionalDashboard(
     Column(modifier, verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text("Dashboard")
         Text("Hardware and session overview")
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            ProfessionalMetric("Total devices", totalDevices?.toString(), Modifier.weight(1f))
-            ProfessionalMetric("Online", onlineDevices?.toString(), Modifier.weight(1f))
-            ProfessionalMetric("Warnings", warningDevices?.toString(), Modifier.weight(1f))
-            ProfessionalMetric("Offline", offlineDevices?.toString(), Modifier.weight(1f))
+        Text("Inventory includes attached USB devices and the most recent BLE scan; detection is not verification.")
+        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            ProfessionalMetric("Observed inventory", totalDevices?.toString(), Modifier.width(152.dp))
+            ProfessionalMetric("Online", onlineDevices?.toString(), Modifier.width(136.dp))
+            ProfessionalMetric("Warnings", warningDevices?.toString(), Modifier.width(136.dp))
+            ProfessionalMetric("Offline", offlineDevices?.toString(), Modifier.width(136.dp))
         }
         ProfessionalPanel("Connected devices") {
             Text(snapshot.targetDeviceId ?: "No active target")

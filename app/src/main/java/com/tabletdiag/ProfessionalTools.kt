@@ -45,7 +45,7 @@ enum class ProfessionalTool(
     PROTOCOL("Protocol Analyzer", ProfessionalToolCategory.COMMUNICATION,
         "Discover commands and inspect actual transport responses.", "Capture", ProfessionalToolRoute.PROTOCOL, "Analyze", ProfessionalToolRoute.INTELLIGENCE),
     RECOVERY("Recovery & Repair", ProfessionalToolCategory.MAINTENANCE,
-        "Review incidents and guarded recovery options.", "Run check", ProfessionalToolRoute.RECOVERY, "Recovery", ProfessionalToolRoute.RECOVERY)
+        "Review incidents and available health checks.", "Health checks", ProfessionalToolRoute.RECOVERY, "Review incidents", ProfessionalToolRoute.RECOVERY)
 }
 
 fun professionalToolsFor(category: ProfessionalToolCategory?): List<ProfessionalTool> =
