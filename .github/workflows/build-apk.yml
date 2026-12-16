@@ -219,6 +219,10 @@ jobs:
               p.parent.mkdir(parents=True, exist_ok=True)
               assert p.read_bytes() == data, f'Protected overlay changed: {p}'
           print(f'Protected overlays preserved byte-for-byte: {len(saved)}')
+          if branch == '3.0-ui-redesign':
+              import hashlib, json
+              snapshot = {str(p.relative_to(root)): hashlib.sha256(data).hexdigest() for p, data in saved.items()}
+              (pathlib.Path(os.environ['RUNNER_TEMP']) / 'studiobox-overlays.json').write_text(json.dumps(snapshot))
           archive.unlink()
           PY
       - name: Verify protected security SHA-256
@@ -263,6 +267,16 @@ jobs:
           else
             echo "::warning::Signing secrets incomplete; using debug signing"
           fi
+      - name: Redesign evidence generator tests
+        if: github.ref_name == '3.0-ui-redesign'
+        run: |
+          python3 - <<'PY'
+          import unittest
+          suite = unittest.defaultTestLoader.discover('scripts', pattern='test_certify_redesign.py')
+          assert suite.countTestCases() == 15, 'All 15 evidence generator tests required'
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          assert result.wasSuccessful(), 'Evidence generator tests failed'
+          PY
       - name: Android unit and lint audit
         run: |
           ./gradlew testDebugUnitTest lintDebug --stacktrace
@@ -370,6 +384,16 @@ jobs:
         with:
           name: ${{ env.APK_NAME }}
           path: ${{ env.APK_NAME }}.apk
+          if-no-files-found: error
+      - name: Generate redesign candidate evidence
+        if: github.ref_name == '3.0-ui-redesign'
+        run: python3 scripts/certify_redesign.py --root "$GITHUB_WORKSPACE" --output "$RUNNER_TEMP/studiobox-redesign-candidate" --overlays "$RUNNER_TEMP/studiobox-overlays.json" --expected-tests 1412 --expected-overlays 161 --apksigner "$ANDROID_HOME/build-tools/34.0.0/apksigner"
+      - name: Upload redesign candidate evidence
+        if: github.ref_name == '3.0-ui-redesign'
+        uses: actions/upload-artifact@v4
+        with:
+          name: StudioBox-3.0-Redesign-Candidate
+          path: ${{ runner.temp }}/studiobox-redesign-candidate/
           if-no-files-found: error
       - name: Remove temporary signing key
         if: always()
