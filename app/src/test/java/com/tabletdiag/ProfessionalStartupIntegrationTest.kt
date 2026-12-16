@@ -142,11 +142,13 @@ class ProfessionalStartupIntegrationTest {
         assertContains(source("SerialConsoleManager"),"if (gatt != null) close() else bleAuthorization.disarm()")
     }
 
-    @Test fun shellDisarmAlsoRevokesBothExternalGatesAndCancelsLearning() {
+    @Test fun shellDisarmAlsoRevokesBothExternalGatesAndPreservesIntelligence() {
         val shell = source("StudioBox30ShellController").substringAfter("suspend fun onDisarmRequested()")
             .substringBefore("suspend fun onDisconnectRequested()")
         assertContains(shell,"WriteGate.disarm()", "coordinator.disarmWrites()",
-            "intelligenceCoordinator.cancel()", "finally { sessionController.disarmAndRevoke")
+            "sessionController.disarmAndRevoke")
+        assertFalse(shell.contains("intelligenceCoordinator.cancel()"))
+        assertFalse(shell.contains("coordinator.reset()"))
     }
 
     @Test fun queuedBleArmRetainsTheConfirmedScopeNotAReplacementSession() {

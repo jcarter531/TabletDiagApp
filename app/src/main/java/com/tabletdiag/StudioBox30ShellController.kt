@@ -104,10 +104,7 @@ class StudioBox30ShellController(
         coordinator.disarmWrites()
         withContext(NonCancellable) {
             lifecycle.withLock {
-                if (!closed) {
-                    try { intelligenceCoordinator.cancel() }
-                    finally { sessionController.disarmAndRevoke("user_disarm") }
-                }
+                if (!closed) sessionController.disarmAndRevoke("user_disarm")
             }
         }
     }
