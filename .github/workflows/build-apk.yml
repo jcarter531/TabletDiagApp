@@ -1,13 +1,13 @@
 name: Build APK
 on:
   push:
-    branches: [main, 2.5-beta, 2.6-beta, 3.0-dev]
+    branches: [main, 2.5-beta, 2.6-beta, 3.0-dev, 3.0-ui-redesign]
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   build:
-    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/2.5-beta' || github.ref == 'refs/heads/2.6-beta' || github.ref == 'refs/heads/3.0-dev'
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/2.5-beta' || github.ref == 'refs/heads/2.6-beta' || (github.ref == 'refs/heads/3.0-dev' || github.ref == 'refs/heads/3.0-ui-redesign')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -75,7 +75,7 @@ jobs:
           ]
           assert len(protected) == len(set(protected)) == 49
           branch = os.environ['GITHUB_REF_NAME']
-          if branch in ('2.6-beta','3.0-dev'):
+          if branch in ('2.6-beta','3.0-dev','3.0-ui-redesign'):
               tracked = subprocess.check_output(['git','ls-files','-z']).decode().split('\0')
               protected = sorted(set(protected) | {root / p for p in tracked if p.endswith('.kt')})
               required = [
@@ -100,7 +100,7 @@ jobs:
                   'app/src/main/java/com/tabletdiag/GuardedSerialTransportCore.kt',
                   'app/src/main/java/com/tabletdiag/GuardedTransportSession.kt',
               ]
-              if branch == '3.0-dev':
+              if branch in ('3.0-dev','3.0-ui-redesign'):
                   required += [
                       'app/src/main/java/com/tabletdiag/CentralSessionState.kt',
                       'app/src/main/java/com/tabletdiag/CentralSessionController.kt',
@@ -161,11 +161,11 @@ jobs:
                       'app/src/main/java/com/tabletdiag/ReleaseSignOffCoordinator.kt',
                       'app/src/test/java/com/tabletdiag/ReleasePackagingCertificationTest.kt',
                   ]
-              expected_overlays = 140 if branch == '3.0-dev' else 82
+              expected_overlays = 140 if branch in ('3.0-dev','3.0-ui-redesign') else 82
               assert len(protected) == expected_overlays, f'Expected {expected_overlays} protected overlays, found {len(protected)}'
               assert all(root / p in protected and (root / p).is_file() for p in required), 'Missing 2.6 overlay'
               assert sum(p.suffix == '.kt' for p in protected) >= 60, 'Missing Kotlin overlays'
-          saved = {p: p.read_bytes() for p in protected} if branch in ('2.5-beta','2.6-beta','3.0-dev') else {}
+          saved = {p: p.read_bytes() for p in protected} if branch in ('2.5-beta','2.6-beta','3.0-dev','3.0-ui-redesign') else {}
           with tempfile.TemporaryDirectory() as temp:
               stage = pathlib.Path(temp)
               with zipfile.ZipFile(archive) as z:
@@ -191,7 +191,7 @@ jobs:
                       shutil.copy2(item, target)
               assert (root / 'app/src/main/assets/studiobox/workspaces.json').is_file()
               assert (root / 'app/src/test/java/com/tabletdiag/Phase4AssetsTest.kt').is_file()
-          if branch == '3.0-dev':
+          if branch in ('3.0-dev','3.0-ui-redesign'):
               assert len(saved) == 140 and all(root / p in saved for p in required), 'Missing protected overlay byte snapshots'
           for p, data in saved.items():
               p.parent.mkdir(parents=True, exist_ok=True)
@@ -200,7 +200,7 @@ jobs:
           archive.unlink()
           PY
       - name: Verify protected security SHA-256
-        if: github.ref == 'refs/heads/3.0-dev'
+        if: (github.ref == 'refs/heads/3.0-dev' || github.ref == 'refs/heads/3.0-ui-redesign')
         run: sha256sum -c ci/security_hashes.sha256
       - uses: actions/setup-java@v4
         with:
@@ -249,7 +249,7 @@ jobs:
           roots=[ET.parse(p).getroot() for p in glob.glob('app/build/test-results/testDebugUnitTest/TEST-*.xml')]
           assert roots, 'No JUnit XML results'
           counts={k:sum(int(r.get(k,0)) for r in roots) for k in ('tests','failures','errors','skipped')}
-          assert counts['tests']=={'3.0-dev':1317,'2.6-beta':821,'2.5-beta':539,'main':25}[os.environ['GITHUB_REF_NAME']] and all(counts[k]==0 for k in ('failures','errors','skipped')), counts
+          assert counts['tests']=={'3.0-dev':1317,'3.0-ui-redesign':1317,'2.6-beta':821,'2.5-beta':539,'main':25}[os.environ['GITHUB_REF_NAME']] and all(counts[k]==0 for k in ('failures','errors','skipped')), counts
           if os.environ['GITHUB_REF_NAME']=='2.5-beta':
               memory_ui=[r for r in roots if r.get('name')=='com.tabletdiag.MemoryExplorerUiIntegrationTest']
               assert len(memory_ui)==1 and int(memory_ui[0].get('tests',0))==30, 'MemoryExplorerUiIntegrationTest must run all 30 tests'
@@ -265,10 +265,10 @@ jobs:
               assert len(live)==1 and int(live[0].get('tests',0))==34, 'LiveCommandExecutionTest must run all 34 tests'
               saf=[r for r in roots if r.get('name')=='com.tabletdiag.SafAndWorkspaceRecoveryTest']
               assert len(saf)==1 and int(saf[0].get('tests',0))==26, 'SafAndWorkspaceRecoveryTest must run all 26 tests'
-          if os.environ['GITHUB_REF_NAME'] in ('2.6-beta','3.0-dev'):
+          if os.environ['GITHUB_REF_NAME'] in ('2.6-beta','3.0-dev','3.0-ui-redesign'):
               autonomous=[r for r in roots if r.get('name')=='com.tabletdiag.AutonomousDiscoveryRegressionTest']
               assert len(autonomous)==1 and int(autonomous[0].get('tests',0))==42, 'All 42 autonomous regression tests required'
-          if os.environ['GITHUB_REF_NAME']=='3.0-dev':
+          if os.environ['GITHUB_REF_NAME'] in ('3.0-dev','3.0-ui-redesign'):
               central=[r for r in roots if r.get('name')=='com.tabletdiag.CentralSessionControllerTest']
               assert len(central)==1 and int(central[0].get('tests',0))==6, 'All 6 central session tests required'
               registry=[r for r in roots if r.get('name')=='com.tabletdiag.HardwareServiceRegistryTest']
@@ -324,7 +324,7 @@ jobs:
         run: '"$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose app/build/outputs/apk/debug/app-debug.apk'
       - name: Name signed APK
         run: |
-          if [[ "$GITHUB_REF_NAME" == "3.0-dev" ]]; then
+          if [[ "$GITHUB_REF_NAME" == "3.0-dev" || "$GITHUB_REF_NAME" == "3.0-ui-redesign" ]]; then
             name=StudioBox-Android-3.0-Dev
           elif [[ "$GITHUB_REF_NAME" == "2.6-beta" ]]; then
             name=StudioBox-Android-2.6-Beta
