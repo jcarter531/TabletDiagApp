@@ -24,17 +24,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.material3.*
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.flow.collect
 class MainActivity:ComponentActivity() {
  private lateinit var hardware:UsbHardwareManager
  private lateinit var serial:SerialConsoleManager
  private lateinit var coordinator: StudioBox25Coordinator
  private lateinit var sessionController: CentralSessionController
  private lateinit var intelligenceCoordinator: StudioBox26Coordinator
- private val usbSyncMutex = Mutex()
- private var observedUsbPermission = false
- private var destroying = false
  private var receiverRegistered = false
  private var bluetoothStatus by mutableStateOf("Bluetooth status unknown")
  private var permissionPending by mutableStateOf(false)
@@ -73,42 +69,6 @@ class MainActivity:ComponentActivity() {
              if (state.capability in setOf(StudioBox25Coordinator.Capability.BLE_CONNECTING,
                  StudioBox25Coordinator.Capability.BLE_READY, StudioBox25Coordinator.Capability.BLE_PERMISSION_MISSING))
                  coordinator.reset()
-         }
-         if (::sessionController.isInitialized) {
-             val snap = sessionController.state.value
-             val transport = snap.transportType ?: ""
-             if (transport.contains("BLE", ignoreCase = true) || transport.contains("BLUETOOTH", ignoreCase = true)) {
-                 lifecycleScope.launch { sessionController.onPermissionRevoked(snap.generation, "bluetooth_unavailable_or_revoked") }
-             }
-         }
-     }
- }
- private fun syncUsbSession() {
-     if (destroying || !::hardware.isInitialized || !::sessionController.isInitialized) return
-     lifecycleScope.launch {
-         usbSyncMutex.withLock {
-             if (destroying) return@withLock
-             val devices = hardware.devices()
-             val snap = sessionController.state.value
-             if (snap.connectionState == CentralConnectionState.DISCONNECTED) {
-                 // A single descriptor is an attachment candidate, not a verified transport.
-                 val device = devices.singleOrNull() ?: return@withLock
-                 observedUsbPermission = hardware.usb.hasPermission(device)
-                 sessionController.beginSession("USB", WriteGate.identity(device))
-             } else if (snap.transportType == "USB") {
-                 val device = devices.singleOrNull { WriteGate.identity(it) == snap.targetDeviceId }
-                 if (device == null) {
-                     observedUsbPermission = false
-                     sessionController.onTransportDisconnected(snap.generation, "USB detached")
-                 } else {
-                     val permitted = hardware.usb.hasPermission(device)
-                     if (observedUsbPermission && !permitted) {
-                         sessionController.onPermissionRevoked(snap.generation, "USB permission revoked")
-                     }
-                     observedUsbPermission = permitted
-                     // Permission alone does not prove transport readiness; Batch 3B binds the real owner.
-                 }
-             }
          }
      }
  }
@@ -174,7 +134,7 @@ class MainActivity:ComponentActivity() {
  private var log by mutableStateOf("")
  private var hex by mutableStateOf("")
  private var status by mutableStateOf("Disconnected")
- override fun onCreate(savedInstanceState:Bundle?) { super.onCreate(savedInstanceState); recoverSafState(savedInstanceState); WindowCompat.setDecorFitsSystemWindows(window,false); immersive(); sessionController=CentralSessionController(); coordinator=StudioBox25Coordinator(this); intelligenceCoordinator=StudioBox26Coordinator(coordinator,java.io.File(noBackupFilesDir,"device-intelligence")); hardware=UsbHardwareManager(this){ runOnUiThread { coordinator.onPermissionChanged(); syncUsbSession(); revision++ } }; serial=SerialConsoleManager(this,hardware,{ b -> runOnUiThread { log=(log+b.toString(Charsets.UTF_8)).takeLast(100000); hex=(hex+b.joinToString(" "){ "%02X".format(it.toInt() and 255) }+" ").takeLast(300000) } },{ s -> runOnUiThread { status=s } }); ContextCompat.registerReceiver(this, bluetoothReceiver, IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED), ContextCompat.RECEIVER_EXPORTED); receiverRegistered=true; refreshBluetooth(); setContent {
+ override fun onCreate(savedInstanceState:Bundle?) { super.onCreate(savedInstanceState); recoverSafState(savedInstanceState); WindowCompat.setDecorFitsSystemWindows(window,false); immersive(); sessionController=CentralSessionController.forTransportOwner(); coordinator=StudioBox25Coordinator(this); lifecycleScope.launch { coordinator.transportObservation.collect { sessionController.observeTransportOwner(it) } }; intelligenceCoordinator=StudioBox26Coordinator(coordinator,java.io.File(noBackupFilesDir,"device-intelligence")); hardware=UsbHardwareManager(this){ runOnUiThread { coordinator.onPermissionChanged(); revision++ } }; serial=SerialConsoleManager(this,hardware,{ b -> runOnUiThread { log=(log+b.toString(Charsets.UTF_8)).takeLast(100000); hex=(hex+b.joinToString(" "){ "%02X".format(it.toInt() and 255) }+" ").takeLast(300000) } },{ s -> runOnUiThread { status=s } }); ContextCompat.registerReceiver(this, bluetoothReceiver, IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED), ContextCompat.RECEIVER_EXPORTED); receiverRegistered=true; refreshBluetooth(); setContent {
      StudioBoxProfessionalTheme {
          var splash by remember { mutableStateOf(true) }
          LaunchedEffect(Unit) { kotlinx.coroutines.delay(1200); splash=false }
@@ -206,11 +166,9 @@ class MainActivity:ComponentActivity() {
      super.onResume()
      refreshBluetooth()
      if (::coordinator.isInitialized) coordinator.onPermissionChanged()
-     syncUsbSession()
      revision++
  }
  override fun onDestroy(){
-     destroying = true
      WriteGate.disarm()
      if(receiverRegistered) { unregisterReceiver(bluetoothReceiver); receiverRegistered=false }
      if(::intelligenceCoordinator.isInitialized) intelligenceCoordinator.cancel()

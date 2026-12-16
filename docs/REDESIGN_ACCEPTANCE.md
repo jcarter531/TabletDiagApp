@@ -31,7 +31,7 @@ Physical tablet checks and final visual acceptance start as **PENDING**. They mu
 
 ## Known boundaries requiring explicit review
 
-The existing central session controller and actual transport owners must be audited end-to-end for session generation, authorization revocation, and uncertain-operation reporting. The existing feature-accountability registry requires real wiring evidence, not blanket readiness declarations. Not all specialized hardware operations are available on every target or Android device. Maintain the original release gate; do not promote this candidate or modify another branch without authorization.
+The Activity now projects actual coordinator-owned attachment, USB serial/BLE readiness and external authorization into the central lifecycle without granting writes. Native interfaces and USB descriptors are attachment evidence only. Physical permission loss, detach/reconnect, stale callback handling, and BLE disarm still require tablet acceptance. Actual operation start/completion/uncertain-delivery tracking must still be integrated with the existing transport owners before full end-to-end certification. The existing feature-accountability registry requires real wiring evidence, not blanket readiness declarations. Not all specialized hardware operations are available on every target or Android device. Maintain the original release gate; do not promote this candidate or modify another branch without authorization.
 
 ## Recovery checkpoint
 
