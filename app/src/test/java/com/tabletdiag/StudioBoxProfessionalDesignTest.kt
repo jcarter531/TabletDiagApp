@@ -26,4 +26,59 @@ class StudioBoxProfessionalDesignTest {
     @Test fun typographyHierarchy() { assertTrue(t.Typography.headlineLarge.fontSize.value > t.Typography.bodyMedium.fontSize.value) }
     @Test fun headerHeight() { assertTrue(t.HeaderHeight.value >= t.MinimumTouchTarget.value) }
     @Test fun borderWidth() { assertEquals(1f, t.BorderWidth.value, 0.001f) }
+
+    private fun savedProfile(
+        model:String?, runtime:VerifiedRuntimeIdentity?=null
+    ): DeviceIntelligenceDatabase.Snapshot {
+        val target=IntelligenceTarget("fixture",model,null,IntelligenceConfidence.Candidate)
+        val profile=HardwareIntelligenceProfile(null,null,target,null,null)
+        return DeviceIntelligenceDatabase.Snapshot(DeviceIntelligenceRecord(
+            "fixture",null,profile,emptyList(),java.time.Instant.EPOCH,runtimeIdentity=runtime),null)
+    }
+    @Test fun everyActiveWorkspaceHasGuidance() {
+        listOf("Dashboard","Intelligence","USB","BLE","Files","Tools","Root","Export","Reports",
+            "Workspace","Discovery","Command Center","W960T","Memory Explorer","Session History",
+            "Health Center","Settings","USB Control").forEach { page ->
+            assertTrue(page, !professionalWorkspaceGuidance(page).isNullOrBlank())
+        }
+    }
+    @Test fun unknownWorkspaceDoesNotInventGuidance() {
+        assertNull(professionalWorkspaceGuidance("Unknown fixture"))
+    }
+    @Test fun bridgeGuidanceDoesNotVerifyTarget() {
+        assertTrue(professionalWorkspaceGuidance("USB")!!.contains("bridge is not the target device"))
+    }
+    @Test fun usbControlGuidancePreservesConfirmation() {
+        assertTrue(professionalWorkspaceGuidance("USB Control")!!.contains("confirmation are mandatory"))
+    }
+    @Test fun reportsGuidancePreservesUnknownOutcome() {
+        assertTrue(professionalWorkspaceGuidance("Reports")!!.contains("Unknown outcomes remain unknown"))
+    }
+    @Test fun missingSavedProfileIsUnavailable() {
+        assertEquals("No saved profile available",professionalSavedProfileLabel(null))
+    }
+    @Test fun storedDirectModelRequiresRevalidation() {
+        assertEquals("Fixture Model • saved metadata, revalidation required",
+            professionalSavedProfileLabel(savedProfile("Fixture Model")))
+    }
+    @Test fun historicalRuntimeModelNeverProvesCurrentIdentity() {
+        val runtime=VerifiedRuntimeIdentity("Historical Model","1.0","a".repeat(64),
+            java.time.Instant.EPOCH,java.util.UUID(0L,1L))
+        val label=professionalSavedProfileLabel(savedProfile("Descriptor Model",runtime))
+        assertEquals("Historical Model • saved metadata, revalidation required",label)
+        assertFalse(label.contains(runtime.serialOrNodeFingerprint))
+    }
+    @Test fun bridgeOnlyProfileDoesNotMislabelAdapterAsTarget() {
+        val bridge=IntelligenceTarget("bridge","USB UART",null,IntelligenceConfidence.Candidate)
+        val profile=HardwareIntelligenceProfile(bridge,null,null,0x10c4,0xea60)
+        val snapshot=DeviceIntelligenceDatabase.Snapshot(DeviceIntelligenceRecord(
+            "bridge",null,profile,emptyList(),java.time.Instant.EPOCH),null)
+        assertEquals("Saved profile • revalidation required",professionalSavedProfileLabel(snapshot))
+    }
+    @Test fun profileLabelBoundsDescriptorAndHandlesMissingModel() {
+        assertEquals("Saved profile • revalidation required",professionalSavedProfileLabel(savedProfile(null)))
+        val long="X".repeat(160)
+        assertEquals("X".repeat(80)+" • saved metadata, revalidation required",
+            professionalSavedProfileLabel(savedProfile(long)))
+    }
 }
