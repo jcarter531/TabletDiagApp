@@ -465,7 +465,13 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p preview-evidence
-          sdkmanager "platform-tools" "emulator" "system-images;android-34;google_apis;x86_64"
+          sdk="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          manager=$(find "$sdk/cmdline-tools" -type f -name sdkmanager | sort -V | tail -1)
+          test -x "$manager"
+          export ANDROID_HOME="$sdk" ANDROID_SDK_ROOT="$sdk"
+          export PATH="$(dirname "$manager"):$sdk/platform-tools:$sdk/emulator:$PATH"
+          printf 'SDK manager: %s\n' "$manager" >preview-evidence/sdk.txt
+          "$manager" --sdk_root="$sdk" "platform-tools" "emulator" "system-images;android-34;google_apis;x86_64" 2>&1 | tee -a preview-evidence/sdk.txt
           echo no | avdmanager create avd -n studiobox-preview -k "system-images;android-34;google_apis;x86_64" --force
           sudo chmod a+rw /dev/kvm
           emulator -avd studiobox-preview -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot >preview-evidence/emulator.log 2>&1 &
