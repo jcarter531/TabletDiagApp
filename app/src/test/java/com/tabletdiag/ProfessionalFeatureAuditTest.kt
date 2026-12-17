@@ -422,4 +422,50 @@ class ProfessionalFeatureAuditTest {
         assertEquals(FeatureWiringStatus.WIRED_GATED_BY_SESSION_OR_WRITEGATE,
             status(empty.copy(guidanceSnapshotVerified=true),"configuration-snapshots"))
     }
+
+    private fun sample(bytes: ByteArray = "OK\r\n".toByteArray(), source: String? = "s",
+        state: CentralSessionSnapshot = connected, link: TransportOwnerObservation = owner) =
+        runBlocking { PassiveRxSample.analyze(source,state,link,bytes) }
+    @Test fun passiveBlePatternIsOnlyACandidate() {
+        val rx = checkNotNull(sample())
+        assertEquals(FrameEncodingFormat.AT_COMMAND_SET,rx.format)
+        assertEquals(ProtocolVerificationStatus.CANDIDATE_PATTERN_MATCHED,rx.status)
+        assertEquals(4,rx.size)
+        assertTrue(rx.current(connected,owner))
+    }
+    @Test fun passiveUsbSerialSupported() {
+        val rx = sample(state=connected.copy(transportType="USB_SERIAL"),link=owner.copy(transportType="USB_SERIAL"))
+        assertEquals("USB_SERIAL",rx?.transport)
+    }
+    @Test fun passiveLabelWithholdsPayload() {
+        val bytes = "private_identifier=12345678".toByteArray()
+        val original = bytes.copyOf()
+        val rx = checkNotNull(sample(bytes))
+        assertFalse(rx.label.contains("private_identifier"))
+        assertFalse(rx.label.contains("12345678"))
+        assertArrayEquals(original,bytes)
+    }
+    @Test fun passiveNoSourceRejected() { assertNull(sample(source=null)) }
+    @Test fun passiveOldCallbackRejected() { assertNull(sample(source="old")) }
+    @Test fun passiveEmptyRejected() { assertNull(sample(ByteArray(0))) }
+    @Test fun passiveOversizeRejected() { assertNull(sample(ByteArray(16385))) }
+    @Test fun passiveBinaryAtLimitAccepted() { assertEquals(16384,sample(ByteArray(16384))?.size) }
+    @Test fun passiveRequiresReadyTransport() { assertNull(sample(link=owner.copy(transportReady=false))) }
+    @Test fun passiveNoSamplingDuringWrite() { assertNull(sample(link=owner.copy(activeWriteId="tx"))) }
+    @Test fun passiveNoSamplingAfterUncertainWrite() { assertNull(sample(link=owner.copy(uncertainWriteId="tx"))) }
+    @Test fun passiveInvalidatedOnRevision() { assertFalse(checkNotNull(sample()).current(connected,owner.copy(revision=2L))) }
+    @Test fun passiveInvalidatedOnGeneration() { assertFalse(checkNotNull(sample()).current(connected.copy(generation=1L),owner)) }
+    @Test fun passiveInvalidatedOnReplacement() {
+        assertFalse(checkNotNull(sample()).current(connected.copy(ownerBindingId="new"),owner.copy(bindingId="new")))
+    }
+    @Test fun passiveSampleCannotCertifyProtocol() {
+        val input = serial.copy(rxSample=checkNotNull(sample()))
+        assertEquals(degraded,status(input,"protocol-intelligence"))
+        assertEquals(missing,status(input,"workspace-write"))
+    }
+    @Test fun passiveAuditSuppressesUnsafeEvidence() {
+        val input = serial.copy(rxSample=checkNotNull(sample()))
+        for (blocked in listOf(input.copy(deliveryUncertain=true),input.copy(writePending=true),
+            input.copy(serialConnected=false))) assertEquals(missing,status(blocked,"protocol-intelligence"))
+    }
 }
