@@ -20,7 +20,8 @@ internal data class ProfessionalAuditInputs(
     val support: LocalSupportEvidence = LocalSupportEvidence(),
     val guidanceSnapshotVerified: Boolean = false,
     val rxSample: PassiveRxSample? = null,
-    val inventory: ControlInventory? = null
+    val inventory: ControlInventory? = null,
+    val foreground: ForegroundEvidence? = null
 ) {
     init {
         require(freshComponents >= 0)
@@ -117,6 +118,11 @@ internal suspend fun professionalFeatureAudit(input: ProfessionalAuditInputs, no
             audit.registerBackendEvidence("protocol-intelligence", FeatureBackendEvidence(true, false,
                 sample.label, "A received chunk may be partial. Device identity and protocol remain unverified."))
         }
+    }
+    input.foreground?.let { evidence ->
+        audit.registerBackendEvidence("crash-sentinel", FeatureBackendEvidence(true,
+            evidence.persisted && evidence.prior != PriorForeground.UNKNOWN, evidence.message,
+            "Session history or marker storage is unavailable. No recovery was attempted."))
     }
     if (input.guidanceSnapshotVerified) {
         audit.registerBackendEvidence("configuration-snapshots", FeatureBackendEvidence(true, false,
