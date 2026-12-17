@@ -15,7 +15,8 @@ internal data class ProfessionalAuditInputs(
     val deliveryUncertain: Boolean,
     val learningCount: Int? = null,
     val offlineCheck: OfflineArchiveCheck? = null,
-    val registeredEngines: Int? = null
+    val registeredEngines: Int? = null,
+    val workspaceReads: Set<WorkspaceReadEvidence> = emptySet()
 ) {
     init {
         require(freshComponents >= 0)
@@ -102,6 +103,11 @@ internal suspend fun professionalFeatureAudit(input: ProfessionalAuditInputs, no
             "$count of $expected engine IDs registered. Registration alone does not verify hardware.",
             if (!input.healthInitialized) "Health initialization is incomplete." else "Some engines have no registered adapter."))
     }
+    // Historical observations cannot establish current device access or full capability.
+    for (read in input.workspaceReads) {
+        audit.registerBackendEvidence(read.featureId, FeatureBackendEvidence(true, false,
+            "Observed in this Activity. " + read.observation + if (input.serialConnected) "" else " " + read.remaining, read.remaining))
+    }
     // Never supply write authority. No mutating feature is certified by this view.
     return audit.runAccountabilityAudit(input.serialConnected, false, now)
 }
@@ -110,3 +116,30 @@ internal fun currentLearningCount(binding: String?, session: String?, count: Int
     snapshot: CentralSessionSnapshot, owner: TransportOwnerObservation): Int? =
     count?.takeIf { binding != null && binding == owner.bindingId && session == owner.sessionId &&
         matchingSerialOwner(snapshot, owner) }
+
+/** Closed labels only. No files, output, hardware identifiers or grants are retained. */
+internal enum class WorkspaceReadEvidence(val featureId: String, val observation: String, val remaining: String) {
+    FOLDER("file-explorer", "A document provider returned a folder listing.",
+        "Device file transfer and current provider permissions require separate verification."),
+    IMAGE("firmware-manager", "A local firmware image was read and hashed.",
+        "A checksum alone cannot prove target compatibility or safe installation."),
+    PARTITIONS("memory-partitions", "A local partition table passed structural validation.",
+        "Physical device memory access remains unverified."),
+    USB_STATUS("usb-bulk-control", "A standard USB status request returned exactly two bytes.",
+        "Bulk transfers and outbound control operations remain unverified."),
+    FASTBOOT("adb-fastboot", "A Fastboot product query completed with a response.",
+        "ADB and other Fastboot operations remain unverified."),
+    ROOT_INVENTORY("root-ethernet", "A root session returned tablet kernel inventory.",
+        "Ethernet and downstream device access remain unverified.")
+}
+
+internal fun localImageEvidence(bytes: Long, digest: String, validated: Boolean, entries: Int): Set<WorkspaceReadEvidence> {
+    if (bytes <= 0 || !digest.matches(Regex("[0-9a-fA-F]{64}"))) return emptySet()
+    return if (validated && entries > 0) setOf(WorkspaceReadEvidence.IMAGE, WorkspaceReadEvidence.PARTITIONS)
+        else setOf(WorkspaceReadEvidence.IMAGE)
+}
+
+internal fun fastbootReadObserved(completed: Boolean, payload: String?): Boolean =
+    completed && !payload.isNullOrBlank()
+
+internal fun usbStatusObserved(received: Int): Boolean = received == 2
