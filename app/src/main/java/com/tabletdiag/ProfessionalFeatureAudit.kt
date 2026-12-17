@@ -19,7 +19,8 @@ internal data class ProfessionalAuditInputs(
     val workspaceReads: Set<WorkspaceReadEvidence> = emptySet(),
     val support: LocalSupportEvidence = LocalSupportEvidence(),
     val guidanceSnapshotVerified: Boolean = false,
-    val rxSample: PassiveRxSample? = null
+    val rxSample: PassiveRxSample? = null,
+    val inventory: ControlInventory? = null
 ) {
     init {
         require(freshComponents >= 0)
@@ -107,6 +108,11 @@ internal suspend fun professionalFeatureAudit(input: ProfessionalAuditInputs, no
             if (!input.healthInitialized) "Health initialization is incomplete." else "Some engines have no registered adapter."))
     }
     if (input.serialConnected && !input.writePending && !input.deliveryUncertain) {
+        input.inventory?.let { inventory ->
+            audit.registerBackendEvidence("dynamic-controls", FeatureBackendEvidence(true, false,
+                "Last inventory. " + inventory.summary,
+                "Saved controls require current registry access. This check never executes an operation."))
+        }
         input.rxSample?.let { sample ->
             audit.registerBackendEvidence("protocol-intelligence", FeatureBackendEvidence(true, false,
                 sample.label, "A received chunk may be partial. Device identity and protocol remain unverified."))
