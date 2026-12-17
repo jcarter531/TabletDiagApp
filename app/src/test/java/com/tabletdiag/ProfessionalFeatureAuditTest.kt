@@ -539,4 +539,103 @@ class ProfessionalFeatureAuditTest {
         assertEquals(missing,status(input,"dynamic-control-write"))
         assertEquals(missing,status(input.copy(writePending=true),"dynamic-controls"))
     }
+
+    private fun markerFile() = java.io.File(folder.root,"foreground.bin")
+    @Test fun foregroundFirstLaunchHasNoHistory() {
+        val result=ForegroundTracker().start(Any(),markerFile())
+        assertEquals(PriorForeground.ABSENT,result.prior)
+        assertTrue(result.persisted)
+    }
+    @Test fun foregroundNormalStopRecorded() {
+        val tracker=ForegroundTracker()
+        tracker.start(this,markerFile())
+        assertTrue(tracker.stop(this))
+        assertEquals(PriorForeground.ENDED,ForegroundTracker().start(Any(),markerFile()).prior)
+    }
+    @Test fun foregroundInterruptionHasUnknownCause() {
+        ForegroundTracker().start(Any(),markerFile())
+        val result=ForegroundTracker().start(Any(),markerFile())
+        assertEquals(PriorForeground.INTERRUPTED,result.prior)
+        assertTrue(result.message.contains("Cause unknown"))
+    }
+    @Test fun foregroundRepeatedStartKeepsMarker() {
+        val tracker=ForegroundTracker()
+        tracker.start(this,markerFile())
+        val bytes=markerFile().readBytes()
+        tracker.start(this,markerFile())
+        assertArrayEquals(bytes,markerFile().readBytes())
+        assertTrue(tracker.stop(this))
+    }
+    @Test fun foregroundOverlappingActivitiesKeepSessionOpen() {
+        val tracker=ForegroundTracker()
+        tracker.start(this,markerFile())
+        tracker.start(Any(),markerFile())
+        assertFalse(tracker.stop(this))
+        assertEquals(PriorForeground.INTERRUPTED,ForegroundTracker().start(Any(),markerFile()).prior)
+    }
+    @Test fun foregroundFinalOwnerClosesMarker() {
+        val tracker=ForegroundTracker()
+        val other=Any()
+        tracker.start(this,markerFile())
+        tracker.start(other,markerFile())
+        tracker.stop(other)
+        assertTrue(tracker.stop(this))
+        assertFalse(tracker.stop(this))
+        assertEquals(PriorForeground.ENDED,ForegroundTracker().start(Any(),markerFile()).prior)
+    }
+    @Test fun foregroundUnknownOwnerCannotCloseSession() {
+        val tracker=ForegroundTracker()
+        tracker.start(this,markerFile())
+        assertFalse(tracker.stop(Any()))
+        assertEquals(PriorForeground.INTERRUPTED,ForegroundTracker().start(Any(),markerFile()).prior)
+    }
+    @Test fun foregroundRecreationRetainsInitialWarning() {
+        ForegroundTracker().start(Any(),markerFile())
+        val tracker=ForegroundTracker()
+        tracker.start(this,markerFile())
+        tracker.stop(this)
+        assertEquals(PriorForeground.INTERRUPTED,tracker.start(Any(),markerFile()).prior)
+    }
+    @Test fun foregroundCorruptionDoesNotExposeContent() {
+        markerFile().writeText("sensitive-marker")
+        val result=ForegroundTracker().start(this,markerFile())
+        assertEquals(PriorForeground.UNKNOWN,result.prior)
+        assertFalse(result.message.contains("sensitive-marker"))
+    }
+    @Test fun foregroundOversizeIsUnknown() {
+        markerFile().writeBytes(ByteArray(4097))
+        assertEquals(PriorForeground.UNKNOWN,ForegroundTracker().start(this,markerFile()).prior)
+    }
+    @Test fun foregroundMissingPathIsUnavailable() {
+        val tracker=ForegroundTracker()
+        assertFalse(tracker.start(this,null).persisted)
+        assertTrue(tracker.stop(this))
+    }
+    @Test fun foregroundBlockedDirectoryIsUnavailable() {
+        val blocked=java.io.File(folder.newFile(),"marker")
+        assertFalse(ForegroundTracker().start(this,blocked).persisted)
+    }
+    @Test fun foregroundRecoveredStorageKeepsHistoryUnknown() {
+        val tracker=ForegroundTracker()
+        tracker.start(this,null)
+        tracker.stop(this)
+        val result=tracker.start(this,markerFile())
+        assertTrue(result.persisted)
+        assertEquals(PriorForeground.UNKNOWN,result.prior)
+    }
+    @Test fun foregroundAuditRequiresActualObservation() {
+        assertEquals(missing,status(empty,"crash-sentinel"))
+        val input=empty.copy(foreground=ForegroundTracker().start(this,markerFile()))
+        assertEquals(ready,status(input,"crash-sentinel"))
+        assertEquals(missing,status(input,"safe-recovery"))
+    }
+    @Test fun foregroundStorageFailureDegradesAudit() {
+        val input=empty.copy(foreground=ForegroundTracker().start(this,null))
+        assertEquals(degraded,status(input,"crash-sentinel"))
+    }
+    @Test fun foregroundUnreadableHistoryDegradesAudit() {
+        markerFile().writeBytes(byteArrayOf(1))
+        val input=empty.copy(foreground=ForegroundTracker().start(this,markerFile()))
+        assertEquals(degraded,status(input,"crash-sentinel"))
+    }
 }
