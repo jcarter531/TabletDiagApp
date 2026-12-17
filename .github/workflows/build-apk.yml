@@ -314,7 +314,7 @@ jobs:
           roots=[ET.parse(p).getroot() for p in glob.glob('app/build/test-results/testDebugUnitTest/TEST-*.xml')]
           assert roots, 'No JUnit XML results'
           counts={k:sum(int(r.get(k,0)) for r in roots) for k in ('tests','failures','errors','skipped')}
-          assert counts['tests']=={'3.0-dev':1317,'3.0-ui-redesign':1634,'2.6-beta':821,'2.5-beta':539,'main':25}[os.environ['GITHUB_REF_NAME']] and all(counts[k]==0 for k in ('failures','errors','skipped')), counts
+          assert counts['tests']=={'3.0-dev':1317,'3.0-ui-redesign':1644,'2.6-beta':821,'2.5-beta':539,'main':25}[os.environ['GITHUB_REF_NAME']] and all(counts[k]==0 for k in ('failures','errors','skipped')), counts
           if os.environ['GITHUB_REF_NAME']=='3.0-ui-redesign':
               professional=[r for r in roots if r.get('name')=='com.tabletdiag.StudioBoxProfessionalDesignTest']
               assert len(professional)==1 and int(professional[0].get('tests',0))==30, 'All 30 professional design and settings tests required'
@@ -323,7 +323,7 @@ jobs:
               activity_health=[r for r in roots if r.get('name')=='com.tabletdiag.ProfessionalActivityHealthTest']
               assert len(activity_health)==1 and int(activity_health[0].get('tests',0))==15, 'All 15 professional activity/health tests required'
               startup=[r for r in roots if r.get('name')=='com.tabletdiag.ProfessionalStartupIntegrationTest']
-              assert len(startup)==1 and int(startup[0].get('tests',0))==18, 'All 18 professional startup integration tests required'
+              assert len(startup)==1 and int(startup[0].get('tests',0))==28, 'All 28 professional startup integration tests required'
               feature_audit=[r for r in roots if r.get('name')=='com.tabletdiag.ProfessionalFeatureAuditTest']
               assert len(feature_audit)==1 and int(feature_audit[0].get('tests',0))==169, 'All 169 professional feature audit tests required'
               transport_owner=[r for r in roots if r.get('name')=='com.tabletdiag.TransportOwnerLifecycleTest']
@@ -438,7 +438,7 @@ jobs:
           if-no-files-found: error
       - name: Generate redesign candidate evidence
         if: github.ref_name == '3.0-ui-redesign'
-        run: python3 scripts/certify_redesign.py --root "$GITHUB_WORKSPACE" --output "$RUNNER_TEMP/studiobox-redesign-candidate" --overlays "$RUNNER_TEMP/studiobox-overlays.json" --expected-tests 1634 --expected-overlays 171 --apksigner "$ANDROID_HOME/build-tools/34.0.0/apksigner"
+        run: python3 scripts/certify_redesign.py --root "$GITHUB_WORKSPACE" --output "$RUNNER_TEMP/studiobox-redesign-candidate" --overlays "$RUNNER_TEMP/studiobox-overlays.json" --expected-tests 1644 --expected-overlays 171 --apksigner "$ANDROID_HOME/build-tools/34.0.0/apksigner"
       - name: Upload redesign candidate evidence
         if: github.ref_name == '3.0-ui-redesign'
         uses: actions/upload-artifact@v4

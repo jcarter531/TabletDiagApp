@@ -164,4 +164,58 @@ class ProfessionalStartupIntegrationTest {
             "s.uncertainInFlightOperationId!=null","professionalRows.size,null,null,null",
             "Hardware certification: pending","onIncidentDetails={detailIncidentId=it}")
     }
+
+    @Test fun bleSignalStrongAndGoodBoundaries() {
+        assertEquals(4, professionalBleSignalBars(-55))
+        assertEquals(3, professionalBleSignalBars(-56))
+        assertEquals(3, professionalBleSignalBars(-70))
+    }
+    @Test fun bleSignalFairAndWeakBoundaries() {
+        assertEquals(2, professionalBleSignalBars(-71))
+        assertEquals(2, professionalBleSignalBars(-85))
+        assertEquals(1, professionalBleSignalBars(-86))
+        assertEquals(1, professionalBleSignalBars(-127))
+    }
+    @Test fun absentAndInvalidRssiNeverFabricateBars() {
+        assertNull(professionalBleSignalBars(null))
+        assertNull(professionalBleSignalBars(127))
+        assertNull(professionalBleSignalBars(-128))
+        assertNull(professionalBleSignalBars(Int.MAX_VALUE))
+    }
+    @Test fun bluetoothSelectionUsesObservedAddressWithoutManualEntry() {
+        val mac = "10:20:30:40:50:60"
+        assertEquals(mac, professionalBleConnectAddress(mac,listOf(mac),false))
+    }
+    @Test fun bluetoothSelectionRejectsStaleAndUnknownAddress() {
+        val mac = "10:20:30:40:50:60"
+        assertNull(professionalBleConnectAddress(mac,emptyList(),false))
+        assertNull(professionalBleConnectAddress(mac,listOf("10:20:30:40:50:61"),false))
+    }
+    @Test fun manualBluetoothAddressRemainsExplicitlyAvailable() {
+        val mac = "10:20:30:40:50:60"
+        assertEquals(mac,professionalBleConnectAddress(mac,emptyList(),true))
+    }
+    @Test fun bluetoothSelectionNormalizesAddressWithoutInventingTarget() {
+        assertEquals("AA:BB:CC:DD:EE:FF",professionalBleConnectAddress(
+            " aa:bb:cc:dd:ee:ff ",listOf("AA:BB:CC:DD:EE:FF"),false))
+    }
+    @Test fun manualAddressRejectsMalformedAndBlankTargets() {
+        for (value in listOf("", "unknown", "AA:BB:CC:DD:EE", "AA:BB:CC:DD:EE:GG"))
+            assertNull(professionalBleConnectAddress(value,emptyList(),true))
+    }
+    @Test fun professionalDeviceRssiDoesNotInferConnection() {
+        val row = ProfessionalDeviceRow("b","Advertiser","BLE advertisement","Bluetooth","Observed in scan",
+            advertisementRssiDbm=-65)
+        assertEquals(3, professionalBleSignalBars(row.advertisementRssiDbm))
+        assertEquals("Observed in scan",row.status)
+        assertNull(ProfessionalDeviceRow("u","USB","Serial","USB","Attached").advertisementRssiDbm)
+    }
+    @Test fun bleSignalAndListSelectionAreWiredToActualScanRows() {
+        val s = source("DashboardScreen")
+        assertContains(s,"advertisementRssiDbm=row.rssi","ProfessionalBleSignal(row.rssi)",
+            "address=row.address;showManualBleAddress=false;stopScan()","if(showManualBleAddress)OutlinedTextField",
+            "professionalBleConnectAddress(address,scanRows.map{it.address},showManualBleAddress)",
+            "requestBle(\"connect:\"+current)","scanEngine.scanResult(token,mac,result.rssi)")
+        assertContains(source("ProfessionalDevices"),"professionalBleSignalBars(rssi)","device.advertisementRssiDbm")
+    }
 }
