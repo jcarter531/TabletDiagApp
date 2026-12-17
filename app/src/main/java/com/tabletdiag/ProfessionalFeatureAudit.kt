@@ -16,7 +16,8 @@ internal data class ProfessionalAuditInputs(
     val learningCount: Int? = null,
     val offlineCheck: OfflineArchiveCheck? = null,
     val registeredEngines: Int? = null,
-    val workspaceReads: Set<WorkspaceReadEvidence> = emptySet()
+    val workspaceReads: Set<WorkspaceReadEvidence> = emptySet(),
+    val support: LocalSupportEvidence = LocalSupportEvidence()
 ) {
     init {
         require(freshComponents >= 0)
@@ -103,6 +104,26 @@ internal suspend fun professionalFeatureAudit(input: ProfessionalAuditInputs, no
             "$count of $expected engine IDs registered. Registration alone does not verify hardware.",
             if (!input.healthInitialized) "Health initialization is incomplete." else "Some engines have no registered adapter."))
     }
+    val support = input.support
+    support.helpTopics?.let { count ->
+        audit.registerBackendEvidence("offline-help", FeatureBackendEvidence(true, count > 0,
+            "Offline help index returned $count topics.", "The help index is empty."))
+    }
+    support.toolsPresent?.let { count ->
+        audit.registerBackendEvidence("dependency-manager", FeatureBackendEvidence(true, false,
+            "$count of 2 bundled executables were present at the last check.",
+            "Executable presence does not verify version, checksum or device access."))
+    }
+    support.usbNodes?.let { count ->
+        audit.registerBackendEvidence("topology", FeatureBackendEvidence(true, count > 0,
+            "USB map rendered with $count directly observed devices. No downstream identities certified.",
+            "Only the host was observed. Reopen the USB map after attaching a device."))
+    }
+    support.mountedRemovable?.let { count ->
+        audit.registerBackendEvidence("otg-storage", FeatureBackendEvidence(true, false,
+            "Android reported $count mounted removable volumes. USB origin is unverified.",
+            "Volume provenance and document access require separate verification."))
+    }
     // Historical observations cannot establish current device access or full capability.
     for (read in input.workspaceReads) {
         audit.registerBackendEvidence(read.featureId, FeatureBackendEvidence(true, false,
@@ -143,3 +164,26 @@ internal fun fastbootReadObserved(completed: Boolean, payload: String?): Boolean
     completed && !payload.isNullOrBlank()
 
 internal fun usbStatusObserved(received: Int): Boolean = received == 2
+
+/** Last successful local observations. A null count means no observation. */
+internal data class LocalSupportEvidence(val helpTopics: Int? = null, val toolsPresent: Int? = null,
+    val usbNodes: Int? = null, val mountedRemovable: Int? = null) {
+    init {
+        require(listOfNotNull(helpTopics, usbNodes, mountedRemovable).all { it >= 0 })
+        require(toolsPresent == null || toolsPresent in 0..2)
+    }
+}
+
+internal suspend fun bundledToolInventory(engine: OperationsSupportEngine,
+    available: (String) -> Boolean): List<ToolDependencyStatus> =
+    listOf("adb", "fastboot").map { tool ->
+        engine.evaluateDependency(tool, if (tool == "adb") "ADB" else "Fastboot",
+            "Bundled executable", builtIn = true, builtInReady = available(tool))
+    }
+
+internal fun observedUsbCount(map: HardwareTopologySnapshot): Int =
+    map.links.count { it.fromNodeId == "host-tablet" && it.transportLabel == "USB" &&
+        it.evidenceBasis == EvidenceBasis.OBSERVED_HARDWARE }
+
+internal fun mountedRemovableCount(volumes: List<Pair<Boolean,String>>): Int =
+    volumes.count { (removable, state) -> removable && state in setOf("mounted", "mounted_ro") }
