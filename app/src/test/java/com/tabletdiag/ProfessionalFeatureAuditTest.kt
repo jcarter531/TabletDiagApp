@@ -195,4 +195,86 @@ class ProfessionalFeatureAuditTest {
         assertEquals(19, audit(input).stubViolationCount)
         assertFalse(audit(input).isReleaseReady)
     }
+
+    private val allReads = WorkspaceReadEvidence.values().toSet()
+    private val digest = "a".repeat(64)
+
+    @Test fun workspaceEvidenceIsLimitedToSixUniqueDomains() {
+        assertEquals(6, allReads.map { it.featureId }.distinct().size)
+    }
+    @Test fun noWorkspaceReadIsInferredFromNavigation() {
+        val input = serial.copy(visited = ProfessionalDestination.values().toSet(), toolsBound = true)
+        for (read in allReads) assertEquals(missing, status(input,read.featureId))
+    }
+    @Test fun folderListingNeverVerifiesOtgOrEditing() {
+        val input = serial.copy(workspaceReads = setOf(WorkspaceReadEvidence.FOLDER))
+        assertEquals(degraded, status(input,"file-explorer"))
+        assertEquals(missing, status(input,"otg-storage"))
+        assertEquals(missing, status(input,"workspace-write"))
+    }
+    @Test fun firmwareHashIsEvidenceOnlyForNonemptyImage() {
+        assertTrue(localImageEvidence(0,digest,true,1).isEmpty())
+        assertEquals(setOf(WorkspaceReadEvidence.IMAGE), localImageEvidence(100,digest,false,0))
+    }
+    @Test fun invalidDigestCannotRegisterImageOrTable() {
+        for (bad in listOf("",digest.drop(1),"z".repeat(64)))
+            assertTrue(localImageEvidence(4096,bad,true,3).isEmpty())
+    }
+    @Test fun partitionEvidenceRequiresNonemptyValidatedTable() {
+        assertFalse(WorkspaceReadEvidence.PARTITIONS in localImageEvidence(4096,digest,false,2))
+        assertFalse(WorkspaceReadEvidence.PARTITIONS in localImageEvidence(4096,digest,true,0))
+        assertTrue(WorkspaceReadEvidence.PARTITIONS in localImageEvidence(4096,digest,true,2))
+    }
+    @Test fun usbStatusRequiresBothBytes() {
+        for (n in listOf(-1,0,1,3)) assertFalse(usbStatusObserved(n))
+        assertTrue(usbStatusObserved(2))
+    }
+    @Test fun fastbootReadRequiresSuccessfulNonblankResponse() {
+        assertFalse(fastbootReadObserved(false,"error"))
+        assertFalse(fastbootReadObserved(true,null))
+        assertFalse(fastbootReadObserved(true,"  "))
+        assertTrue(fastbootReadObserved(true,"product"))
+    }
+    @Test fun fastbootProductDoesNotCertifyAdb() {
+        val input = serial.copy(workspaceReads = setOf(WorkspaceReadEvidence.FASTBOOT))
+        assertEquals(degraded,status(input,"adb-fastboot"))
+        assertEquals(missing,status(input,"usb-bulk-control"))
+    }
+    @Test fun hostInventoryCannotCertifyEthernetOrDeviceMemory() {
+        val input = serial.copy(workspaceReads = setOf(WorkspaceReadEvidence.ROOT_INVENTORY))
+        assertEquals(degraded,status(input,"root-ethernet"))
+        assertEquals(missing,status(input,"memory-partitions"))
+    }
+    @Test fun previousReadsNeverGrantLiveAccess() {
+        val input = empty.copy(workspaceReads = allReads)
+        for (read in allReads) assertEquals(FeatureWiringStatus.WIRED_GATED_BY_SESSION_OR_WRITEGATE,
+            status(input,read.featureId))
+    }
+    @Test fun evenActiveSessionsCannotPromoteHistoricalReads() {
+        val input = serial.copy(workspaceReads = allReads)
+        for (read in allReads) assertEquals(degraded, status(input,read.featureId))
+    }
+    @Test fun workspaceEvidenceNeverClaimsWriteAuthority() {
+        val report = audit(serial.copy(workspaceReads = allReads))
+        assertTrue(report.entries.filter { it.requiresWriteGateArm }.all { it.wiringStatus == missing })
+    }
+    @Test fun workspaceObservationsDoNotLeakAcrossActivitySnapshots() {
+        audit(serial.copy(workspaceReads = allReads))
+        for (read in allReads) assertEquals(missing,status(empty,read.featureId))
+    }
+    @Test fun independentReadEvidenceDoesNotCrossDomains() {
+        for (read in allReads) {
+            val input = serial.copy(workspaceReads = setOf(read))
+            for (other in allReads - read) assertEquals(missing,status(input,other.featureId))
+        }
+    }
+    @Test fun completeEvidenceFixtureLeavesThirteenWithoutSources() {
+        val input = serial.copy(visited = ProfessionalDestination.values().toSet(), toolsBound = true,
+            healthInitialized = true, freshComponents = 1, reportsLoaded = true, reportGenerated = true,
+            sessionObserved = true, learningCount = 1, offlineCheck = OfflineArchiveCheck.EMPTY,
+            registeredEngines = 6, workspaceReads = allReads)
+        val report = audit(input)
+        assertEquals(13, report.stubViolationCount)
+        assertFalse(report.isReleaseReady)
+    }
 }
