@@ -325,7 +325,8 @@ fun IntelligenceWorkspaceScreen(
         val learning = pendingLearning
         val expected = pendingBinding
         val approvedRecord = pendingRecord
-        val approvalCurrent = expected != null && binding === expected && !busy && transport.currentBinding(expected)
+        val approvalCurrent = expected != null && binding === expected && !busy && transport.currentBinding(expected) &&
+            (learning || (selection != null && selection.operationId in ids && snapshot?.record == approvedRecord))
         val spec = approvedRecord?.operations?.firstOrNull { it.control.operationId == selection?.operationId }?.control
         AlertDialog(
             onDismissRequest = { pending = null; pendingLearning = false; pendingBinding = null; pendingRecord = null },
