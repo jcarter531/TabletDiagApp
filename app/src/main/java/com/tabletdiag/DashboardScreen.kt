@@ -323,6 +323,48 @@ import kotlinx.coroutines.withContext
  val professionalSupport=remember { OperationsSupportEngine() }
  var supportView by remember { mutableStateOf<SupportView?>(null) }
  var supportEvidence by remember { mutableStateOf(LocalSupportEvidence()) }
+ var showUsbHints by remember { mutableStateOf(false) }
+ var usbHintsEnabled by remember { mutableStateOf(true) }
+ var usbHintStatus by remember { mutableStateOf<ExtensionPackStatus?>(null) }
+ if(showUsbHints){
+   val keys=devices.map{UsbHintPack.key(it.vendorId,it.productId)}
+   val enabled=usbHintsEnabled
+   var result by remember(keys,enabled,refresh,revision){mutableStateOf<UsbHintPack.Result?>(null)}
+   var failed by remember(keys,enabled,refresh,revision){mutableStateOf(false)}
+   LaunchedEffect(keys,enabled,refresh,revision){
+     usbHintStatus=null
+     try {
+       val report=withContext(Dispatchers.Default){UsbHintPack.inspect(keys,enabled)}
+       result=report
+       usbHintStatus=report.status
+     } catch(e:kotlinx.coroutines.CancellationException){throw e}
+     catch(_:Exception){failed=true}
+   }
+   AlertDialog(onDismissRequest={showUsbHints=false},title={Text("USB compatibility")},
+     text={Column(Modifier.verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(8.dp)){
+       Row(verticalAlignment=androidx.compose.ui.Alignment.CenterVertically){
+         Text("Show hints this session",Modifier.weight(1f))
+         Switch(checked=enabled,onCheckedChange={usbHintStatus=null;usbHintsEnabled=it})
+       }
+       Text("USB IDs suggest a transport. A bridge cannot identify the device behind it.")
+       val report=result
+       when {
+         failed -> Text("Compatibility check unavailable. Refresh to try again.")
+         report==null -> Text("Checking bundled profiles…")
+         report.status==ExtensionPackStatus.DISABLED_BY_USER -> Text("Hints are off.")
+         report.status!=ExtensionPackStatus.ENABLED_VERIFIED -> Text("Pack validation failed. Hints withheld.")
+         else -> {
+           Text("Bundled profiles · "+report.profiles+" · Checksum verified")
+           if(report.rows.isEmpty())Text("No USB devices listed.")
+           report.rows.forEach{row->
+             Text(row.usb+" · "+(row.family?.let{"Possible "+it} ?: "No matching profile"))
+           }
+         }
+       }
+     }},
+     confirmButton={TextButton(onClick={showUsbHints=false}){Text("Close")}},
+     dismissButton={TextButton(onClick={refresh++}){Text("Refresh USB")}})
+ }
  supportView?.let { view ->
    LocalSupportDialog(view,professionalSupport,hw,runner,centralSnapshot,professionalHealth,
      revision,{supportEvidence=it},supportEvidence,{supportView=null})
@@ -665,6 +707,7 @@ import kotlinx.coroutines.withContext
       onBluetoothScan={navigate("BLE");requestBle("scan")})
     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(8.dp)){
       TextButton(onClick={supportView=SupportView.MAP}){Text("USB map")}
+      TextButton(onClick={showUsbHints=true}){Text("USB compatibility")}
       TextButton(onClick={navigate("USB")}){Text("Open USB controls")}
       TextButton(onClick={navigate("BLE")}){Text("Open Bluetooth controls")}
     }
@@ -754,7 +797,8 @@ import kotlinx.coroutines.withContext
             guidanceSnapshotVerified=verifiedGuidance!=null,
             rxSample=currentRx?.takeIf{it.current(centralSnapshot,auditOwner)},
             inventory=lastInventory?.takeIf{it.current(centralSnapshot,auditOwner)},
-            foreground=foregroundEvidence
+            foreground=foregroundEvidence,
+            usbHintStatus=usbHintStatus
           )){auditOpen=false}
         }
         Text("Refresh checks available service adapters only; physical diagnostics require their existing workspaces.")
