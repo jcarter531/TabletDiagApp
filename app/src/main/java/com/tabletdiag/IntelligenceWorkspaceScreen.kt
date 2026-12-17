@@ -325,14 +325,14 @@ fun IntelligenceWorkspaceScreen(
         val approvalCurrent = expected != null && binding === expected && !busy && transport.currentBinding(expected)
         val spec = approvedRecord?.operations?.firstOrNull { it.control.operationId == selection?.operationId }?.control
         AlertDialog(
-            onDismissRequest = { pending = null; pendingLearning = false },
+            onDismissRequest = { pending = null; pendingLearning = false; pendingBinding = null; pendingRecord = null },
             title = { Text(if (learning && query.startsWith("Custom ")) "Verify documented read-only command?" else if (learning) "Request command learning?" else "Request device operation?") },
             text = { Text(if (learning) "Send exactly one command: " + query + " (" + ending.name + "). Existing target authorization is required. Only structurally validated documented responses can support verification; usage listings remain unverified."
                 else "Target: " + (expected?.scope?.identity?.folderName ?: "Unavailable") +
                     "\nOperation: " + (spec?.label ?: "Unavailable") +
                     (spec?.choices?.firstOrNull { it.id == selection?.choiceId }?.let { "\nSelection: " + it.label } ?: "") +
                     "\nApprove this selection for one payload-specific confirmation. Existing transport authorization is still required.") },
-            dismissButton = { TextButton(onClick = { pending = null; pendingLearning = false }) { Text("Cancel") } },
+            dismissButton = { TextButton(onClick = { pending = null; pendingLearning = false; pendingBinding = null; pendingRecord = null }) { Text("Cancel") } },
             confirmButton = { Button(enabled = approvalCurrent && (!learning || learningReady), onClick = {
                 pending = null
                 pendingLearning = false
