@@ -281,7 +281,16 @@ fun IntelligenceWorkspaceScreen(
         Text(notice)
         controlSummary(binding, snapshot?.record, ids)
         DynamicDeviceControlInterface.Render(coordinator, snapshot, ids, response, busy,
-            onRequest = { pendingBinding = binding; pendingRecord = snapshot?.record; pending = it })
+            onRequest = { selection ->
+                val current = binding
+                if (!busy && pending == null && !pendingLearning && current != null && transport.currentBinding(current)) {
+                    pendingBinding = current
+                    pendingRecord = snapshot?.record
+                    pending = selection
+                } else {
+                    notice = "Operation unavailable: finish the pending request or reconnect the device."
+                }
+            })
     }
 
     if (pending != null || pendingLearning) {
