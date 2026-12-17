@@ -777,4 +777,58 @@ class ProfessionalFeatureAuditTest {
             assertEquals(1,checks)
         } finally { supervisor.shutdown(); engine.shutdown() }
     }
+
+    private val fixtureToolBytes = "bundled binary fixture".toByteArray(Charsets.UTF_8)
+    private val fixtureDigest = java.security.MessageDigest.getInstance("SHA-256")
+        .digest(fixtureToolBytes).joinToString("") { "%02x".format(it.toInt() and 255) }
+    private fun manifest(text: String) = parseBundledToolManifest(text.byteInputStream(Charsets.US_ASCII))
+
+    @Test fun bundledManifestAcceptsOnlyTwoKnownEntries() {
+        val result = manifest("adb $fixtureDigest\nfastboot $fixtureDigest\n")
+        assertEquals(mapOf("adb" to fixtureDigest, "fastboot" to fixtureDigest), result)
+    }
+    @Test fun bundledManifestRejectsDuplicateTool() {
+        assertNull(manifest("adb $fixtureDigest\nadb $fixtureDigest\n"))
+    }
+    @Test fun bundledManifestRejectsUnexpectedToolOrInvalidDigest() {
+        assertNull(manifest("adb $fixtureDigest\nother $fixtureDigest\n"))
+        assertNull(manifest("adb bad\nfastboot $fixtureDigest\n"))
+    }
+    @Test fun bundledManifestRejectsMissingAndOversizedContents() {
+        assertNull(manifest("adb $fixtureDigest\n"))
+        assertNull(manifest("x".repeat(257)))
+    }
+    @Test fun bundledToolMatchingBytesAreVerified() {
+        assertEquals(BundledToolIntegrity.VERIFIED,
+            checkBundledToolIntegrity(true,fixtureDigest){fixtureToolBytes.inputStream()})
+    }
+    @Test fun bundledToolChangedBytesReportMismatch() {
+        assertEquals(BundledToolIntegrity.MISMATCH,
+            checkBundledToolIntegrity(true,fixtureDigest){"different".byteInputStream()})
+    }
+    @Test fun missingToolNeverOpensFile() {
+        assertEquals(BundledToolIntegrity.NOT_PRESENT,
+            checkBundledToolIntegrity(false,fixtureDigest){throw AssertionError("unexpected read")})
+    }
+    @Test fun missingManifestNeverOpensFile() {
+        assertEquals(BundledToolIntegrity.MANIFEST_UNAVAILABLE,
+            checkBundledToolIntegrity(true,null){throw AssertionError("unexpected read")})
+    }
+    @Test fun unreadableAndEmptyToolRemainUnverified() {
+        assertEquals(BundledToolIntegrity.UNREADABLE,
+            checkBundledToolIntegrity(true,fixtureDigest){throw java.io.IOException("fixture")})
+        assertEquals(BundledToolIntegrity.UNREADABLE,
+            checkBundledToolIntegrity(true,fixtureDigest){byteArrayOf().inputStream()})
+    }
+    @Test fun verifiedToolCountsCannotExceedPresence() {
+        assertTrue(runCatching { LocalSupportEvidence(toolsPresent=1,toolsVerified=2) }.isFailure)
+        assertTrue(runCatching { LocalSupportEvidence(toolsVerified=1) }.isFailure)
+    }
+    @Test fun matchingToolBytesDoNotCertifyDeviceAccess() {
+        val report = audit(local(LocalSupportEvidence(toolsPresent=2,toolsVerified=2)))
+        val entry = report.entries.single { it.featureId=="dependency-manager" }
+        assertEquals(degraded, entry.wiringStatus)
+        assertTrue(entry.evidenceSummary.contains("2 matched the packaged checksum manifest"))
+        assertEquals(missing, report.entries.single { it.featureId=="adb-fastboot" }.wiringStatus)
+    }
 }

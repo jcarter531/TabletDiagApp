@@ -41,6 +41,10 @@ Create a project, edit its name and optional objective, close and reopen it, the
 
 Reports must reopen from the private archive with the same canonical checksum and sanitized summaries. The history size column measures the UTF-8 JSON export; an intact report still has an unknown operation outcome unless separately verified. Invalid UTF-8, trailing content, unexpected fields, invalid field types, duplicate records and oversized archives must be rejected without replacing the original archive. On a real tablet, generate a report, reload the history, compare the displayed byte count with the selected export, and verify that an unavailable archive cannot silently be overwritten. No hardware access or authorization is required for these checks.
 
+## Bundled tool integrity acceptance
+
+The build records SHA-256 digests of the final patched ADB and Fastboot executables in the signed APK. CI compares that manifest against the actual packaged library bytes. Open Tools → Bundled tools on an authorized tablet, refresh, and inspect the presence and checksum status of both files. Missing, unreadable or mismatched files remain unverified. A matching digest is not proof of executable version, dependency readiness, target compatibility or authorization; the check never launches a process or grants device access.
+
 ## Recovery checkpoint
 
 Keep the source archive, workflow link, commit SHA, APK digest, signer fingerprint, and verification manifest. To recover, inspect the authorized repository branch and restore from the exact certified Git commit in an isolated workspace. Re-run the exact regression and protected-overlay checks; build and verify the APK again. Do not overwrite a user's configuration, rearm writes, replay device operations, force-push protected branches, or reuse an uncertain hardware operation.
