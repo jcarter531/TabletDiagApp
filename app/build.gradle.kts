@@ -2,7 +2,7 @@ plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
 android {
  namespace = "com.tabletdiag"
  compileSdk = 34
- defaultConfig { applicationId = "com.tabletdiag"; minSdk = 26; targetSdk = 34; versionCode = 13; versionName = "2.5-beta" }
+ defaultConfig { applicationId = "com.tabletdiag"; minSdk = 26; targetSdk = 34; versionCode = 30; versionName = "3.0" }
  buildFeatures { compose = true }
  composeOptions { kotlinCompilerExtensionVersion = "1.5.14" }
  compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
@@ -34,5 +34,6 @@ android {
             }
         }
         buildTypes.getByName("debug").signingConfig = signingConfigs.getByName("persistent")
+        buildTypes.getByName("release").signingConfig = signingConfigs.getByName("persistent")
     }
 }

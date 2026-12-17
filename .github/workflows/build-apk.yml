@@ -446,6 +446,52 @@ jobs:
           name: StudioBox-3.0-Redesign-Candidate
           path: ${{ runner.temp }}/studiobox-redesign-candidate/
           if-no-files-found: error
+      - name: Verify Android 3.0 package identity
+        if: github.ref_name == '3.0-ui-redesign'
+        run: |
+          set -euo pipefail
+          aapt="$ANDROID_HOME/build-tools/34.0.0/aapt"
+          "$aapt" dump badging app/build/outputs/apk/debug/app-debug.apk > "$RUNNER_TEMP/debug-badging.txt"
+          grep -F "name='com.tabletdiag' versionCode='30' versionName='3.0'" "$RUNNER_TEMP/debug-badging.txt"
+      - name: Build and lint non-debuggable release candidate
+        if: github.ref_name == '3.0-ui-redesign'
+        run: ./gradlew assembleRelease lintRelease --stacktrace
+      - name: Verify release candidate package identity and signing
+        if: github.ref_name == '3.0-ui-redesign'
+        run: |
+          set -euo pipefail
+          aapt="$ANDROID_HOME/build-tools/34.0.0/aapt"
+          if [[ -n "${STUDIOBOX_KEYSTORE:-}" ]]; then
+            apk=app/build/outputs/apk/release/app-release.apk
+            "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose "$apk"
+          else
+            apk=app/build/outputs/apk/release/app-release-unsigned.apk
+            echo "::warning::Release candidate unsigned; stable signing credentials required before distribution"
+          fi
+          "$aapt" dump badging "$apk" > "$RUNNER_TEMP/release-badging.txt"
+          grep -F "name='com.tabletdiag' versionCode='30' versionName='3.0'" "$RUNNER_TEMP/release-badging.txt"
+          if grep -q '^application-debuggable' "$RUNNER_TEMP/release-badging.txt"; then
+            echo "Release candidate unexpectedly debuggable" >&2
+            exit 1
+          fi
+          python3 - "$apk" <<'PY'
+          import hashlib, sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as apk:
+              entries = dict(line.split() for line in apk.read('assets/bundled-tools.sha256').decode('ascii').splitlines())
+              assert set(entries) == {'adb', 'fastboot'}
+              for tool, digest in entries.items():
+                  assert hashlib.sha256(apk.read(f'lib/arm64-v8a/lib{tool}.so')).hexdigest() == digest
+          PY
+          if [[ -n "${STUDIOBOX_KEYSTORE:-}" ]]; then
+            cp "$apk" StudioBox-Android-3.0-Release-Candidate.apk
+          fi
+      - name: Upload signed release candidate APK
+        if: github.ref_name == '3.0-ui-redesign' && env.STUDIOBOX_KEYSTORE != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: StudioBox-Android-3.0-Release-Candidate
+          path: StudioBox-Android-3.0-Release-Candidate.apk
+          if-no-files-found: error
       - name: Remove temporary signing key
         if: always()
         run: rm -f "$RUNNER_TEMP/studiobox.jks"
