@@ -638,4 +638,67 @@ class ProfessionalFeatureAuditTest {
         val input=empty.copy(foreground=ForegroundTracker().start(this,markerFile()))
         assertEquals(degraded,status(input,"crash-sentinel"))
     }
+
+    private fun hints(vararg ids:String) = runBlocking { UsbHintPack.inspect(ids.toList(),true) }
+    @Test fun usbHintChecksumPinned() {
+        assertTrue(UsbHintPack.manifest().verifyChecksum())
+        assertEquals(ExtensionPackStatus.ENABLED_VERIFIED,hints().status)
+    }
+    @Test fun usbHintsContainNoActions() {
+        val pack=UsbHintPack.manifest()
+        assertFalse(pack.grantsSecurityBypass)
+        assertTrue(pack.controlBlueprints.isEmpty() && pack.protocolRules.isEmpty())
+        assertTrue(pack.deviceProfiles.all { it.capabilities.isEmpty() && it.candidateBaudRates.isEmpty() &&
+            it.defaultCandidateFraming==null })
+    }
+    @Test fun usbHintsRejectChangedContents() {
+        val pack=UsbHintPack.manifest()
+        val changed=ExtensionPackManifest(pack.packId,pack.displayName,pack.version,pack.schemaVersion,
+            pack.deviceProfiles.drop(1),emptyList(),emptyList(),pack.canonicalSha256)
+        val engine=HardwareCompatibilityExtensionEngine()
+        assertEquals(ExtensionPackStatus.REJECTED_CHECKSUM_INVALID,runBlocking{engine.registerExtensionPack(changed)})
+        assertTrue(engine.snapshot.value.candidateProfiles.isEmpty())
+    }
+    @Test fun usbHintsDoNotInventAttachedDevices() {
+        val report=hints()
+        assertEquals(3,report.profiles)
+        assertTrue(report.rows.isEmpty())
+    }
+    @Test fun usbBridgeNeverInfersThermostat() {
+        assertEquals("CP210x USB-to-UART bridge",hints("10C4:EA60").rows.single().family)
+    }
+    @Test fun usbHintFelCandidate() { assertEquals("Allwinner FEL",hints("1f3a:efe8").rows.single().family) }
+    @Test fun usbHintAmlogicCandidate() { assertEquals("Amlogic USB",hints("1B8E:C003").rows.single().family) }
+    @Test fun usbHintRequiresExactPair() {
+        assertTrue(hints("10C4:EA61","10C5:EA60").rows.all{it.family==null})
+    }
+    @Test fun usbHintKeepsIdenticalAdaptersSeparate() {
+        assertEquals(2,hints("10c4:ea60","10C4:EA60").rows.size)
+    }
+    @Test fun usbHintKeysPreservePadding() { assertEquals("000A:00F1",UsbHintPack.key(10,241)) }
+    @Test fun usbHintRejectsInvalidNumbers() {
+        assertTrue(runCatching{UsbHintPack.key(-1,0)}.isFailure)
+        assertTrue(runCatching{UsbHintPack.key(0,65536)}.isFailure)
+    }
+    @Test fun usbHintRejectsExtraText() { assertTrue(runCatching{hints("10C4:EA60 extra")}.isFailure) }
+    @Test fun usbHintDisabledWithholdsMatches() {
+        val report=runBlocking{UsbHintPack.inspect(listOf("10C4:EA60"),false)}
+        assertEquals(ExtensionPackStatus.DISABLED_BY_USER,report.status)
+        assertTrue(report.rows.isEmpty())
+        assertEquals(0,report.profiles)
+    }
+    @Test fun usbPackAuditRequiresObservation() {
+        assertEquals(missing,status(empty,"extension-packs"))
+        val input=empty.copy(usbHintStatus=hints().status)
+        assertEquals(ready,status(input,"extension-packs"))
+        assertEquals(missing,status(input,"dynamic-control-write"))
+        assertEquals(missing,status(input,"protocol-intelligence"))
+    }
+    @Test fun usbPackDisabledAuditIsDegraded() {
+        assertEquals(degraded,status(empty.copy(usbHintStatus=ExtensionPackStatus.DISABLED_BY_USER),"extension-packs"))
+    }
+    @Test fun usbPackRejectedAuditIsDegraded() {
+        for(reason in ExtensionPackStatus.values().filter{it.name.startsWith("REJECTED")})
+            assertEquals(degraded,status(empty.copy(usbHintStatus=reason),"extension-packs"))
+    }
 }
