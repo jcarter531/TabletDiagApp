@@ -37,13 +37,16 @@ class StudioBox25Coordinator(context: Context) : AutoCloseable {
     /** Publish immutable owner evidence under the coordinator's existing lock.
      * StateFlow conveys immutable evidence; consumers do not own transport I/O.
      */
-    private fun publishTransportObservation(capability: Capability, authorization: Authorization) {
+    // A serial callback may hold the manager lock. Never acquire the coordinator
+    // lock from that callback or call a transport from inside this evidence lock.
+    private val evidenceLock = Any()
+    private fun publishTransportObservation(capability: Capability, authorization: Authorization) = synchronized(evidenceLock) {
         val previous = mutableTransportObservation.value
         val binding = liveBinding?.takeIf { it.scope === scope }
         val target = device?.let { WriteGate.identity(it) }
             ?: bleAddress?.let { BluetoothAuthorization.identity(it) }
             ?: if (binding?.transport == Transport.ROOT) "tablet-host-root" else null
-        val next = if (binding == null || target == null) TransportOwnerObservation(previous.revision)
+        val owner = if (binding == null || target == null) TransportOwnerObservation(previous.revision)
             else TransportOwnerObservation(
                 revision = previous.revision,
                 bindingId = binding.generation.toString(),
@@ -54,8 +57,10 @@ class StudioBox25Coordinator(context: Context) : AutoCloseable {
                     (binding.transport == Transport.BLE && capability == Capability.BLE_READY),
                 gateArmed = authorization == Authorization.EXTERNAL_GATE_ARMED
             )
+        val next = previous.withOwner(owner)
         if (next != previous)
             mutableTransportObservation.value = next.copy(revision = Math.addExact(previous.revision, 1L))
+        Unit
     }
 
     private fun observed(result: State): State {
@@ -143,6 +148,14 @@ class StudioBox25Coordinator(context: Context) : AutoCloseable {
             handler.post { if (current(expected)) status(message) }
         })
         manager.bindSession(expected) { handler.post { onSerialDisconnected(expected) } }
+        val ownerId = expected.sessionId.toString()
+        manager.observeWrites { id, completed ->
+            synchronized(evidenceLock) {
+                val old = mutableTransportObservation.value
+                mutableTransportObservation.value = if (completed == null) old.writeStarted(ownerId, id)
+                    else old.writeEnded(ownerId, id, completed)
+            }
+        }
         serialOwner = manager
         return manager
     }
