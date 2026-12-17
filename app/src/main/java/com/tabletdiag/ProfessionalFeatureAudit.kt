@@ -12,9 +12,16 @@ internal data class ProfessionalAuditInputs(
     val serialConnected: Boolean,
     val serialVisited: Boolean,
     val writePending: Boolean,
-    val deliveryUncertain: Boolean
+    val deliveryUncertain: Boolean,
+    val learningCount: Int? = null,
+    val offlineCheck: OfflineArchiveCheck? = null,
+    val registeredEngines: Int? = null
 ) {
-    init { require(freshComponents >= 0) }
+    init {
+        require(freshComponents >= 0)
+        require(learningCount == null || learningCount >= 0)
+        require(registeredEngines == null || registeredEngines in 0..EngineId.values().size)
+    }
 }
 
 internal fun matchingSerialOwner(snapshot: CentralSessionSnapshot, owner: TransportOwnerObservation): Boolean =
@@ -67,6 +74,39 @@ internal suspend fun professionalFeatureAudit(input: ProfessionalAuditInputs, no
                 input.writePending -> "A transport write is in progress."
                 else -> "A matching USB serial or BLE transport is required."
             }))
+    input.learningCount?.let { count ->
+        audit.registerBackendEvidence("command-learning", FeatureBackendEvidence(true,
+            count > 0 && input.serialConnected && !input.deliveryUncertain && !input.writePending,
+            "Validated usage response for this attachment. Candidates found: $count. Candidates require independent verification.",
+            when {
+                input.deliveryUncertain -> "Review uncertain delivery before continuing."
+                input.writePending -> "A write is in progress."
+                else -> "The response yielded no command candidates."
+            }))
+    }
+    input.offlineCheck?.let { result ->
+        val note = when (result) {
+            OfflineArchiveCheck.ABSENT -> "No offline v3 archive was found."
+            OfflineArchiveCheck.EMPTY -> "The offline v3 archive contains no records."
+            OfflineArchiveCheck.UNVERIFIED -> "The archive could not be verified. Its contents were left unchanged."
+            OfflineArchiveCheck.VERIFIED -> "Stored v3 records passed integrity checks. Live revalidation is still required."
+        }
+        audit.registerBackendEvidence("offline-intelligence", FeatureBackendEvidence(true,
+            result == OfflineArchiveCheck.VERIFIED, "Read-only local archive integrity check. " +
+                if (result == OfflineArchiveCheck.VERIFIED) note else "No live permissions granted.", note))
+    }
+    input.registeredEngines?.let { count ->
+        val expected = EngineId.values().size
+        audit.registerBackendEvidence("service-registry", FeatureBackendEvidence(true,
+            input.healthInitialized && count == expected,
+            "$count of $expected engine IDs registered. Registration alone does not verify hardware.",
+            if (!input.healthInitialized) "Health initialization is incomplete." else "Some engines have no registered adapter."))
+    }
     // Never supply write authority. No mutating feature is certified by this view.
     return audit.runAccountabilityAudit(input.serialConnected, false, now)
 }
+
+internal fun currentLearningCount(binding: String?, session: String?, count: Int?,
+    snapshot: CentralSessionSnapshot, owner: TransportOwnerObservation): Int? =
+    count?.takeIf { binding != null && binding == owner.bindingId && session == owner.sessionId &&
+        matchingSerialOwner(snapshot, owner) }
