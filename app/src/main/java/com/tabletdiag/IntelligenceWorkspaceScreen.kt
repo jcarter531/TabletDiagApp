@@ -67,6 +67,7 @@ fun IntelligenceWorkspaceScreen(
             capability = transport.state().capability.name
             authorized = transport.state().authorization == StudioBox25Coordinator.Authorization.EXTERNAL_GATE_ARMED
             if (binding !== current) {
+                notice = if (current == null) "Device disconnected. Reconnect to resume operations." else "New device session detected. Verifying available operations."
                 verificationNotice = null
                 binding = current
                 snapshot = null
@@ -205,7 +206,9 @@ fun IntelligenceWorkspaceScreen(
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                notice = "Operation unavailable or rejected by current-session guards"
+                if (transport.currentBinding(expected)) {
+                    notice = "Operation unavailable or rejected by current-session guards"
+                }
             } finally {
                 busy = false
             }
