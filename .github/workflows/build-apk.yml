@@ -257,7 +257,26 @@ jobs:
           gradle-version: '8.7'
       - run: sudo apt-get update && sudo apt-get install -y patchelf binutils
       - run: chmod +x gradlew
+      - name: Restore tracked redesign bundler after baseline extraction
+        if: github.ref_name == '3.0-ui-redesign'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git show "${GITHUB_SHA}:scripts/bundle.py" > scripts/bundle.py
+          git diff --exit-code -- scripts/bundle.py
       - run: python3 scripts/bundle.py
+      - name: Verify generated bundled-tool manifest before Android packaging
+        if: github.ref_name == '3.0-ui-redesign'
+        run: |
+          python3 - <<'PY'
+          import pathlib, hashlib
+          asset=pathlib.Path('app/src/main/assets/bundled-tools.sha256')
+          native=pathlib.Path('app/src/main/jniLibs/arm64-v8a')
+          expected=''.join(f'{tool} {hashlib.sha256((native / ("lib"+tool+".so")).read_bytes()).hexdigest()}\n' for tool in ('adb','fastboot'))
+          assert asset.is_file(), 'Bundled tool manifest was not generated'
+          assert asset.read_bytes()==expected.encode('ascii'), 'Bundled tool manifest differs from native source files'
+          print('Generated manifest matches both native executables before packaging')
+          PY
       - name: Configure persistent APK signing
         env:
           SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
