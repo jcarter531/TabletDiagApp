@@ -62,6 +62,7 @@ import kotlinx.coroutines.withContext
  var active by remember { mutableStateOf<StudioBox25Coordinator.LiveBinding?>(null) }
  var ownedLog by remember { mutableStateOf("") }; var ownedHex by remember { mutableStateOf("") }
  fun receiveOwned(bytes:ByteArray){ownedLog=(ownedLog+bytes.toString(Charsets.UTF_8)).takeLast(50000);ownedHex=(ownedHex+bytes.joinToString(" "){"%02X".format(it)}+" ").takeLast(100000)}
+ var lastInventory by remember(coordinator){mutableStateOf<ControlInventory?>(null)}
  val rxOwner by coordinator.transportObservation.collectAsState()
  var rxSample by remember(coordinator){mutableStateOf<PassiveRxSample?>(null)}
  val analyzingRx=remember(coordinator){java.util.concurrent.atomic.AtomicBoolean(false)}
@@ -748,7 +749,8 @@ import kotlinx.coroutines.withContext
             registeredEngines=professionalHealthController.registeredEngineCount,
             workspaceReads=workspaceReads.keys.toSet(),support=supportEvidence,
             guidanceSnapshotVerified=verifiedGuidance!=null,
-            rxSample=currentRx?.takeIf{it.current(centralSnapshot,auditOwner)}
+            rxSample=currentRx?.takeIf{it.current(centralSnapshot,auditOwner)},
+            inventory=lastInventory?.takeIf{it.current(centralSnapshot,auditOwner)}
           )){auditOpen=false}
         }
         Text("Refresh checks available service adapters only; physical diagnostics require their existing workspaces.")
@@ -766,6 +768,35 @@ import kotlinx.coroutines.withContext
     }
   }
   "Intelligence" -> IntelligenceWorkspaceScreen(intelligenceCoordinator,coordinator,hw,device,refreshKey=revision+refresh,bleAddress=bleTarget,
+    controlSummary={live,record,ids->
+      val state=centralSnapshot
+      val observed=rxOwner
+      var inventory by remember(live,record,ids,state,observed){mutableStateOf<ControlInventory?>(null)}
+      LaunchedEffect(live,record,ids,state,observed){
+        lastInventory=null
+        if(live!=null && record!=null && coordinator.currentBinding(live)){
+          try {
+            val result=withContext(Dispatchers.Default){
+              ControlInventory.inspect(live.generation.toString(),live.scope.sessionId.toString(),
+                state,observed,record,ids)
+            }
+            if(result!=null && coordinator.currentBinding(live) &&
+                result.current(sessionController.state.value,coordinator.transportObservation.value)){
+              inventory=result
+              lastInventory=result
+            }
+          } catch(e:kotlinx.coroutines.CancellationException){throw e}
+          catch(_:Exception){inventory=null}
+        }
+      }
+      inventory?.let{report->
+        Text(report.summary,style=MaterialTheme.typography.bodySmall)
+        if(report.verifiedHere<report.total)
+          Text("Some saved commands still need a verified response from this connection.")
+        else if(report.listed<report.total)
+          Text("Some verified commands lack current access. Check connection and authorization.")
+      }
+    },
     onLearningEvidence={bindingId,sessionId,count->learningEvidence=Triple(bindingId,sessionId,count)})
   "Discovery" -> { LiveSerialWorkspace("Discovery",serial,hw,device,serialTarget,bleTarget,armed,bleArmed,liveState,coordinator); CommandDiscoveryWorkspace(hw,device,revision,log,coordinator,shared) }
   "Command Center" -> { LiveSerialWorkspace("Command Center",serial,hw,device,serialTarget,bleTarget,armed,bleArmed,liveState,coordinator); UniversalCommandCenterWorkspace(hw,device,revision,armed,coordinator,shared) }

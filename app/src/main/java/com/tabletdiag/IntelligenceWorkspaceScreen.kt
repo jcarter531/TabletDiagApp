@@ -32,6 +32,7 @@ fun IntelligenceWorkspaceScreen(
         SerialConsoleManager.IntelligenceObservation?)? = null,
     modifier: Modifier = Modifier,
     bleAddress: String? = null,
+    controlSummary: @Composable (StudioBox25Coordinator.LiveBinding?, DeviceIntelligenceRecord?, Set<String>) -> Unit = { _, _, _ -> },
     onLearningEvidence: (String, String, Int?) -> Unit = { _, _, _ -> }
 ) {
     val scope = rememberCoroutineScope()
@@ -272,6 +273,7 @@ fun IntelligenceWorkspaceScreen(
             Text(it.definition.easyEnglish, style = MaterialTheme.typography.bodySmall)
         }
         Text(notice)
+        controlSummary(binding, snapshot?.record, ids)
         DynamicDeviceControlInterface.Render(coordinator, snapshot, ids, response, busy,
             onRequest = { pendingBinding = binding; pendingRecord = snapshot?.record; pending = it })
     }
