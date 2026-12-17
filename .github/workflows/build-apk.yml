@@ -383,6 +383,24 @@ jobs:
       - run: ./gradlew assembleDebug --stacktrace
       - name: Verify APK
         run: '"$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose app/build/outputs/apk/debug/app-debug.apk'
+      - name: Verify bundled tool manifest against APK bytes
+        if: github.ref_name == '3.0-ui-redesign'
+        run: |
+          python3 - <<'PY'
+          import hashlib, zipfile, re
+          with zipfile.ZipFile('app/build/outputs/apk/debug/app-debug.apk') as apk:
+              lines=apk.read('assets/bundled-tools.sha256').decode('ascii').splitlines()
+              assert len(lines)==2
+              entries={}
+              for line in lines:
+                  tool, digest=line.split(' ')
+                  assert tool in ('adb','fastboot') and tool not in entries and re.fullmatch('[0-9a-f]{64}',digest)
+                  entries[tool]=digest
+              assert set(entries)=={'adb','fastboot'}
+              for tool,digest in entries.items():
+                  assert hashlib.sha256(apk.read(f'lib/arm64-v8a/lib{tool}.so')).hexdigest()==digest, tool+' packaged bytes mismatch'
+              print('Both bundled tool manifest hashes match packaged APK bytes')
+          PY
       - name: Name signed APK
         run: |
           if [[ "$GITHUB_REF_NAME" == "3.0-dev" || "$GITHUB_REF_NAME" == "3.0-ui-redesign" ]]; then

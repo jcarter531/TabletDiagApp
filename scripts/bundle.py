@@ -60,3 +60,8 @@ with tempfile.TemporaryDirectory() as tmp:
             if lib not in system and lib not in names: raise RuntimeError('Unresolved patched dependency: '+lib)
         (report/(name+'.patched.txt')).write_text(dynamic)
     (report/'packages.txt').write_text('\n'.join(sorted(seen)))
+
+# Record final patched executable bytes in an asset carried by the signed APK.
+manifest=pathlib.Path('app/src/main/assets/bundled-tools.sha256')
+manifest.parent.mkdir(parents=True,exist_ok=True)
+manifest.write_text(''.join(f'{tool} {hashlib.sha256((out / ("lib"+tool+".so")).read_bytes()).hexdigest()}\n' for tool in ('adb','fastboot')), encoding='ascii')
