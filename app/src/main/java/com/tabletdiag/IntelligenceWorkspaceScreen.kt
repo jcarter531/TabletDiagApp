@@ -274,6 +274,15 @@ fun IntelligenceWorkspaceScreen(
                 Text(op.control.label + " — " + if (op.hasExecutionEvidence) "Execution evidence recorded" else "Unverified candidate")
             }
         }
+        Text("Discovered command candidates: " + learned.size, style = MaterialTheme.typography.titleMedium)
+        if (learned.isEmpty()) {
+            Text("No command candidates from the current session. Use a supported usage query to discover commands.",
+                style = MaterialTheme.typography.bodySmall)
+        } else {
+            Text("These commands were observed in a device response. They are not executable controls until independently verified.",
+                style = MaterialTheme.typography.bodySmall)
+        }
+        Text("Verified executable operations: " + ids.size, style = MaterialTheme.typography.bodyMedium)
         learned.forEach {
             Text("Unverified candidate · " + it.definition.syntax, style = MaterialTheme.typography.bodySmall)
             Text(it.definition.easyEnglish, style = MaterialTheme.typography.bodySmall)
