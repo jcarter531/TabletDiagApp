@@ -468,4 +468,75 @@ class ProfessionalFeatureAuditTest {
         for (blocked in listOf(input.copy(deliveryUncertain=true),input.copy(writePending=true),
             input.copy(serialConnected=false))) assertEquals(missing,status(blocked,"protocol-intelligence"))
     }
+
+    private val sid = java.util.UUID(1L,2L)
+    private val link = owner.copy(sessionId=sid.toString())
+    private val state = connected.copy(sessionId=sid.toString())
+    private val operation = IntelligenceOperation(
+        IntelligenceControlSpec("read","Private label","Read data",IntelligenceControlKind.BUTTON,
+            IntelligenceEffect.READ_ONLY),IntelligenceTransport.BLE,
+        listOf(IntelligenceEvidence(IntelligenceEvidenceTier.ExecutionVerified,"test response",
+            java.time.Instant.EPOCH,sid,responseSha256=digest)),needsRevalidation=false)
+    private val savedControls = DeviceIntelligenceRecord("unit",null,
+        HardwareIntelligenceProfile(null,null,IntelligenceTarget("unit",null,null,IntelligenceConfidence.Unknown),
+            null,null),listOf(operation),java.time.Instant.EPOCH)
+    private fun inventory(data: DeviceIntelligenceRecord? = savedControls,
+        ids: Set<String> = setOf("read"), live: TransportOwnerObservation = link,
+        binding: String = "b", session: String = sid.toString()) = runBlocking {
+        ControlInventory.inspect(binding,session,state,live,data,ids)
+    }
+    @Test fun inventoryReportsMatchedOperation() {
+        val result = checkNotNull(inventory())
+        assertEquals(1,result.total)
+        assertEquals(1,result.verifiedHere)
+        assertEquals(1,result.listed)
+        assertTrue(result.current(state,link))
+    }
+    @Test fun inventoryWithoutRecordIsUnknown() { assertNull(inventory(null)) }
+    @Test fun inventoryEmptyProfileIsUnknown() { assertNull(inventory(savedControls.copy(operations=emptyList()))) }
+    @Test fun inventoryRejectsOtherAttachment() { assertNull(inventory(binding="new")) }
+    @Test fun inventoryRejectsOtherSession() { assertNull(inventory(session="new")) }
+    @Test fun inventoryRejectsPendingWrite() { assertNull(inventory(live=link.copy(activeWriteId="writing"))) }
+    @Test fun inventoryRejectsUncertainWrite() { assertNull(inventory(live=link.copy(uncertainWriteId="lost"))) }
+    @Test fun inventoryIgnoresUnrelatedRegistryIds() {
+        val result=checkNotNull(inventory(ids=setOf("other")))
+        assertEquals(1,result.verifiedHere)
+        assertEquals(0,result.listed)
+    }
+    @Test fun inventoryRequiresRevalidation() {
+        val op=operation.copy(needsRevalidation=true)
+        val result=checkNotNull(inventory(savedControls.copy(operations=listOf(op))))
+        assertEquals(0,result.verifiedHere)
+        assertEquals(0,result.listed)
+    }
+    @Test fun inventoryRejectsOtherTransportEvidence() {
+        val op=operation.copy(transport=IntelligenceTransport.USB_SERIAL)
+        assertEquals(0,inventory(savedControls.copy(operations=listOf(op)))?.listed)
+    }
+    @Test fun inventoryRejectsOtherSessionEvidence() {
+        val op=operation.copy(evidence=listOf(operation.evidence.single().copy(sessionId=java.util.UUID(1L,3L))))
+        assertEquals(0,inventory(savedControls.copy(operations=listOf(op)))?.verifiedHere)
+    }
+    @Test fun inventoryRejectsDifferentFirmware() {
+        assertEquals(0,inventory(savedControls.copy(firmwareSha256=digest))?.listed)
+    }
+    @Test fun inventoryRejectsStaleRuntimeIdentity() {
+        val old=VerifiedRuntimeIdentity("unit","v1",digest,java.time.Instant.EPOCH,java.util.UUID(1L,3L))
+        assertEquals(0,inventory(savedControls.copy(runtimeIdentity=old))?.verifiedHere)
+    }
+    @Test fun inventoryExpiresWithSessionOrOwnerChange() {
+        val result=checkNotNull(inventory())
+        assertFalse(result.current(state.copy(generation=1L),link))
+        assertFalse(result.current(state,link.copy(revision=2L)))
+    }
+    @Test fun inventorySummaryOmitsIdentifyingDetails() {
+        val summary=checkNotNull(inventory()).summary
+        for(value in listOf("Private label",sid.toString(),digest,"target")) assertFalse(summary.contains(value))
+    }
+    @Test fun inventoryNeverCertifiesWriteAccess() {
+        val input=serial.copy(inventory=checkNotNull(inventory()))
+        assertEquals(degraded,status(input,"dynamic-controls"))
+        assertEquals(missing,status(input,"dynamic-control-write"))
+        assertEquals(missing,status(input.copy(writePending=true),"dynamic-controls"))
+    }
 }
