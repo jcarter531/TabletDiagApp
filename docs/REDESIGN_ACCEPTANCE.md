@@ -33,6 +33,10 @@ Physical tablet checks and final visual acceptance start as **PENDING**. They mu
 
 The Activity now projects actual coordinator-owned attachment, USB serial/BLE readiness and external authorization into the central lifecycle without granting writes. Native interfaces and USB descriptors are attachment evidence only. Physical permission loss, detach/reconnect, stale callback handling, and BLE disarm still require tablet acceptance. USB serial and BLE write observations cover transport completion and uncertain delivery within the current coordinator lifetime. They do not verify downstream execution. Open Health Center → Feature audit to review the 33 registry entries plus Workspace and Reports navigation. Verify each of the eight screens independently. Ready navigation does not imply that its hardware operations are available. Unverified items require additional evidence before release. Not all specialized hardware operations are available on every target or Android device. Maintain the original release gate; do not promote this candidate or modify another branch without authorization.
 
+## Local project editor acceptance
+
+Create a project, edit its name and optional objective, close and reopen it, then verify that its ID, creation time, selection and device authorization are unchanged. Reject invalid or stale edits without replacing the existing archive. The edit is local metadata only and never changes any attached device.
+
 ## Local report archive acceptance
 
 Reports must reopen from the private archive with the same canonical checksum and sanitized summaries. The history size column measures the UTF-8 JSON export; an intact report still has an unknown operation outcome unless separately verified. Invalid UTF-8, trailing content, unexpected fields, invalid field types, duplicate records and oversized archives must be rejected without replacing the original archive. On a real tablet, generate a report, reload the history, compare the displayed byte count with the selected export, and verify that an unavailable archive cannot silently be overwritten. No hardware access or authorization is required for these checks.
