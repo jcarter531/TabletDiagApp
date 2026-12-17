@@ -140,6 +140,19 @@ class ProfessionalProjectStore(private val directory: File) {
         persist(ProfessionalProjectArchive(listOf(project) + before.projects, project.id))
     }
 
+    /** Edit only the selected record's local metadata; reject stale dialogs rather than overwrite. */
+    fun update(expected: ProfessionalProjectRecord, name: String, objective: String?): ProfessionalProjectArchive =
+        synchronized(archiveLock) {
+            val before = load()
+            val current = before.projects.firstOrNull { it.id == expected.id }
+            require(current == expected) { "Project changed or no longer exists" }
+            val updated = expected.copy(name = name.trim(),
+                objective = objective?.trim()?.takeIf { it.isNotEmpty() })
+            if (updated == expected) before
+            else persist(ProfessionalProjectArchive(before.projects.map { if (it.id == expected.id) updated else it },
+                before.activeId))
+        }
+
     fun select(id: UUID): ProfessionalProjectArchive = synchronized(archiveLock) {
         val before = load()
         require(before.projects.any { it.id == id }) { "Unknown project" }
