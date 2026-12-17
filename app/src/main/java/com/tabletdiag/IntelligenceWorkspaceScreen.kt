@@ -298,6 +298,7 @@ fun IntelligenceWorkspaceScreen(
         val learning = pendingLearning
         val expected = pendingBinding
         val approvedRecord = pendingRecord
+        val approvalCurrent = expected != null && binding === expected && !busy && transport.currentBinding(expected)
         val spec = approvedRecord?.operations?.firstOrNull { it.control.operationId == selection?.operationId }?.control
         AlertDialog(
             onDismissRequest = { pending = null; pendingLearning = false },
@@ -308,7 +309,7 @@ fun IntelligenceWorkspaceScreen(
                     (spec?.choices?.firstOrNull { it.id == selection?.choiceId }?.let { "\nSelection: " + it.label } ?: "") +
                     "\nApprove this selection for one payload-specific confirmation. Existing transport authorization is still required.") },
             dismissButton = { TextButton(onClick = { pending = null; pendingLearning = false }) { Text("Cancel") } },
-            confirmButton = { Button(onClick = {
+            confirmButton = { Button(enabled = approvalCurrent && (!learning || learningReady), onClick = {
                 pending = null
                 pendingLearning = false
                 pendingBinding = null
