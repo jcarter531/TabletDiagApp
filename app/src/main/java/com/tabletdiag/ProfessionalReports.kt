@@ -30,10 +30,14 @@ data class ProfessionalReportEntry(
     init { require(id.isNotBlank() && name.isNotBlank()); require(byteCount == null || byteCount >= 0) }
 }
 
-fun professionalReportEntry(report: SanitizedDiagnosticReport): ProfessionalReportEntry =
-    ProfessionalReportEntry(report.reportId, "Sanitized diagnostic report", ProfessionalReportType.DIAGNOSTIC,
-        null, if (report.verifyChecksum()) ProfessionalReportResult.UNKNOWN else ProfessionalReportResult.ERROR,
-        Instant.ofEpochMilli(report.generatedEpochMs), null)
+fun professionalReportEntry(report: SanitizedDiagnosticReport): ProfessionalReportEntry {
+    // Measure the same sanitized UTF-8 representation used by the export action.
+    val size = runCatching { professionalReportJson(report).toString(2).toByteArray(Charsets.UTF_8).size.toLong() }
+        .getOrNull()
+    return ProfessionalReportEntry(report.reportId, "Sanitized diagnostic report", ProfessionalReportType.DIAGNOSTIC,
+        null, if (size != null) ProfessionalReportResult.UNKNOWN else ProfessionalReportResult.ERROR,
+        Instant.ofEpochMilli(report.generatedEpochMs), size)
+}
 
 fun filterProfessionalReports(entries: List<ProfessionalReportEntry>, type: ProfessionalReportType?,
     query: String): List<ProfessionalReportEntry> = entries.filter {
@@ -69,13 +73,19 @@ fun professionalReportJson(report: SanitizedDiagnosticReport): JSONObject {
 }
 
 private fun restoreProfessionalReport(json: JSONObject): SanitizedDiagnosticReport {
-    require(json.getInt("schema") == 1 && json.getBoolean("redactionApplied"))
-    val incidents = json.getJSONArray("incidents")
+    require(json.keys().asSequence().toSet() == setOf("schema", "reportId", "generatedEpochMs",
+        "productIdentity", "topology", "health", "incidents", "redactionApplied", "sha256"))
+    require(json.get("schema") == 1 && json.get("redactionApplied") == true)
+    val epoch = json.get("generatedEpochMs")
+    require(epoch is Int || epoch is Long)
+    val incidents = json.get("incidents") as? JSONArray ?: error("Invalid incident summaries")
     require(incidents.length() <= 256)
+    fun string(key: String) = json.get(key) as? String ?: error("Invalid report field")
     return requireProfessionalSanitizedReport(SanitizedDiagnosticReport(
-        json.getString("reportId"), json.getString("productIdentity"), json.getLong("generatedEpochMs"),
-        json.getString("topology"), json.getString("health"),
-        List(incidents.length()) { incidents.getString(it) }, true, json.getString("sha256")))
+        string("reportId"), string("productIdentity"), (epoch as Number).toLong(),
+        string("topology"), string("health"),
+        List(incidents.length()) { incidents.get(it) as? String ?: error("Invalid incident summary") },
+        true, string("sha256")))
 }
 
 /** Bounded archive in an app-private directory. Failed or corrupt reads are not silently replaced. */
