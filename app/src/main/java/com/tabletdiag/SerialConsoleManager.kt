@@ -12,6 +12,14 @@ import com.hoho.android.usbserial.driver.*
 import com.hoho.android.usbserial.util.SerialInputOutputManager
 import java.util.Locale
 
+/** A multi-port adapter requires an explicit valid zero-based port selection. */
+internal fun resolveSerialPortIndex(portCount:Int,requested:Int?):Int {
+    require(portCount>0) { "No USB serial ports available" }
+    val index=requested ?: if(portCount==1) 0 else error("Select a USB serial port")
+    require(index in 0 until portCount) { "Selected USB serial port unavailable" }
+    return index
+}
+
 class SerialConsoleManager(private val context: Context, private val hardware: UsbHardwareManager, private val receive: (ByteArray)->Unit, private val status: (String)->Unit): AutoCloseable {
     private val passiveDiscovery = AutomaticHardwareDiscoveryEngine()
     private val responseDecoder = AutomaticResponseDecoder()
@@ -21,14 +29,14 @@ class SerialConsoleManager(private val context: Context, private val hardware: U
 
     /** No default baud is guessed. Only an independently verified downstream profile is used. */
     @Synchronized fun connectVerified(d: UsbDevice, downstream: DeviceIdentity,
-        profiles: List<AutomaticHardwareDiscoveryEngine.VerifiedSerialProfile>): Boolean {
+        profiles: List<AutomaticHardwareDiscoveryEngine.VerifiedSerialProfile>, portIndex:Int?=null): Boolean {
         val profile = hardware.passiveIntelligence(d,downstream,profiles)
         val framing = profile.framing.framing
         if (framing == null || profile.framing.confidence != IntelligenceConfidence.Verified) {
             status(profile.framing.limitations.joinToString("; "))
             return false
         }
-        connect(d,framing)
+        connect(d,framing,portIndex)
         passiveProfile = profile
         return true
     }
@@ -249,18 +257,20 @@ class SerialConsoleManager(private val context: Context, private val hardware: U
     }
     @Synchronized fun bluetoothArmed(address: String) = bleAuthorization.allowed(address)
     fun connect(d: UsbDevice, baud: Int) = connect(d, SerialBleConnectionEngine.Framing(baud))
-    @Synchronized fun connect(d: UsbDevice, framing: SerialBleConnectionEngine.Framing) {
+    @Synchronized fun connect(d: UsbDevice, framing: SerialBleConnectionEngine.Framing, portIndex:Int?=null) {
         framing.validate()
         check(exchange == null) { "Command exchange busy" }
+        val driver = UsbSerialProber.getDefaultProber().probeDevice(d) ?: error("Unsupported serial device")
+        val selectedPort=resolveSerialPortIndex(driver.ports.size,portIndex)
+        val p = driver.ports[selectedPort]
         closeTransport(false)
         passiveProfile = runCatching { hardware.passiveIntelligence(d) }.getOrNull()
         status("Serial framing configured by caller; passive descriptors do not verify baud or framing.")
-        val driver = UsbSerialProber.getDefaultProber().probeDevice(d) ?: error("Unsupported serial device")
         logger = ownerScope?.logger ?: PersistentLoggingEngine(context.filesDir, WriteGate.identity(d))
         val token = engine.detectUsbSerial(WriteGate.identity(d))
         generation = token
         event("USB device detected")
-        val p = driver.ports.first()
+        event("USB serial port ${selectedPort+1} of ${driver.ports.size} selected")
         try {
             val c = hardware.open(d)
             try {

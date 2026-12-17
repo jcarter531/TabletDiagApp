@@ -137,4 +137,13 @@ class NativeAndRootLoggingIntegrationTest {
   catch(e:IOException){assertSame(failure,e)}
   assertTrue(p.killed)
  }
+
+ @Test fun serialSinglePortDefaultsToOnlyPort(){ assertEquals(0,resolveSerialPortIndex(1,null)) }
+ @Test fun serialMultiPortRequiresExplicitSelection(){ assertTrue(runCatching{resolveSerialPortIndex(2,null)}.isFailure) }
+ @Test fun serialExplicitPortUsesChosenIndex(){ assertEquals(1,resolveSerialPortIndex(2,1)) }
+ @Test fun serialMissingOrOutOfRangePortRejected(){
+  assertTrue(runCatching{resolveSerialPortIndex(0,null)}.isFailure)
+  assertTrue(runCatching{resolveSerialPortIndex(2,-1)}.isFailure)
+  assertTrue(runCatching{resolveSerialPortIndex(2,2)}.isFailure)
+ }
 }

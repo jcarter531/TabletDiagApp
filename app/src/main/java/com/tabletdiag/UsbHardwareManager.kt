@@ -100,6 +100,9 @@ class UsbHardwareManager(private val context: Context, private val changed: () -
  fun capabilities(d:UsbDevice):Set<InterfaceCapability> = interfaceCapabilities(d).flatMap { it.capabilities }.toSet().ifEmpty { setOf(InterfaceCapability.UNKNOWN) }
  fun supportsAdb(d:UsbDevice):Boolean = InterfaceCapability.ADB in capabilities(d)
  fun supportsFastboot(d:UsbDevice):Boolean = InterfaceCapability.FASTBOOT in capabilities(d)
+ fun serialPortCount(d:UsbDevice):Int = runCatching {
+   com.hoho.android.usbserial.driver.UsbSerialProber.getDefaultProber().probeDevice(d)?.ports?.size ?: 0
+ }.getOrDefault(0)
  fun supportsSerial(d:UsbDevice):Boolean = InterfaceCapability.USB_SERIAL_BRIDGE in capabilities(d)
  fun supportsMassStorage(d:UsbDevice):Boolean = InterfaceCapability.MASS_STORAGE in capabilities(d)
 

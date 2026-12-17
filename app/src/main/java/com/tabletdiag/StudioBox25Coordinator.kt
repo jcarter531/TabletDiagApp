@@ -102,14 +102,19 @@ class StudioBox25Coordinator(context: Context) : AutoCloseable {
     /** Coordinator owns the manager it creates; callers must not reconnect it independently. */
     @Synchronized fun attachUsbSerial(d: UsbDevice, identity: DeviceIdentity,
         hardware: UsbHardwareManager, framing: SerialBleConnectionEngine.Framing,
-        receive: (ByteArray)->Unit, status: (String)->Unit): Scope {
+        receive: (ByteArray)->Unit, status: (String)->Unit): Scope =
+        attachUsbSerial(d,identity,hardware,framing,null,receive,status)
+
+    @Synchronized fun attachUsbSerial(d:UsbDevice, identity:DeviceIdentity,
+        hardware:UsbHardwareManager, framing:SerialBleConnectionEngine.Framing, portIndex:Int?,
+        receive:(ByteArray)->Unit, status:(String)->Unit):Scope {
         check(hardware.supportsSerial(d)) { "USB serial interface unavailable" }
         val next = attach(d, identity)
         liveBinding = LiveBinding(next, Transport.USB_SERIAL, UUID.randomUUID())
         publishTransportObservation(Capability.USB_CONNECTED_UNVERIFIED, Authorization.LOCKED)
         val manager = ownedManager(next, hardware, receive, status)
         try {
-            manager.connect(d, framing)
+            manager.connect(d, framing, portIndex)
             handler.removeCallbacks(monitor)
             handler.postDelayed(monitor, 500)
             return next
