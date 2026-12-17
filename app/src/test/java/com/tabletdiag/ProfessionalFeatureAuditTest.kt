@@ -277,4 +277,94 @@ class ProfessionalFeatureAuditTest {
         assertEquals(13, report.stubViolationCount)
         assertFalse(report.isReleaseReady)
     }
+
+    private fun local(evidence: LocalSupportEvidence) = empty.copy(support=evidence)
+    private fun topology(vararg usb: UsbDeviceObservation) = runBlocking {
+        HardwareTopologyEngine().update(usb.toList(), emptyList(), CentralSessionSnapshot(),
+            SystemHealthSnapshot(emptyMap(),0,0,0,0,0,0,0,0,false,null,now))
+    }
+    @Test fun unknownSupportEvidenceLeavesAllFourUnverified() {
+        for (id in listOf("offline-help","dependency-manager","topology","otg-storage"))
+            assertEquals(missing,status(empty,id))
+    }
+    @Test fun rejectImpossibleSupportCounts() {
+        assertTrue(runCatching { LocalSupportEvidence(toolsPresent=3) }.isFailure)
+        assertTrue(runCatching { LocalSupportEvidence(usbNodes=-1) }.isFailure)
+        assertTrue(runCatching { LocalSupportEvidence(mountedRemovable=-1) }.isFailure)
+        assertTrue(runCatching { LocalSupportEvidence(helpTopics=-1) }.isFailure)
+    }
+    @Test fun helpIndexReportsAvailableTopics() {
+        val topics = OperationsSupportEngine().searchHelpTopics("")
+        assertTrue(topics.isNotEmpty())
+        assertEquals(ready,status(local(LocalSupportEvidence(helpTopics=topics.size)),"offline-help"))
+    }
+    @Test fun helpSearchIncludesSafetyWarningsAndBridgeLimitations() {
+        val topics = OperationsSupportEngine().searchHelpTopics("CP210x")
+        assertTrue(topics.any { it.topicId=="cp210x" && it.safetyWarning.isNotBlank() })
+        assertTrue(OperationsSupportEngine().searchHelpTopics("no-such-topic-4921").isEmpty())
+    }
+    @Test fun emptyHelpIndexDoesNotClaimReadiness() {
+        assertEquals(degraded,status(local(LocalSupportEvidence(helpTopics=0)),"offline-help"))
+    }
+    @Test fun onlyBundledToolNamesAreChecked() = runBlocking {
+        val calls = mutableListOf<String>()
+        val result = bundledToolInventory(OperationsSupportEngine()) { calls.add(it); it=="adb" }
+        assertEquals(listOf("adb","fastboot"),calls)
+        assertEquals(DependencyAvailability.BUILTIN_READY,result.first().availability)
+        assertEquals(DependencyAvailability.MISSING_OPTIONAL,result.last().availability)
+    }
+    @Test fun toolPresenceIsNotChecksumVerification() = runBlocking {
+        val result = bundledToolInventory(OperationsSupportEngine()) { true }
+        assertFalse(result.any { it.availability == DependencyAvailability.AVAILABLE_VERIFIED })
+        assertEquals(degraded,status(local(LocalSupportEvidence(toolsPresent=2)),"dependency-manager"))
+    }
+    @Test fun missingToolsReplacePreviousInventory() = runBlocking {
+        val engine = OperationsSupportEngine()
+        bundledToolInventory(engine) { true }
+        bundledToolInventory(engine) { false }
+        assertEquals(2,engine.dependencyStatuses.value.size)
+        assertTrue(engine.dependencyStatuses.value.all { it.availability==DependencyAvailability.MISSING_OPTIONAL })
+    }
+    @Test fun hostAloneDoesNotCountAsUsbHardware() {
+        assertEquals(0,observedUsbCount(topology()))
+        assertEquals(degraded,status(local(LocalSupportEvidence(usbNodes=0)),"topology"))
+    }
+    @Test fun bridgeCannotInflatePhysicalInventory() {
+        val map = topology(UsbDeviceObservation("bridge",0x10c4,0xea60))
+        assertEquals(1,observedUsbCount(map))
+        assertEquals(0,map.verifiedTargetCount)
+        assertTrue(map.nodes.any { it.role==TopologyNodeRole.USB_UART_BRIDGE })
+    }
+    @Test fun identicalProductIdsCanBeDistinctAttachments() {
+        val map = topology(UsbDeviceObservation("left",1,2),UsbDeviceObservation("right",1,2))
+        assertEquals(2,observedUsbCount(map))
+    }
+    @Test fun usbMapDoesNotVerifyDataTransfer() {
+        val input = local(LocalSupportEvidence(usbNodes=1))
+        assertEquals(ready,status(input,"topology"))
+        assertEquals(missing,status(input,"usb-bulk-control"))
+    }
+    @Test fun volumeCountExcludesInternalAndUnmountedStorage() {
+        assertEquals(2,mountedRemovableCount(listOf(false to "mounted",true to "mounted",
+            true to "mounted_ro",true to "unmounted", true to "removed")))
+    }
+    @Test fun removableVolumesDoNotGrantStorageAccess() {
+        val input = serial.copy(support=LocalSupportEvidence(mountedRemovable=1))
+        assertEquals(degraded,status(input,"otg-storage"))
+        assertEquals(missing,status(input,"workspace-write"))
+    }
+    @Test fun localSupportDoesNotClaimHardwareReadiness() {
+        val input = local(LocalSupportEvidence(5,2,1,1))
+        val report = audit(input)
+        assertEquals(31,report.stubViolationCount)
+        assertEquals(2,report.wiredCount)
+        assertFalse(report.isReleaseReady)
+    }
+    @Test fun supportInventoryRetainsNineMissingEvidenceSources() {
+        val input = serial.copy(visited = ProfessionalDestination.values().toSet(), toolsBound = true,
+            healthInitialized = true, freshComponents = 1, reportsLoaded = true, reportGenerated = true,
+            sessionObserved = true, learningCount = 1, offlineCheck = OfflineArchiveCheck.EMPTY,
+            registeredEngines = 6, workspaceReads = allReads, support=LocalSupportEvidence(5,2,1,1))
+        assertEquals(9,audit(input).stubViolationCount)
+    }
 }
