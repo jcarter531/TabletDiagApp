@@ -45,6 +45,10 @@ Reports must reopen from the private archive with the same canonical checksum an
 
 The build records SHA-256 digests of the final patched ADB and Fastboot executables in the signed APK. CI compares that manifest against the actual packaged library bytes. Open Tools → Bundled tools on an authorized tablet, refresh, and inspect the presence and checksum status of both files. Missing, unreadable or mismatched files remain unverified. A matching digest is not proof of executable version, dependency readiness, target compatibility or authorization; the check never launches a process or grants device access.
 
+## BLE scan usability acceptance
+
+Scan for known BLE peripherals on an authorized tablet. Confirm the device list and Devices screen both show observed RSSI in dBm with approximate strength bars. Select a scan result by name/address, then connect using the existing Nordic UART action without typing a MAC address. Confirm a stale selection from a previous scan cannot connect through the list alone; the explicit optional manual address remains available. RSSI bars are advertisement measurements, not verified distance, downstream identity, or authorization. Verify invalid addresses and missing permissions do not initiate a connection.
+
 ## Recovery checkpoint
 
 Keep the source archive, workflow link, commit SHA, APK digest, signer fingerprint, and verification manifest. To recover, inspect the authorized repository branch and restore from the exact certified Git commit in an isolated workspace. Re-run the exact regression and protected-overlay checks; build and verify the APK again. Do not overwrite a user's configuration, rearm writes, replay device operations, force-push protected branches, or reuse an uncertain hardware operation.
