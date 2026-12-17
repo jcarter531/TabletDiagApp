@@ -21,7 +21,8 @@ internal data class ProfessionalAuditInputs(
     val guidanceSnapshotVerified: Boolean = false,
     val rxSample: PassiveRxSample? = null,
     val inventory: ControlInventory? = null,
-    val foreground: ForegroundEvidence? = null
+    val foreground: ForegroundEvidence? = null,
+    val usbHintStatus: ExtensionPackStatus? = null
 ) {
     init {
         require(freshComponents >= 0)
@@ -118,6 +119,16 @@ internal suspend fun professionalFeatureAudit(input: ProfessionalAuditInputs, no
             audit.registerBackendEvidence("protocol-intelligence", FeatureBackendEvidence(true, false,
                 sample.label, "A received chunk may be partial. Device identity and protocol remain unverified."))
         }
+    }
+    input.usbHintStatus?.let { status ->
+        val enabled = status == ExtensionPackStatus.ENABLED_VERIFIED
+        audit.registerBackendEvidence("extension-packs", FeatureBackendEvidence(true, enabled,
+            when (status) {
+                ExtensionPackStatus.ENABLED_VERIFIED -> "Bundled USB hint pack passed schema and checksum checks. No device identity verified."
+                ExtensionPackStatus.DISABLED_BY_USER -> "Bundled USB hints disabled for this session."
+                else -> "Bundled USB hint pack rejected. No matches displayed."
+            }, if (status == ExtensionPackStatus.DISABLED_BY_USER) "Enable USB hints in Devices."
+               else "Only the bundled metadata pack is supported. Hardware identity requires separate evidence."))
     }
     input.foreground?.let { evidence ->
         audit.registerBackendEvidence("crash-sentinel", FeatureBackendEvidence(true,
