@@ -647,9 +647,20 @@ import kotlinx.coroutines.withContext
  val activityIncidents=professionalIncidents.takeIf{professionalHealthReady}
  val activityEvents=if(activityHistory==null && activityIncidents==null)null else
    activityHistory.orEmpty()+activityIncidents?.incidents.orEmpty().map(::professionalIncidentEvent)
+ val recoveryInfo by professionalHealthController.recoverySnapshot.collectAsState()
  var detailIncidentId by remember { mutableStateOf<String?>(null) }
  detailIncidentId?.let{id->
    val incident=professionalIncidents.incidents.firstOrNull{it.incidentId==id}
+   var checkNotice by remember(id){mutableStateOf<String?>(null)}
+   var checkTime by remember(id){mutableStateOf(System.currentTimeMillis())}
+   LaunchedEffect(id,recoveryInfo){
+     checkTime=System.currentTimeMillis()
+     val until=recoveryInfo.nextEligibleEpochMs[id] ?: return@LaunchedEffect
+     while(checkTime<until){
+       kotlinx.coroutines.delay((until-checkTime).coerceIn(1L,1000L))
+       checkTime=System.currentTimeMillis()
+     }
+   }
    AlertDialog(onDismissRequest={detailIncidentId=null},title={Text("Incident details")},
      text={Column(Modifier.heightIn(max=360.dp).verticalScroll(rememberScrollState())){
        if(incident==null)Text("Incident evidence no longer available")
@@ -657,6 +668,28 @@ import kotlinx.coroutines.withContext
          Text(incident.category.name);Text(incident.severity.name);Text(incident.resolutionState.name)
          Text(incident.evidenceSummary);Text("Known reason: "+(incident.knownReason ?: "Unknown"))
          Text("Recovery: "+incident.recoveryStatus);Text("Next action: "+incident.recommendedNextAction)
+         val block=recheckBlock(incident,centralSnapshot,rxOwner,recoveryInfo,checkTime)
+         val previous=recoveryInfo.attempts.lastOrNull{it.incidentId==id}
+         Text("Recheck local services only. No commands are resent and no device settings change.")
+         previous?.let{Text(it.checkMessage())}
+         if(block!=null)Text(block) else if(professionalGateArmed)Text("Disarm writes before checking.")
+         checkNotice?.let{Text(it)}
+         TextButton(enabled=block==null && !professionalGateArmed && !professionalHealthBusy && !busy,
+           onClick={
+             if(!professionalHealthBusy && !busy && !armed && !bleArmed){
+               professionalHealthBusy=true
+               checkNotice="Checking services…"
+               scope.launch {
+                 try {
+                   val attempt=withContext(Dispatchers.IO){professionalHealthController.recheckIncident(incident)}
+                   checkNotice=if(attempt==null)"Incident or access changed. Review the current status." else null
+                 } catch(e:kotlinx.coroutines.CancellationException){throw e}
+                 catch(_:Exception){checkNotice="Recheck unavailable. Review the incident manually."}
+                 finally{professionalHealthBusy=false}
+               }
+             }
+           }){Text("Recheck services")}
+
        }
      }},confirmButton={TextButton(onClick={detailIncidentId=null}){Text("Close")}})
  }
@@ -798,7 +831,8 @@ import kotlinx.coroutines.withContext
             rxSample=currentRx?.takeIf{it.current(centralSnapshot,auditOwner)},
             inventory=lastInventory?.takeIf{it.current(centralSnapshot,auditOwner)},
             foreground=foregroundEvidence,
-            usbHintStatus=usbHintStatus
+            usbHintStatus=usbHintStatus,
+            lastRecheck=recoveryInfo.attempts.lastOrNull()
           )){auditOpen=false}
         }
         Text("Refresh checks available service adapters only; physical diagnostics require their existing workspaces.")
