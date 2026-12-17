@@ -4,6 +4,14 @@ import android.hardware.usb.UsbDevice
 import java.io.File
 class NativeBinaryRunner(private val context: Context, private val coordinator:StudioBox25Coordinator?=null) {
  fun available(tool:String):Boolean { require(tool in listOf("adb","fastboot")); return File(context.applicationInfo.nativeLibraryDir,"lib$tool.so").canExecute() }
+ internal fun bundledFileIntegrity(tool:String):BundledToolIntegrity {
+  require(tool in listOf("adb","fastboot"))
+  val present=available(tool)
+  val expected=runCatching { context.assets.open("bundled-tools.sha256").use(::parseBundledToolManifest) }.getOrNull()?.get(tool)
+  return checkBundledToolIntegrity(present,expected) {
+   File(context.applicationInfo.nativeLibraryDir,"lib$tool.so").inputStream()
+  }
+ }
  private fun quote(s:String)="'"+s.replace("'","'\\''")+"'"
  companion object {
   internal fun streamSensitivity(args:List<String>):PersistentLoggingEngine.Sensitivity =

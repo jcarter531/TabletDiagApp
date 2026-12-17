@@ -155,8 +155,9 @@ internal suspend fun professionalFeatureAudit(input: ProfessionalAuditInputs, no
     }
     support.toolsPresent?.let { count ->
         audit.registerBackendEvidence("dependency-manager", FeatureBackendEvidence(true, false,
-            "$count of 2 bundled executables were present at the last check.",
-            "Executable presence does not verify version, checksum or device access."))
+            "$count of 2 bundled executables were present at the last check." +
+                (support.toolsVerified?.let { " $it matched the packaged checksum manifest." } ?: ""),
+            "Tool version, dependencies and device access remain unverified."))
     }
     support.usbNodes?.let { count ->
         audit.registerBackendEvidence("topology", FeatureBackendEvidence(true, count > 0,
@@ -211,10 +212,11 @@ internal fun usbStatusObserved(received: Int): Boolean = received == 2
 
 /** Last successful local observations. A null count means no observation. */
 internal data class LocalSupportEvidence(val helpTopics: Int? = null, val toolsPresent: Int? = null,
-    val usbNodes: Int? = null, val mountedRemovable: Int? = null) {
+    val usbNodes: Int? = null, val mountedRemovable: Int? = null, val toolsVerified: Int? = null) {
     init {
         require(listOfNotNull(helpTopics, usbNodes, mountedRemovable).all { it >= 0 })
         require(toolsPresent == null || toolsPresent in 0..2)
+        require(toolsVerified == null || (toolsPresent != null && toolsVerified in 0..toolsPresent))
     }
 }
 
@@ -231,3 +233,52 @@ internal fun observedUsbCount(map: HardwareTopologySnapshot): Int =
 
 internal fun mountedRemovableCount(volumes: List<Pair<Boolean,String>>): Int =
     volumes.count { (removable, state) -> removable && state in setOf("mounted", "mounted_ro") }
+
+/** Passive file evidence only; no process launch, target discovery or authorization. */
+internal enum class BundledToolIntegrity { NOT_PRESENT, MANIFEST_UNAVAILABLE, VERIFIED, MISMATCH, UNREADABLE }
+
+internal fun parseBundledToolManifest(source: java.io.InputStream): Map<String, String>? =
+    runCatching {
+        val bytes = ByteArray(256)
+        var length = 0
+        while (length < bytes.size) {
+            val count = source.read(bytes, length, bytes.size - length)
+            if (count < 0) break
+            if (count == 0) return@runCatching null
+            length += count
+        }
+        if (length == bytes.size || bytes.take(length).any { it.toInt() !in 0..127 }) return@runCatching null
+        val lines = String(bytes, 0, length, Charsets.US_ASCII).trimEnd('\n').split('\n')
+        if (lines.size != 2) return@runCatching null
+        val entries = linkedMapOf<String, String>()
+        for (line in lines) {
+            val parts = line.split(' ')
+            if (parts.size != 2 || parts[0] !in setOf("adb", "fastboot") ||
+                !parts[1].matches(Regex("[0-9a-f]{64}")) || entries.put(parts[0], parts[1]) != null) return@runCatching null
+        }
+        entries.takeIf { it.keys == setOf("adb", "fastboot") }
+    }.getOrNull()
+
+internal fun checkBundledToolIntegrity(present: Boolean, expected: String?,
+    open: () -> java.io.InputStream): BundledToolIntegrity {
+    if (!present) return BundledToolIntegrity.NOT_PRESENT
+    if (expected == null || !expected.matches(Regex("[0-9a-f]{64}"))) return BundledToolIntegrity.MANIFEST_UNAVAILABLE
+    return try {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        var total = 0L
+        open().use { source ->
+            val buffer = ByteArray(8192)
+            while (true) {
+                val count = source.read(buffer)
+                if (count < 0) break
+                if (count == 0) return BundledToolIntegrity.UNREADABLE
+                total += count
+                if (total > 128L * 1024 * 1024) return BundledToolIntegrity.UNREADABLE
+                digest.update(buffer, 0, count)
+            }
+        }
+        if (total == 0L) BundledToolIntegrity.UNREADABLE
+        else if (digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) } == expected)
+            BundledToolIntegrity.VERIFIED else BundledToolIntegrity.MISMATCH
+    } catch (_: Exception) { BundledToolIntegrity.UNREADABLE }
+}
