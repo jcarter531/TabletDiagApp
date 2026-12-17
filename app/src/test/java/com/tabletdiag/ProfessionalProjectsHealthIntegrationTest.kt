@@ -162,4 +162,80 @@ class ProfessionalProjectsHealthIntegrationTest {
             "kotlinx.coroutines.delay(30000)", "metrics=latestResourceMetrics,samples=professionalResourceSamples"))
             assertTrue(fragment, host.contains(fragment))
     }
+
+    private fun report(ms: Long = time) = OperationsSupportEngine().generateSanitizedReport(
+        "fixture", ms, "USB connected", "Unknown", listOf("No incidents"))
+    private fun reportArchive() = File(temp.root, "sanitized-reports.json")
+    private fun writeReportObject(edit: (org.json.JSONObject) -> Unit) {
+        val record = professionalReportJson(report())
+        edit(record)
+        reportArchive().writeText(org.json.JSONArray().put(record).toString())
+    }
+
+    @Test fun sanitizedReportsRoundTripNewestFirst() {
+        val history = ProfessionalReportHistory(temp.root)
+        history.append(report())
+        history.append(report(time + 1))
+        val restored = ProfessionalReportHistory(temp.root).load()
+        assertEquals(listOf(time + 1, time), restored.map { it.generatedEpochMs })
+        assertTrue(restored.all { it.verifyChecksum() })
+    }
+
+    @Test fun reportHistoryRejectsUnknownFieldsWithoutReplacingArchive() {
+        writeReportObject { it.put("extra", "Unexpected metadata") }
+        val original = reportArchive().readBytes()
+        val history = ProfessionalReportHistory(temp.root)
+        assertTrue(runCatching { history.load() }.isFailure)
+        assertTrue(runCatching { history.append(report(time + 1)) }.isFailure)
+        assertArrayEquals(original, reportArchive().readBytes())
+    }
+
+    @Test fun reportHistoryRejectsCoercedTimestamp() {
+        writeReportObject { it.put("generatedEpochMs", time.toString()) }
+        assertTrue(runCatching { ProfessionalReportHistory(temp.root).load() }.isFailure)
+    }
+
+    @Test fun reportHistoryRejectsCoercedRedactionFlag() {
+        writeReportObject { it.put("redactionApplied", "true") }
+        assertTrue(runCatching { ProfessionalReportHistory(temp.root).load() }.isFailure)
+    }
+
+    @Test fun reportHistoryRejectsMalformedUtf8() {
+        reportArchive().writeBytes(byteArrayOf(91, 93, 0xC3.toByte()))
+        assertTrue(runCatching { ProfessionalReportHistory(temp.root).load() }.isFailure)
+    }
+
+    @Test fun reportHistoryRejectsTrailingContent() {
+        reportArchive().writeText("[] {}")
+        assertTrue(runCatching { ProfessionalReportHistory(temp.root).load() }.isFailure)
+    }
+
+    @Test fun reportHistoryRejectsOversizedArchive() {
+        java.io.RandomAccessFile(reportArchive(), "rw").use { it.setLength(4L * 1024 * 1024 + 1) }
+        assertTrue(runCatching { ProfessionalReportHistory(temp.root).load() }.isFailure)
+    }
+
+    @Test fun reportEntryShowsExactExportSizeNotSuccess() {
+        val safe = report()
+        val entry = professionalReportEntry(safe)
+        assertEquals(professionalReportJson(safe).toString(2).toByteArray(Charsets.UTF_8).size.toLong(), entry.byteCount)
+        assertEquals(ProfessionalReportResult.UNKNOWN, entry.result)
+    }
+
+    @Test fun reportEntryRejectsUnsafeMetadataEvenWithMatchingChecksum() {
+        val unsafe = SanitizedDiagnosticReport.create("report-$time", STUDIOBOX_PRODUCT_NAME, time,
+            "Private payload", "Unknown", emptyList())
+        assertTrue(unsafe.verifyChecksum())
+        val entry = professionalReportEntry(unsafe)
+        assertNull(entry.byteCount)
+        assertEquals(ProfessionalReportResult.ERROR, entry.result)
+    }
+
+    @Test fun reportHistoryRejectsDuplicateRecordWithoutChangingBytes() {
+        val history = ProfessionalReportHistory(temp.root)
+        history.append(report())
+        val before = reportArchive().readBytes()
+        assertTrue(runCatching { history.append(report()) }.isFailure)
+        assertArrayEquals(before, reportArchive().readBytes())
+    }
 }
