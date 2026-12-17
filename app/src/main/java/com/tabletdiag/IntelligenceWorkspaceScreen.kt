@@ -287,7 +287,15 @@ fun IntelligenceWorkspaceScreen(
             Text("Unverified candidate · " + it.definition.syntax, style = MaterialTheme.typography.bodySmall)
             Text(it.definition.easyEnglish, style = MaterialTheme.typography.bodySmall)
         }
+        Text("Device response", style = MaterialTheme.typography.titleMedium)
         Text(notice)
+        Text(when {
+            busy -> "Waiting for the current operation to finish."
+            binding == null -> "Connect a device to receive a live response."
+            response != null -> "A decoded response is available below. A response alone does not prove that a command is safe or supported."
+            verificationNotice != null -> "The documented response passed verification. Available controls depend on current-session evidence."
+            else -> "No decoded response is available for the current operation. This does not establish whether the device supports the command."
+        }, style = MaterialTheme.typography.bodySmall)
         controlSummary(binding, snapshot?.record, ids)
         DynamicDeviceControlInterface.Render(coordinator, snapshot, ids, response, busy,
             onRequest = { selection ->
