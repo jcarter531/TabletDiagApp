@@ -449,3 +449,46 @@ jobs:
       - name: Remove temporary signing key
         if: always()
         run: rm -f "$RUNNER_TEMP/studiobox.jks"
+
+  dashboard-preview:
+    if: github.ref_name == '3.0-ui-redesign'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: StudioBox-Android-3.0-Dev
+          path: preview-apk
+      - name: Boot Android emulator and capture actual APK dashboard
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p preview-evidence
+          sdkmanager "platform-tools" "emulator" "system-images;android-34;google_apis;x86_64"
+          echo no | avdmanager create avd -n studiobox-preview -k "system-images;android-34;google_apis;x86_64" --force
+          sudo chmod a+rw /dev/kvm
+          emulator -avd studiobox-preview -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot >preview-evidence/emulator.log 2>&1 &
+          timeout 180 adb wait-for-device
+          timeout 300 bash -c 'until [[ "$(adb shell getprop sys.boot_completed | tr -d "\r")" == 1 ]]; do sleep 5; done'
+          adb shell wm size 1920x1200
+          adb shell wm density 240
+          adb shell input keyevent 82
+          adb shell getprop ro.product.cpu.abilist >preview-evidence/device-abis.txt
+          adb install -g preview-apk/StudioBox-Android-3.0-Dev.apk
+          adb shell am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p com.tabletdiag
+          sleep 12
+          adb shell dumpsys activity activities >preview-evidence/activities.txt
+          grep -E 'mResumedActivity|topResumedActivity' preview-evidence/activities.txt | grep -q com.tabletdiag
+          adb exec-out screencap -p >preview-evidence/dashboard.png
+          test -s preview-evidence/dashboard.png
+          adb shell uiautomator dump /sdcard/studiobox-window.xml
+          adb pull /sdcard/studiobox-window.xml preview-evidence/window.xml
+          adb logcat -d -t 1500 >preview-evidence/logcat.txt
+      - name: Upload actual APK screenshot evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: StudioBox-Actual-Dashboard-Preview
+          path: preview-evidence/
+          if-no-files-found: warn
