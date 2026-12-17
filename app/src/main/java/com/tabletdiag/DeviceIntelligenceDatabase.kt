@@ -374,6 +374,32 @@ class DeviceIntelligenceDatabase(private val root: File) {
     /** Quarantine excludes invalid entries from the usable store. A malformed
      * or future-schema container is left untouched and blocks further writes.
      */
+    /** A bounded, read-only check. Never load into the live cache or migrate the file. */
+    internal suspend fun inspectOfflineArchive(): OfflineArchiveCheck = offlineMutex.withLock {
+        try {
+            val file = File(root, "Offline_Intelligence_v3.json")
+            require(!Files.isSymbolicLink(root.toPath()) && !Files.isSymbolicLink(file.toPath()))
+            if (Files.notExists(file.toPath(), LinkOption.NOFOLLOW_LINKS))
+                return@withLock OfflineArchiveCheck.ABSENT
+            require(Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS))
+            val document = JSONObject(readOfflineBounded(file).toString(Charsets.UTF_8))
+            require(document.getInt("schemaVersion") == 3)
+            if (document.has("quarantinedCount")) require(document.getInt("quarantinedCount") == 0)
+            val records = document.getJSONArray("records")
+            require(records.length() <= offlineCountLimit)
+            val seen = HashSet<String>()
+            for (i in 0 until records.length()) {
+                val entry = records.getJSONObject(i)
+                require(entry.getInt("schemaVersion") == 3)
+                val record = decodeFingerprint(entry)
+                require(validFingerprint(record) && seen.add(record.fingerprintId))
+            }
+            if (seen.isEmpty()) OfflineArchiveCheck.EMPTY else OfflineArchiveCheck.VERIFIED
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (_: Exception) { OfflineArchiveCheck.UNVERIFIED }
+    }
+
     private fun ensureOfflineLoaded():List<IntelligenceIntegrityStatus> {
         if(loadedOffline) return emptyList()
         loadedOffline=true
@@ -540,3 +566,5 @@ class DeviceIntelligenceDatabase(private val root: File) {
         true
     }
 }
+
+internal enum class OfflineArchiveCheck { ABSENT, EMPTY, VERIFIED, UNVERIFIED }

@@ -47,6 +47,7 @@ class StudioBox26Coordinator internal constructor(
     val commandLearning = AdaptiveCommandLearningEngine()
     val responseDecoder = AutomaticResponseDecoder()
     private val database = DeviceIntelligenceDatabase(storageRoot)
+    internal suspend fun inspectOfflineArchive() = database.inspectOfflineArchive()
     private data class Attachment(val binding: GuardedTransportSession,
         val cancelled: AtomicBoolean = AtomicBoolean(false))
     private var attachment: Attachment? = null
