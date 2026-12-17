@@ -99,4 +99,42 @@ class NativeAndRootLoggingIntegrationTest {
   assertFalse(log(device).contains("Root available"))
   assertNotEquals(root.directory,journal("tablet-host-root").directory)
  }
+
+ private class TestProcess(private val code:Int,blocked:Boolean=false):Process() {
+  private val done=java.util.concurrent.CountDownLatch(if(blocked)1 else 0)
+  @Volatile var killed=false
+  override fun getOutputStream()=java.io.ByteArrayOutputStream()
+  override fun getInputStream()=ByteArrayInputStream(byteArrayOf())
+  override fun getErrorStream()=ByteArrayInputStream(byteArrayOf())
+  override fun waitFor():Int { done.await();return code }
+  override fun exitValue():Int { if(isAlive())throw IllegalThreadStateException();return code }
+  override fun isAlive()=done.count>0
+  override fun destroy(){killed=true;done.countDown()}
+  override fun destroyForcibly():Process { destroy();return this }
+ }
+ @Test fun nativeBoundedProcessPreservesExitCode() {
+  val p=TestProcess(17)
+  assertEquals(17,NativeBinaryRunner.awaitNativeProcess(p,1000){})
+  assertFalse(p.killed)
+ }
+ @Test fun nativeBoundedProcessKillsStalledOutput() {
+  val p=TestProcess(0,true)
+  val latch=java.util.concurrent.CountDownLatch(1)
+  try { NativeBinaryRunner.awaitNativeProcess(p,100){latch.await()};fail("Expected timeout") }
+  catch(e:IOException){assertTrue(e.message.orEmpty().contains("timed out"))}
+  assertTrue(p.killed)
+ }
+ @Test fun nativeBoundedProcessKillsStalledExit() {
+  val p=TestProcess(0,true)
+  try { NativeBinaryRunner.awaitNativeProcess(p,100){};fail("Expected timeout") }
+  catch(e:IOException){assertTrue(e.message.orEmpty().contains("timed out"))}
+  assertTrue(p.killed)
+ }
+ @Test fun nativeBoundedProcessPropagatesCaptureErrorAndKillsProcess() {
+  val p=TestProcess(0,true)
+  val failure=IOException("fixture capture failure")
+  try { NativeBinaryRunner.awaitNativeProcess(p,1000){throw failure};fail("Expected capture error") }
+  catch(e:IOException){assertSame(failure,e)}
+  assertTrue(p.killed)
+ }
 }

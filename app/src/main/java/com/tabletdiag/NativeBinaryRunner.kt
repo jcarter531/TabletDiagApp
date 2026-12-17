@@ -31,6 +31,26 @@ class NativeBinaryRunner(private val context: Context, private val coordinator:S
    }
    tapped.bufferedReader().useLines { it.forEach(output) }
   }
+  /** Bound both output capture and process exit. */
+  internal fun awaitNativeProcess(process:Process, timeoutMillis:Long, readOutput:()->Unit):Int {
+   require(timeoutMillis > 0)
+   val task=java.util.concurrent.FutureTask<Int> { readOutput();process.waitFor() }
+   val worker=Thread(task,"studiobox-native-output").apply { isDaemon=true }
+   try {
+    worker.start()
+    return task.get(timeoutMillis,java.util.concurrent.TimeUnit.MILLISECONDS)
+   } catch(e:java.util.concurrent.TimeoutException) {
+    throw java.io.IOException("Native process timed out; operation not verified",e)
+   } catch(e:java.util.concurrent.ExecutionException) {
+    throw (e.cause ?: e)
+   } catch(e:InterruptedException) {
+    Thread.currentThread().interrupt()
+    throw java.io.IOException("Native process interrupted",e)
+   } finally {
+    if(!task.isDone) task.cancel(true)
+    if(process.isAlive) process.destroyForcibly()
+   }
+  }
   internal fun recordExit(journal:PersistentLoggingEngine,code:Int):Int {
    journal.operation("Native process exit=$code")
    if(code!=0) journal.error("Native process nonzero exit=$code")
@@ -53,8 +73,8 @@ class NativeBinaryRunner(private val context: Context, private val coordinator:S
    val p=builder.start()
    try {
     journal.operation("Native process started; stdout/stderr merged")
-    capture(p.inputStream,journal,streamSensitivity(args),output)
-    return recordExit(journal,p.waitFor())
+    val code=awaitNativeProcess(p,30_000L){capture(p.inputStream,journal,streamSensitivity(args),output)}
+    return recordExit(journal,code)
    } finally { if(p.isAlive) p.destroy() }
   } catch(e:Exception) { journal.error("Native execution failed: "+e.javaClass.simpleName); throw e }
  }
