@@ -724,6 +724,9 @@ import kotlinx.coroutines.withContext
   "Health Center" -> {
     StudioBoxProfessionalTheme {
       Column(Modifier.weight(1f).fillMaxWidth(),verticalArrangement=Arrangement.spacedBy(8.dp)){
+        val foregroundEvidence by ForegroundMonitor.evidence.collectAsState()
+        Text(foregroundEvidence?.message ?: "Checking the previous foreground session…",
+          style=MaterialTheme.typography.bodySmall)
         TextButton(onClick={auditOpen=true}){Text("Feature audit")}
         if(auditOpen){
           val auditOwner by coordinator.transportObservation.collectAsState()
@@ -750,7 +753,8 @@ import kotlinx.coroutines.withContext
             workspaceReads=workspaceReads.keys.toSet(),support=supportEvidence,
             guidanceSnapshotVerified=verifiedGuidance!=null,
             rxSample=currentRx?.takeIf{it.current(centralSnapshot,auditOwner)},
-            inventory=lastInventory?.takeIf{it.current(centralSnapshot,auditOwner)}
+            inventory=lastInventory?.takeIf{it.current(centralSnapshot,auditOwner)},
+            foreground=foregroundEvidence
           )){auditOpen=false}
         }
         Text("Refresh checks available service adapters only; physical diagnostics require their existing workspaces.")

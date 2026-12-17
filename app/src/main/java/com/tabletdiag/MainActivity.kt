@@ -162,6 +162,17 @@ class MainActivity:ComponentActivity() {
 
  private fun immersive(){ WindowCompat.getInsetsController(window,window.decorView).apply { systemBarsBehavior=WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE; hide(WindowInsetsCompat.Type.systemBars()) } }
  override fun onWindowFocusChanged(hasFocus:Boolean){super.onWindowFocusChanged(hasFocus);if(hasFocus) immersive()}
+ private val foregroundOwner = Any()
+ override fun onStart() {
+     super.onStart()
+     val marker = try { java.io.File(noBackupFilesDir,"foreground-session.bin") }
+         catch (_: Exception) { null }
+     ForegroundMonitor.start(foregroundOwner,marker)
+ }
+ override fun onStop() {
+     ForegroundMonitor.stop(foregroundOwner)
+     super.onStop()
+ }
  override fun onResume() {
      super.onResume()
      refreshBluetooth()
