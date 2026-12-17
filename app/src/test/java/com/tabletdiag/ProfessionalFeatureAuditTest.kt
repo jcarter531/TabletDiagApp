@@ -701,4 +701,80 @@ class ProfessionalFeatureAuditTest {
         for(reason in ExtensionPackStatus.values().filter{it.name.startsWith("REJECTED")})
             assertEquals(degraded,status(empty.copy(usbHintStatus=reason),"extension-packs"))
     }
+
+    private val fault = HardwareIncident("case","key",IncidentCategory.USB_DETECTION_OR_PERMISSION_FAILURE,
+        MonitoredComponentId.USB_DETECTION,"s",1L,1L,1,IncidentSeverity.WARNING,"USB",null,
+        emptyList(),"Open",IncidentResolutionState.OPEN,"Inspect",listOf(1L))
+    private fun blocked(item:HardwareIncident=fault, history:RecoverySnapshot=RecoverySnapshot()) =
+        recheckBlock(item,connected,owner,history,100L)
+    private val deferred = RecoveryAttemptRecord("private-id",RecoveryActionType.REFRESH_DETECTION_AND_PERMISSIONS,
+        RecoveryOutcome.DEFERRED_COOLDOWN,1,1L,2L,100L,false,"private details")
+    @Test fun recheckAcceptsCurrentOpenIncident() { assertNull(blocked()) }
+    @Test fun recheckRejectsForeignSession() { assertNotNull(blocked(fault.copy(sessionId="old"))) }
+    @Test fun recheckLeavesResolvedClosed() { assertNotNull(blocked(fault.copy(resolutionState=IncidentResolutionState.RESOLVED))) }
+    @Test fun recheckHonorsManualEscalation() {
+        assertNotNull(blocked(fault.copy(resolutionState=IncidentResolutionState.ESCALATED_MANUAL)))
+        assertNotNull(blocked(history=RecoverySnapshot(manualEscalationIncidentIds=setOf("case"))))
+    }
+    @Test fun recheckEnforcesCooldownBoundary() {
+        assertNotNull(blocked(history=RecoverySnapshot(nextEligibleEpochMs=mapOf("case" to 101L))))
+        assertNull(blocked(history=RecoverySnapshot(nextEligibleEpochMs=mapOf("case" to 100L))))
+    }
+    @Test fun recheckBlocksArmedOwner() { assertFalse(recheckSafe(connected,owner.copy(gateArmed=true))) }
+    @Test fun recheckBlocksActiveOwnerWrite() { assertFalse(recheckSafe(connected,owner.copy(activeWriteId="tx"))) }
+    @Test fun recheckBlocksUncertainOwnerWrite() { assertFalse(recheckSafe(connected,owner.copy(uncertainWriteId="tx"))) }
+    @Test fun recheckBlocksArmedController() {
+        assertFalse(recheckSafe(connected.copy(authorizationState=CentralAuthorizationState.ARMED),owner))
+    }
+    @Test fun recheckBlocksActiveControllerOperation() {
+        assertFalse(recheckSafe(connected.copy(isOperationInFlight=true),owner))
+    }
+    @Test fun recheckBlocksUncertainControllerDelivery() {
+        assertFalse(recheckSafe(connected.copy(uncertainInFlightOperationId="tx"),owner))
+    }
+    @Test fun recheckSummaryExcludesPrivateFields() {
+        assertFalse(deferred.checkMessage().contains("private"))
+        assertTrue(deferred.checkMessage().contains("unverified"))
+    }
+    @Test fun recheckAuditIgnoresBlockedAttempts() {
+        assertEquals(missing,status(empty.copy(lastRecheck=deferred.copy(attemptNumber=0)),"safe-recovery"))
+        assertEquals(missing,status(empty.copy(lastRecheck=deferred.copy(outcome=RecoveryOutcome.BLOCKED_UNSAFE_OR_DESTRUCTIVE)),"safe-recovery"))
+    }
+    @Test fun recheckAuditIsPartialOnly() {
+        val input=empty.copy(lastRecheck=deferred)
+        assertEquals(degraded,status(input,"safe-recovery"))
+        assertEquals(missing,status(input,"rollback"))
+    }
+    @Test fun recheckDoesNotReopenManualOrResolvedIncidents() = runBlocking {
+        val engine=IncidentDetectionEngine()
+        try {
+            engine.reportIncident(fault.category,fault.componentId,fault.severity,"USB")
+            val id=engine.snapshot.value.incidents.single().incidentId
+            engine.escalateManual(id,"Manual review")
+            engine.finishUnverifiedCheck(id)
+            assertEquals(IncidentResolutionState.ESCALATED_MANUAL,engine.snapshot.value.incidents.single().resolutionState)
+            engine.resolveIncident(id,"Fresh evidence")
+            engine.finishUnverifiedCheck(id)
+            assertEquals(IncidentResolutionState.RESOLVED,engine.snapshot.value.incidents.single().resolutionState)
+        } finally { engine.shutdown() }
+    }
+    @Test fun unverifiedRefreshReturnsToOpenWithoutRetrying() = runBlocking {
+        val engine=IncidentDetectionEngine()
+        val action=RecoveryActionType.REFRESH_DETECTION_AND_PERMISSIONS
+        var checks=0
+        val adapter=object:SafeRecoveryAdapter {
+            override suspend fun performInternalMaintenance(action:RecoveryActionType):Boolean { checks++; return true }
+            override suspend fun verifyFreshHealth()=false
+        }
+        val supervisor=RecoverySupervisor(engine,{null},mapOf(action to adapter),clock={100L})
+        try {
+            engine.reportIncident(fault.category,fault.componentId,fault.severity,"USB")
+            val id=engine.snapshot.value.incidents.single().incidentId
+            assertEquals(RecoveryOutcome.DEFERRED_COOLDOWN,supervisor.recover(id,action).outcome)
+            engine.finishUnverifiedCheck(id)
+            assertEquals(IncidentResolutionState.OPEN,engine.snapshot.value.incidents.single().resolutionState)
+            assertEquals(RecoveryOutcome.DEFERRED_COOLDOWN,supervisor.recover(id,action).outcome)
+            assertEquals(1,checks)
+        } finally { supervisor.shutdown(); engine.shutdown() }
+    }
 }
