@@ -401,6 +401,44 @@ import kotlinx.coroutines.withContext
      finally{guidanceSaving=false}
    }
  }
+ val guidanceHost=remember(professionalBuildLabel){
+   professionalBuildLabel?.takeIf{v->v.isNotBlank() && v.none{it.isISOControl()}}?.let{GuidanceSnapshot(it)}
+ }
+ var checkpoint by remember(guidanceHost){ mutableStateOf<ConfigurationSnapshotRecord?>(null) }
+ var showCheckpoint by remember { mutableStateOf(false) }
+ val verifiedGuidance=remember(guidanceHost,checkpoint){checkpoint?.let{guidanceHost?.read(it)}}
+ if(showCheckpoint && guidanceHost!=null){
+   val record=checkpoint
+   val current=guidedMode
+   val changed=remember(record,current,guidanceHost){
+     if(record!=null && current!=null)guidanceHost.changed(record,current) else null
+   }
+   fun label(value:Boolean?)=when(value){true->"On";false->"Off";null->"Unavailable"}
+   AlertDialog(onDismissRequest={showCheckpoint=false},title={Text("Guidance snapshot")},
+     text={Column(Modifier.verticalScroll(rememberScrollState())){
+       Text("Saves one guidance setting in memory for this app session. Device settings and permissions stay unchanged.")
+       Text("Current guidance · "+label(current))
+       if(record!=null){
+         Text("Saved guidance · "+label(verifiedGuidance))
+         Text(java.text.DateFormat.getDateTimeInstance().format(java.util.Date(record.capturedEpochMs)))
+         Text(when(changed){true->"Checksum verified. Restoring changes guidance only."
+           false->"Checksum verified. No difference."
+           null->"Cannot verify or compare this snapshot."})
+       }
+       TextButton(enabled=current!=null && !guidanceSaving,onClick={
+         if(!guidanceSaving)guidedMode?.let{checkpoint=guidanceHost.capture(it,System.currentTimeMillis())}
+       }){Text(if(record==null)"Save snapshot" else "Replace snapshot with current setting")}
+     }},
+     confirmButton={if(record!=null && changed==true){
+       Button(enabled=!guidanceSaving,onClick={
+         if(checkpoint===record)guidanceHost.restoreValue(record,guidedMode,guidanceSaving)?.let{value->
+           showCheckpoint=false
+           changeGuidance(value)
+         }
+       }){Text("Restore guidance · "+label(verifiedGuidance))}
+     }},
+     dismissButton={TextButton(onClick={showCheckpoint=false}){Text("Close")}})
+ }
  var savedProfileObservation by remember { mutableStateOf<Pair<java.util.UUID,String>?>(null) }
  LaunchedEffect(active?.generation){
    savedProfileObservation=null
@@ -682,7 +720,8 @@ import kotlinx.coroutines.withContext
             learningCount=learningEvidence?.let{currentLearningCount(it.first,it.second,it.third,centralSnapshot,auditOwner)},
             offlineCheck=archiveCheck,
             registeredEngines=professionalHealthController.registeredEngineCount,
-            workspaceReads=workspaceReads.keys.toSet(),support=supportEvidence
+            workspaceReads=workspaceReads.keys.toSet(),support=supportEvidence,
+            guidanceSnapshotVerified=verifiedGuidance!=null
           )){auditOpen=false}
         }
         Text("Refresh checks available service adapters only; physical diagnostics require their existing workspaces.")
@@ -731,7 +770,11 @@ import kotlinx.coroutines.withContext
          modifier=Modifier.weight(1f).fillMaxWidth(),
          onOpenProfiles={navigate("Session History")},onOpenIntelligence={navigate("Intelligence")})
      }
-     TextButton(onClick={navigate("USB Control")}){Text("Open guarded USB control")}
+     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())){
+       TextButton(onClick={navigate("USB Control")}){Text("Open guarded USB control")}
+       TextButton(enabled=guidanceHost!=null && guidedMode!=null && !guidanceSaving,
+         onClick={showCheckpoint=true}){Text("Guidance snapshot")}
+     }
    }
    "USB Control" -> {Text("Guarded USB control");Text(if(armed) "USB writes armed" else "Physical writes locked")
  OutlinedTextField(controlSpec,{controlSpec=it},label={Text("USB control: type request value index (hex)")})
