@@ -93,6 +93,28 @@ class SerialConsoleManager(private val context: Context, private val hardware: U
     private var generation = 0L
     private var logger: PersistentLoggingEngine? = null
     private var ownerScope: StudioBox25Coordinator.Scope? = null
+    private var writeObserver: ((String, Boolean?) -> Unit)? = null
+    private var observedWrite: String? = null
+
+    /** null signals start. true means transport completion only, never a device response. */
+    @Synchronized internal fun observeWrites(observer: (String, Boolean?) -> Unit) {
+        check(port == null && gatt == null && ownerScope != null && writeObserver == null)
+        writeObserver = observer
+    }
+
+    private fun writing() {
+        if (observedWrite != null) return // One identity across all BLE chunks.
+        val observer = writeObserver ?: return
+        val id = java.util.UUID.randomUUID().toString()
+        observedWrite = id
+        observer(id, null)
+    }
+
+    private fun endWrite(completed: Boolean) {
+        val id = observedWrite ?: return
+        observedWrite = null
+        writeObserver?.invoke(id, completed)
+    }
     private var ownerInvalidated: (() -> Unit)? = null
     /** Bind before connecting; callback is dispatched outside the manager lock. */
     @Synchronized fun bindSession(scope: StudioBox25Coordinator.Scope, onInvalidated: () -> Unit) {
@@ -261,6 +283,7 @@ class SerialConsoleManager(private val context: Context, private val hardware: U
                     check(generation == token && port === p && serialDevice === d)
                     check(transportPermitted())
                     require(timeoutMs in 1..1000)
+                    writing()
                     p.write(data, timeoutMs.toInt())
                     // No synchronous RX: the guarded listener delivers real bytes.
                     ByteArray(0)
@@ -415,9 +438,11 @@ class SerialConsoleManager(private val context: Context, private val hardware: U
                     framing, bytes, token, deadline, { port === p && p.isOpen && transportPermitted() },
                     checkNotNull(byteExchangeAdapter))
                 check(immediateRx.isEmpty()) { "USB RX must use the guarded listener" }
+                endWrite(true)
                 exchange?.let { it.txBytes = bytes.size; it.txSucceeded = true; it.uncertain = false }
                 record(PersistentLoggingEngine.Direction.TX, bytes)
             } catch (e: Exception) {
+                endWrite(false)
                 event("USB write failed; delivery uncertain", true)
                 throw e
             }
@@ -438,9 +463,9 @@ class SerialConsoleManager(private val context: Context, private val hardware: U
                     chunk = data.copyOf()
                     c.value = data
                     c.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-                    try { requireBlePermission(); g.writeCharacteristic(c) } catch (_: SecurityException) { false }
+                    try { requireBlePermission(); writing(); g.writeCharacteristic(c) } catch (_: SecurityException) { false }
                 }
-            }, { success -> exchange?.let { it.txSucceeded = success; it.uncertain = !success; if (!success && it.end == null) it.end = ResponseEnd.FAILED }; event(if (success) "BLE write completed" else "BLE write stopped; delivery uncertain", !success) })
+            }, { success -> endWrite(success); exchange?.let { it.txSucceeded = success; it.uncertain = !success; if (!success && it.end == null) it.end = ResponseEnd.FAILED }; event(if (success) "BLE write completed" else "BLE write stopped; delivery uncertain", !success) })
         if (engine.currentState() == SerialBleConnectionEngine.State.Disconnected) close()
     }
     @Synchronized override fun close() { closeTransport(true) }
@@ -453,6 +478,7 @@ class SerialConsoleManager(private val context: Context, private val hardware: U
         active = null
         chunk?.fill(0)
         chunk = null
+        endWrite(false)
         guardedCore.disconnect(generation)
         bleAuthorization.reset()
         generation++
@@ -474,6 +500,7 @@ class SerialConsoleManager(private val context: Context, private val hardware: U
         logger = null
         if(invalidateOwner) {
             val callback = ownerInvalidated
+            writeObserver = null
             ownerScope = null
             ownerInvalidated = null
             if(callback != null) android.os.Handler(android.os.Looper.getMainLooper()).post { callback() }
