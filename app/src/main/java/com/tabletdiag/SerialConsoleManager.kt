@@ -20,6 +20,10 @@ internal fun resolveSerialPortIndex(portCount:Int,requested:Int?):Int {
     return index
 }
 
+internal fun canStartTransportConnection(launching:Boolean,state:SerialBleConnectionEngine.State):Boolean =
+    !launching && state !in setOf(SerialBleConnectionEngine.State.DeviceDetected,
+        SerialBleConnectionEngine.State.PermissionGranted,SerialBleConnectionEngine.State.Connecting)
+
 class SerialConsoleManager(private val context: Context, private val hardware: UsbHardwareManager, private val receive: (ByteArray)->Unit, private val status: (String)->Unit): AutoCloseable {
     private val passiveDiscovery = AutomaticHardwareDiscoveryEngine()
     private val responseDecoder = AutomaticResponseDecoder()

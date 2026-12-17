@@ -146,4 +146,16 @@ class NativeAndRootLoggingIntegrationTest {
   assertTrue(runCatching{resolveSerialPortIndex(2,-1)}.isFailure)
   assertTrue(runCatching{resolveSerialPortIndex(2,2)}.isFailure)
  }
+
+ @Test fun transportConnectionRejectsDuplicateLaunch(){
+  for(state in SerialBleConnectionEngine.State.values()) assertFalse(canStartTransportConnection(true,state))
+ }
+ @Test fun transportConnectionRejectsPendingHandshake(){
+  for(state in listOf(SerialBleConnectionEngine.State.DeviceDetected,SerialBleConnectionEngine.State.PermissionGranted,SerialBleConnectionEngine.State.Connecting))
+   assertFalse(canStartTransportConnection(false,state))
+ }
+ @Test fun transportConnectionAllowsExplicitReconnectAfterHandshake(){
+  for(state in listOf(SerialBleConnectionEngine.State.Disconnected,SerialBleConnectionEngine.State.TransportReady,SerialBleConnectionEngine.State.UserAuthorized))
+   assertTrue(canStartTransportConnection(false,state))
+ }
 }
