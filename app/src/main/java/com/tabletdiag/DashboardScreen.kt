@@ -21,6 +21,8 @@ import kotlinx.coroutines.withContext
  val centralSnapshot by sessionController.state.collectAsState()
  var auditReportSaved by remember { mutableStateOf(false) }
  var auditSerialOpened by remember { mutableStateOf(false) }
+ val workspaceReads=remember { mutableStateMapOf<WorkspaceReadEvidence,Boolean>() }
+ fun recordWorkspaceRead(read:WorkspaceReadEvidence){ workspaceReads[read]=true }
  var auditOpen by remember { mutableStateOf(false) }
  var learningEvidence by remember { mutableStateOf<Triple<String,String,Int?>?>(null) }
  val auditVisits=remember { mutableStateMapOf<ProfessionalDestination,Boolean>() }
@@ -151,12 +153,14 @@ import kotlinx.coroutines.withContext
  val fileDestination=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()){fileWriteUri=it}; val fileTree=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()){uri->
    if(uri!=null && uri.scheme=="content" && android.provider.DocumentsContract.isTreeUri(uri)) scope.launch {
      fileLocation="Selected document folder"
-     fileEntries=withContext(Dispatchers.IO){runCatching{
+     val listing=withContext(Dispatchers.IO){runCatching{
        val children=android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(uri,android.provider.DocumentsContract.getTreeDocumentId(uri))
        val rows=mutableListOf<String>()
        context.contentResolver.query(children,arrayOf(android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME,android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE,android.provider.DocumentsContract.Document.COLUMN_SIZE),null,null,null)?.use{c->while(c.moveToNext() && rows.size<5000){rows.add(SecurityPolicy.displayName(c.getString(0) ?: "")+" • "+(c.getString(1) ?: "").take(128)+" • "+(if(c.isNull(2)) "Unknown size" else c.getLong(2).coerceAtLeast(0).toString()+" bytes"))}} ?: error("Provider unavailable")
        rows.toList()
-     }.getOrElse{listOf("Cannot read folder: "+it.message)}}
+     }}
+     if(listing.isSuccess)recordWorkspaceRead(WorkspaceReadEvidence.FOLDER)
+     fileEntries=listing.getOrElse{listOf("Cannot read folder: "+it.message)}
    }
  }
  val runner=remember(context,coordinator){NativeBinaryRunner(context,coordinator)}
@@ -668,7 +672,8 @@ import kotlinx.coroutines.withContext
             deliveryUncertain=centralSnapshot.uncertainInFlightOperationId!=null || auditOwner.uncertainWriteId!=null,
             learningCount=learningEvidence?.let{currentLearningCount(it.first,it.second,it.third,centralSnapshot,auditOwner)},
             offlineCheck=archiveCheck,
-            registeredEngines=professionalHealthController.registeredEngineCount
+            registeredEngines=professionalHealthController.registeredEngineCount,
+            workspaceReads=workspaceReads.keys.toSet()
           )){auditOpen=false}
         }
         Text("Refresh checks available service adapters only; physical diagnostics require their existing workspaces.")
@@ -690,7 +695,7 @@ import kotlinx.coroutines.withContext
   "Discovery" -> { LiveSerialWorkspace("Discovery",serial,hw,device,serialTarget,bleTarget,armed,bleArmed,liveState,coordinator); CommandDiscoveryWorkspace(hw,device,revision,log,coordinator,shared) }
   "Command Center" -> { LiveSerialWorkspace("Command Center",serial,hw,device,serialTarget,bleTarget,armed,bleArmed,liveState,coordinator); UniversalCommandCenterWorkspace(hw,device,revision,armed,coordinator,shared) }
   "W960T" -> { LiveSerialWorkspace("W960T",serial,hw,device,serialTarget,bleTarget,armed,bleArmed,liveState,coordinator); W960ControlCenterWorkspace(hw,device,revision,armed,coordinator,shared) }
-  "Memory Explorer" -> { key(cleanupEpoch){FlashMemoryExplorerWorkspace(hw,device,revision,coordinator)} }
+  "Memory Explorer" -> { key(cleanupEpoch){FlashMemoryExplorerWorkspace(hw,device,revision,coordinator,::recordWorkspaceRead)} }
   "Session History" -> { SessionHistoryWorkspace(coordinator) }
   "Workspace" -> {
     Text("Private app storage • document pickers for imports and exports · "+context.filesDir.usableSpace+" bytes available")
@@ -723,7 +728,7 @@ import kotlinx.coroutines.withContext
  OutlinedTextField(controlSpec,{controlSpec=it},label={Text("USB control: type request value index (hex)")})
  OutlinedTextField(controlData,{controlData=it},label={Text("Outbound payload (hex bytes)")})
  Button(enabled=armed && device!=null,onClick={controlConfirm=true}){Text("Confirm USB control transfer")};Text("StudioBox 3.0 — Professional Edition")}
-  "USB" -> { Button(onClick={refresh++}){Text("Refresh USB")}; devices.forEach { d -> OutlinedButton(onClick={selected=d.deviceName}){Text(deviceKind(d)+" • "+"%04X:%04X".format(d.vendorId,d.productId))} }; device?.let { d -> Text(deviceKind(d), color=MaterialTheme.colorScheme.primary); var expanded by remember(d.deviceName){mutableStateOf(false)}; Text("VID %04X  PID %04X".format(d.vendorId,d.productId)); Text(listOfNotNull(d.manufacturerName,d.productName).joinToString(" ")); if(d.vendorId==0x10c4 && d.productId==0xea60){Text("Silicon Labs CP210x USB-to-UART bridge");Text("Downstream target: unknown until independently identified")}; Button(onClick={navigate("Intelligence")}){Text("Identify hardware / Learn commands")}; TextButton(onClick={expanded=!expanded}){Text(if(expanded) "Hide USB details" else "Show USB details")}; if(expanded) { var details by remember(d.deviceName){mutableStateOf(hw.inspect(d))}; LaunchedEffect(d.deviceName,revision){details=withContext(Dispatchers.IO){hw.inspectWithStatus(d)}};Text(details) }; Button(onClick={hw.request(d)}){Text("Grant USB access")}; if(hw.supportsSerial(d)){ OutlinedTextField(baud,{baud=it},label={Text("Baud rate")}); Row { TextButton(onClick={bits=if(bits==8)7 else 8}){Text("Data: "+bits)}; TextButton(onClick={parity=SerialBleConnectionEngine.Parity.values()[(parity.ordinal+1)%3]}){Text("Parity: "+parity.name)}; TextButton(onClick={stops=if(stops==1)2 else 1}){Text("Stop: "+stops)} }; Button(onClick={val framing=runCatching{SerialBleConnectionEngine.Framing(baud.toInt(),bits,parity,stops).validate()}.getOrElse{setStatus("Unsupported serial framing");null};if(framing!=null){bleTarget=null;bleArmed=false;serialTarget=null;scope.launch{try{withContext(Dispatchers.IO){serial.close();coordinator.attachUsbSerial(d,hw.identify(d),hw,framing,::receiveOwned,setStatus)};shared=coordinator.state().scope;active=coordinator.activeBinding();serialTarget=WriteGate.identity(d)}catch(e:Exception){setStatus(e.message ?: "Serial connection failed")}}}}){Text("Connect serial")} } else { Text("Serial not supported by this device. Use its compatible protocol.") } ; BulkHexPanel(d,armed,busy,setStatus,hw,coordinator,active) } }; "BLE" -> { Row { Button(enabled=!scanning,onClick={requestBle("scan")}){Text("Start BLE scan")}; OutlinedButton(enabled=scanning,onClick={stopScan()}){Text("Stop scan")} }; scanRows.forEach{row->OutlinedButton(onClick={address=row.address;stopScan()}){Column {
+  "USB" -> { Button(onClick={refresh++}){Text("Refresh USB")}; devices.forEach { d -> OutlinedButton(onClick={selected=d.deviceName}){Text(deviceKind(d)+" • "+"%04X:%04X".format(d.vendorId,d.productId))} }; device?.let { d -> Text(deviceKind(d), color=MaterialTheme.colorScheme.primary); var expanded by remember(d.deviceName){mutableStateOf(false)}; Text("VID %04X  PID %04X".format(d.vendorId,d.productId)); Text(listOfNotNull(d.manufacturerName,d.productName).joinToString(" ")); if(d.vendorId==0x10c4 && d.productId==0xea60){Text("Silicon Labs CP210x USB-to-UART bridge");Text("Downstream target: unknown until independently identified")}; Button(onClick={navigate("Intelligence")}){Text("Identify hardware / Learn commands")}; TextButton(onClick={expanded=!expanded}){Text(if(expanded) "Hide USB details" else "Show USB details")}; if(expanded) { var details by remember(d.deviceName){mutableStateOf(hw.inspect(d))}; LaunchedEffect(d.deviceName,revision){val observed=withContext(Dispatchers.IO){var count=-1;val description=hw.inspectWithStatus(d){count=it};description to count};details=observed.first;if(usbStatusObserved(observed.second))recordWorkspaceRead(WorkspaceReadEvidence.USB_STATUS)};Text(details) }; Button(onClick={hw.request(d)}){Text("Grant USB access")}; if(hw.supportsSerial(d)){ OutlinedTextField(baud,{baud=it},label={Text("Baud rate")}); Row { TextButton(onClick={bits=if(bits==8)7 else 8}){Text("Data: "+bits)}; TextButton(onClick={parity=SerialBleConnectionEngine.Parity.values()[(parity.ordinal+1)%3]}){Text("Parity: "+parity.name)}; TextButton(onClick={stops=if(stops==1)2 else 1}){Text("Stop: "+stops)} }; Button(onClick={val framing=runCatching{SerialBleConnectionEngine.Framing(baud.toInt(),bits,parity,stops).validate()}.getOrElse{setStatus("Unsupported serial framing");null};if(framing!=null){bleTarget=null;bleArmed=false;serialTarget=null;scope.launch{try{withContext(Dispatchers.IO){serial.close();coordinator.attachUsbSerial(d,hw.identify(d),hw,framing,::receiveOwned,setStatus)};shared=coordinator.state().scope;active=coordinator.activeBinding();serialTarget=WriteGate.identity(d)}catch(e:Exception){setStatus(e.message ?: "Serial connection failed")}}}}){Text("Connect serial")} } else { Text("Serial not supported by this device. Use its compatible protocol.") } ; BulkHexPanel(d,armed,busy,setStatus,hw,coordinator,active) } }; "BLE" -> { Row { Button(enabled=!scanning,onClick={requestBle("scan")}){Text("Start BLE scan")}; OutlinedButton(enabled=scanning,onClick={stopScan()}){Text("Stop scan")} }; scanRows.forEach{row->OutlinedButton(onClick={address=row.address;stopScan()}){Column {
  val ad=advertisements[row.address.uppercase(java.util.Locale.ROOT)]
  Text(ad?.name ?: "Unknown BLE device")
  Text(row.address+" • "+row.rssi+" dBm")
@@ -1188,7 +1193,7 @@ private fun W960ControlCenterWorkspace(hw:UsbHardwareManager,device:android.hard
 
 
 @Composable
-private fun FlashMemoryExplorerWorkspace(hw:UsbHardwareManager,device:android.hardware.usb.UsbDevice?,revision:Int,coordinator:StudioBox25Coordinator) {
+private fun FlashMemoryExplorerWorkspace(hw:UsbHardwareManager,device:android.hardware.usb.UsbDevice?,revision:Int,coordinator:StudioBox25Coordinator,onRead:(WorkspaceReadEvidence)->Unit) {
     val activity=LocalContext.current as? MainActivity
     val context=LocalContext.current.applicationContext
     val scope=rememberCoroutineScope()
@@ -1291,6 +1296,7 @@ private fun FlashMemoryExplorerWorkspace(hw:UsbHardwareManager,device:android.ha
             }
             if(active.get() && !liveCancel.get() && coordinator.currentBinding(binding)) {
                 liveBinding=binding;inventoryResult=result
+                if(result.lines.any { it.isNotBlank() })onRead(WorkspaceReadEvidence.ROOT_INVENTORY)
                 status="Host "+inventory.name+" metadata received (not a flash dump)"
             } else status="Inspection cancelled or session changed"
             } catch(e:java.util.concurrent.CancellationException) { if(!active.get()) throw e;status="Inspection cancelled" }
@@ -1317,6 +1323,8 @@ private fun FlashMemoryExplorerWorkspace(hw:UsbHardwareManager,device:android.ha
             }
             if(active.get() && !liveCancel.get() && coordinator.currentBinding(binding)) {
                 liveBinding=binding;liveText=result.ascii ?: "No response payload available"
+                if(fastbootReadObserved(result.response.state==CommandResponseState.COMPLETED,result.ascii))
+                    onRead(WorkspaceReadEvidence.FASTBOOT)
                 status="Fastboot product identification: "+result.response.sanitizedSummary
             } else status="Inspection cancelled or session changed"
             } catch(e:java.util.concurrent.CancellationException) { if(!active.get()) throw e;status="Inspection cancelled" }
@@ -1394,7 +1402,11 @@ private fun FlashMemoryExplorerWorkspace(hw:UsbHardwareManager,device:android.ha
     if(f!=null) {
         Text("Local image: "+importName+" · "+f.length()+" bytes")
         Button(enabled=!busy,onClick={work {
-            analysis=withContext(Dispatchers.IO) { engine.inspect(f) }
+            val inspected=withContext(Dispatchers.IO) { engine.inspect(f) }
+            analysis=inspected
+            if(active.get())localImageEvidence(inspected.checksum.byteCount.toLong(),inspected.checksum.digest,
+                inspected.partitionError==null && inspected.partitions?.structureValidated==true,
+                inspected.partitions?.entries?.size ?: 0).forEach(onRead)
             status="Offline analysis completed"
         }}) { Text("Analyze firmware") }
         Button(enabled=!busy && f.length()>0,onClick={work {
