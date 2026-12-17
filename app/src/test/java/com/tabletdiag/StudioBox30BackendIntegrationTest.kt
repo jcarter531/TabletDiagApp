@@ -160,7 +160,18 @@ class StudioBox30BackendIntegrationTest {
     @Test fun recoveryContract() {
         val s=shell()
         assertTrue(s.contains("recoverySupervisor.recover(incidentId, refreshAction"))
-        assertTrue(s.contains("s.uncertainInFlightOperationId == null"))
+        val caller=s.substringAfter("private fun recoveryAllowed()").substringBefore("suspend fun initialize()")
+        assertTrue(caller.contains("recheckSafe(s,coordinator.transportObservation.value)"))
+        assertTrue(caller.contains("StudioBox25Coordinator.Authorization.LOCKED"))
+        val guard=s.substringAfter("internal fun recheckSafe(").substringBefore("internal fun recheckBlock(")
+        assertTrue(guard.contains("state.uncertainInFlightOperationId == null"))
+        assertTrue(guard.contains("!state.isOperationInFlight"))
+        assertTrue(guard.contains("state.authorizationState != CentralAuthorizationState.ARMED"))
+        assertTrue(guard.contains("!owner.gateArmed") && guard.contains("owner.activeWriteId == null") &&
+            guard.contains("owner.uncertainWriteId == null"))
+        val recovery=s.substringAfter("private suspend fun recoverLocked(").substringBefore("suspend fun shutdown()")
+        assertTrue(recovery.contains("destructiveOrStateChanging = !recoveryAllowed()"))
+        assertTrue(s.contains("uncertainOperationId = { sessionSnapshot.value.uncertainInFlightOperationId ?: coordinator.transportObservation.value.uncertainWriteId }"))
         assertFalse(s.contains("WriteGate.arm("))
         assertFalse(adapters().contains("WriteGate.arm("))
     }
