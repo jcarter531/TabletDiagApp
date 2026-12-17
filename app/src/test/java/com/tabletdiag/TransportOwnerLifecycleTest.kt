@@ -189,4 +189,101 @@ class TransportOwnerLifecycleTest {
         assertTrue(coordinator.contains("binding.transport == Transport.BLE && capability == Capability.BLE_READY"))
         assertTrue(coordinator.contains("publishTransportObservation(Capability.OFFLINE_ONLY, Authorization.LOCKED)"))
     }
+
+    private fun live() = observation(1, ready = true, armed = true)
+    private fun started() = live().writeStarted("session-binding-a", "first")
+
+    @Test fun writeStartsOnlyForCurrentSession() {
+        val s = live()
+        assertSame(s, s.writeStarted("stale", "first"))
+        assertSame(s, s.writeStarted("session-binding-a", " "))
+        assertEquals("first", started().activeWriteId)
+        assertEquals(2L, started().revision)
+    }
+
+    @Test fun secondChunkOrOverlappingStartCannotReplaceWrite() {
+        val s = started()
+        assertSame(s, s.writeStarted("session-binding-a", "second"))
+        assertSame(s, s.writeStarted("session-binding-a", "first"))
+    }
+
+    @Test fun staleCompletionCannotEndCurrentWrite() {
+        val s = started()
+        assertSame(s, s.writeEnded("old-session", "first", true))
+        assertSame(s, s.writeEnded("session-binding-a", "old", true))
+    }
+
+    @Test fun successfulTransportCompletionClearsOnlyActiveWrite() {
+        val s = started().writeEnded("session-binding-a", "first", true)
+        assertNull(s.activeWriteId)
+        assertNull(s.uncertainWriteId)
+        assertEquals(3L, s.revision)
+        assertSame(s, s.writeEnded("session-binding-a", "first", false))
+    }
+
+    @Test fun failedDeliverySurvivesLaterSuccess() {
+        val failed = started().writeEnded("session-binding-a", "first", false)
+        assertNull(failed.activeWriteId)
+        val later = failed.writeStarted("session-binding-a", "second")
+            .writeEnded("session-binding-a", "second", true)
+        assertEquals("first", later.uncertainWriteId)
+    }
+
+    @Test fun observationRefreshRetainsActiveWrite() {
+        val s = started().withOwner(live().copy(gateArmed = false))
+        assertEquals("first", s.activeWriteId)
+        assertFalse(s.gateArmed)
+    }
+
+    @Test fun replacementRetainsUnresolvedDeliveryWithoutTransferringWrite() {
+        val next = started().withOwner(observation(3, binding = "new", transport = "BLE"))
+        assertNull(next.activeWriteId)
+        assertEquals("first", next.uncertainWriteId)
+        assertSame(next, next.writeEnded("session-binding-a", "first", true))
+    }
+
+    @Test fun disconnectDuringDeliveryRetainsUncertainty() = owner { c ->
+        val s = started()
+        assertTrue(c.observeTransportOwner(s))
+        assertTrue(c.state.value.isOperationInFlight)
+        val detached = s.withOwner(TransportOwnerObservation()).copy(revision = 3)
+        assertTrue(c.observeTransportOwner(detached))
+        assertFalse(c.state.value.isOperationInFlight)
+        assertEquals("first", c.state.value.uncertainInFlightOperationId)
+        assertTrue(c.observeTransportOwner(observation(4, binding = "new")))
+        assertEquals("first", c.state.value.uncertainInFlightOperationId)
+    }
+
+    @Test fun centralStateReflectsActualCompletionWithoutGrantingAuthority() = owner { c ->
+        c.observeTransportOwner(started())
+        assertTrue(c.state.value.isOperationInFlight)
+        assertFalse(c.beginOperation(c.state.value.generation, "other"))
+        c.observeTransportOwner(started().writeEnded("session-binding-a", "first", true))
+        assertFalse(c.state.value.isOperationInFlight)
+        assertNull(c.state.value.uncertainInFlightOperationId)
+    }
+
+    @Test fun conflatedFailureRemainsVisibleWithoutStartEvent() = owner { c ->
+        val end = started().writeEnded("session-binding-a", "first", false)
+        c.observeTransportOwner(end)
+        assertEquals("first", c.state.value.uncertainInFlightOperationId)
+        assertFalse(c.state.value.isOperationInFlight)
+    }
+
+    @Test fun disconnectedAndNativeOwnersCannotStartSerialWrites() {
+        val empty = TransportOwnerObservation()
+        assertSame(empty, empty.writeStarted("none", "first"))
+        val native = observation(1, transport = "FASTBOOT")
+        assertSame(native, native.writeStarted("session-binding-a", "first"))
+        assertTrue(runCatching { empty.copy(activeWriteId = "invalid") }.isFailure)
+    }
+
+    @Test fun realSerialBoundariesPublishOnlyWriteMetadata() {
+        val serial = source("SerialConsoleManager")
+        assertTrue(serial.contains("writing()\n                    p.write(data, timeoutMs.toInt())"))
+        assertTrue(serial.contains("requireBlePermission(); writing(); g.writeCharacteristic(c)"))
+        assertTrue(serial.contains("success -> endWrite(success)"))
+        assertTrue(serial.contains("endWrite(false)\n        guardedCore.disconnect(generation)"))
+        assertTrue(source("StudioBox25Coordinator").contains("manager.observeWrites { id, completed ->"))
+    }
 }
