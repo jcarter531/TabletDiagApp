@@ -22,6 +22,7 @@ import kotlinx.coroutines.withContext
  var auditReportSaved by remember { mutableStateOf(false) }
  var auditSerialOpened by remember { mutableStateOf(false) }
  var auditOpen by remember { mutableStateOf(false) }
+ var learningEvidence by remember { mutableStateOf<Triple<String,String,Int?>?>(null) }
  val auditVisits=remember { mutableStateMapOf<ProfessionalDestination,Boolean>() }
  val ownsCoordinatorLifecycle = (sharedCoordinator == null)
  val coordinator=sharedCoordinator ?: remember(rootContext){StudioBox25Coordinator(rootContext)}
@@ -648,6 +649,9 @@ import kotlinx.coroutines.withContext
         TextButton(onClick={auditOpen=true}){Text("Feature audit")}
         if(auditOpen){
           val auditOwner by coordinator.transportObservation.collectAsState()
+          val archiveCheck by produceState<OfflineArchiveCheck?>(null,intelligenceCoordinator){
+            value=withContext(Dispatchers.IO){intelligenceCoordinator.inspectOfflineArchive()}
+          }
           var auditTime by remember { mutableStateOf(System.currentTimeMillis()) }
           LaunchedEffect(Unit){while(true){kotlinx.coroutines.delay(5000);auditTime=System.currentTimeMillis()}}
           ProfessionalAuditDialog(ProfessionalAuditInputs(
@@ -661,7 +665,10 @@ import kotlinx.coroutines.withContext
             serialConnected=matchingSerialOwner(centralSnapshot,auditOwner),
             serialVisited=auditSerialOpened,
             writePending=centralSnapshot.isOperationInFlight || auditOwner.activeWriteId!=null,
-            deliveryUncertain=centralSnapshot.uncertainInFlightOperationId!=null || auditOwner.uncertainWriteId!=null
+            deliveryUncertain=centralSnapshot.uncertainInFlightOperationId!=null || auditOwner.uncertainWriteId!=null,
+            learningCount=learningEvidence?.let{currentLearningCount(it.first,it.second,it.third,centralSnapshot,auditOwner)},
+            offlineCheck=archiveCheck,
+            registeredEngines=professionalHealthController.registeredEngineCount
           )){auditOpen=false}
         }
         Text("Refresh checks available service adapters only; physical diagnostics require their existing workspaces.")
@@ -678,7 +685,8 @@ import kotlinx.coroutines.withContext
       }
     }
   }
-  "Intelligence" -> IntelligenceWorkspaceScreen(intelligenceCoordinator,coordinator,hw,device,refreshKey=revision+refresh,bleAddress=bleTarget)
+  "Intelligence" -> IntelligenceWorkspaceScreen(intelligenceCoordinator,coordinator,hw,device,refreshKey=revision+refresh,bleAddress=bleTarget,
+    onLearningEvidence={bindingId,sessionId,count->learningEvidence=Triple(bindingId,sessionId,count)})
   "Discovery" -> { LiveSerialWorkspace("Discovery",serial,hw,device,serialTarget,bleTarget,armed,bleArmed,liveState,coordinator); CommandDiscoveryWorkspace(hw,device,revision,log,coordinator,shared) }
   "Command Center" -> { LiveSerialWorkspace("Command Center",serial,hw,device,serialTarget,bleTarget,armed,bleArmed,liveState,coordinator); UniversalCommandCenterWorkspace(hw,device,revision,armed,coordinator,shared) }
   "W960T" -> { LiveSerialWorkspace("W960T",serial,hw,device,serialTarget,bleTarget,armed,bleArmed,liveState,coordinator); W960ControlCenterWorkspace(hw,device,revision,armed,coordinator,shared) }

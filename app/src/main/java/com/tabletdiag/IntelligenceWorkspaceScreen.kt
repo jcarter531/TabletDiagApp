@@ -31,7 +31,8 @@ fun IntelligenceWorkspaceScreen(
     guardedLearning: (suspend (StudioBox25Coordinator.LiveBinding) ->
         SerialConsoleManager.IntelligenceObservation?)? = null,
     modifier: Modifier = Modifier,
-    bleAddress: String? = null
+    bleAddress: String? = null,
+    onLearningEvidence: (String, String, Int?) -> Unit = { _, _, _ -> }
 ) {
     val scope = rememberCoroutineScope()
     var binding by remember(transport) { mutableStateOf<StudioBox25Coordinator.LiveBinding?>(null) }
@@ -117,7 +118,10 @@ fun IntelligenceWorkspaceScreen(
         if (busy || !transport.currentBinding(expected)) return
         busy = true
         response = null
-        if (learning) learned = emptyList()
+        if (learning) {
+            learned = emptyList()
+            onLearningEvidence(expected.generation.toString(), expected.scope.sessionId.toString(), null)
+        }
         verificationNotice = null
         scope.launch {
             try {
@@ -180,7 +184,11 @@ fun IntelligenceWorkspaceScreen(
                 }
                 if (transport.currentBinding(expected)) {
                     response = observation?.decoded
-                    if (learning && !runtimeVerification) learned = observation?.learned.orEmpty()
+                    if (learning && !runtimeVerification) {
+                        learned = observation?.learned.orEmpty()
+                        if (observation != null) onLearningEvidence(expected.generation.toString(),
+                            expected.scope.sessionId.toString(), learned.size)
+                    }
                     if (runtimeVerification) verificationNotice = if (approvedQuery == "Custom CheckVersion")
                         "Version response validated. Next verify serial identity." else "Response validated; refreshing verified controls."
                     notice = if (runtimeVerification) verificationNotice.orEmpty() else if (observation == null) "No decoded response returned"

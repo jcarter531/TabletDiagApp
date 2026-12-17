@@ -33,6 +33,7 @@ class StudioBox30ShellController(
         SecurityPolicyEngineAdapter(coordinator)
     )
     private val serviceRegistry = HardwareServiceRegistry(adapters)
+    internal val registeredEngineCount: Int get() = serviceRegistry.healthReports.value.keys.size
     private val healthMonitor = SystemHealthMonitor()
     private val incidentEngine = IncidentDetectionEngine(
         persistenceFile = persistenceDir?.let { File(it, "studiobox30-incidents.bin") }
