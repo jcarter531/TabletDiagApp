@@ -85,9 +85,24 @@ class ProfessionalReportHistory(private val directory: File) {
     @Synchronized fun load(): List<SanitizedDiagnosticReport> {
         if (!archive.exists()) return emptyList()
         check(archive.isFile && archive.length() in 1L..maxBytes.toLong()) { "Invalid report archive" }
-        val bytes = archive.readBytes()
-        check(bytes.size <= maxBytes)
-        val array = JSONArray(bytes.toString(Charsets.UTF_8))
+        // Bound the actual stream as well as the initial length: a file may change during a read.
+        val bytes = archive.inputStream().buffered().use { input ->
+            val out = java.io.ByteArrayOutputStream()
+            val buffer = ByteArray(8192)
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                check(count <= maxBytes - out.size()) { "Report archive exceeds size limit" }
+                out.write(buffer, 0, count)
+            }
+            out.toByteArray()
+        }
+        check(bytes.isNotEmpty()) { "Invalid report archive" }
+        val decoded = Charsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes)).toString()
+        require('\u0000' !in decoded) { "Invalid report archive character" }
+        val tokens = org.json.JSONTokener(decoded)
+        val array = tokens.nextValue() as? JSONArray ?: error("Invalid report archive")
+        require(tokens.nextClean() == '\u0000') { "Trailing report archive data" }
         require(array.length() <= 200)
         val reports = List(array.length()) { restoreProfessionalReport(array.getJSONObject(it)) }
         require(reports.map { it.reportId }.distinct().size == reports.size)
