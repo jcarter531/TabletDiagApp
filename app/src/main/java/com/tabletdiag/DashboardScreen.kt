@@ -576,6 +576,7 @@ import kotlinx.coroutines.withContext
  var projectReload by remember { mutableIntStateOf(0) }
  var projectMessage by remember { mutableStateOf("Loading local projects") }
  var createProjectDialog by remember { mutableStateOf(false) }
+ var editProjectTarget by remember { mutableStateOf<ProfessionalProjectRecord?>(null) }
  var openProjectDialog by remember { mutableStateOf(false) }
  var projectName by remember { mutableStateOf("") }
  var projectObjective by remember { mutableStateOf("") }
@@ -594,25 +595,28 @@ import kotlinx.coroutines.withContext
    scope.launch {
      try {
        projectArchive=withContext(Dispatchers.IO){action()}
-       projectMessage="Local project selection saved"
+       projectMessage="Local project change saved"
      } catch(e:kotlinx.coroutines.CancellationException){throw e}
      catch(_:Exception){projectMessage="Project change could not be saved; existing archive retained"}
      finally{projectBusy=false}
    }
  }
- if(createProjectDialog){
+ if(createProjectDialog || editProjectTarget!=null){
+   val editing=editProjectTarget
+   val dismissProjectEditor={createProjectDialog=false;editProjectTarget=null}
    val valid=projectName.trim().isNotBlank() && projectName.trim().length<=80 &&
      projectName.none{it.isISOControl()} && projectObjective.trim().length<=512 && projectObjective.none{it.isISOControl()}
-   AlertDialog(onDismissRequest={createProjectDialog=false},title={Text("New local project")},
+   AlertDialog(onDismissRequest=dismissProjectEditor,title={Text(if(editing==null)"New local project" else "Edit local project")},
      text={Column(verticalArrangement=Arrangement.spacedBy(8.dp)){
        OutlinedTextField(projectName,{projectName=it.take(80)},label={Text("Project name")},singleLine=true)
        OutlinedTextField(projectObjective,{projectObjective=it.take(512)},label={Text("Objective (optional)")},singleLine=true)
        Text("Project metadata does not connect or authorize a device.")
-     }},dismissButton={TextButton(onClick={createProjectDialog=false}){Text("Cancel")}},
-     confirmButton={Button(enabled=valid && !projectBusy,onClick={
-       val name=projectName;val objective=projectObjective;createProjectDialog=false
-       changeLocalProject{projectStore.create(name,objective)}
-     }){Text("Create")}})
+     }},dismissButton={TextButton(onClick=dismissProjectEditor){Text("Cancel")}},
+     confirmButton={Button(enabled=valid && !projectBusy && projectArchive!=null,onClick={
+       val name=projectName;val objective=projectObjective;dismissProjectEditor()
+       if(editing==null)changeLocalProject{projectStore.create(name,objective)}
+       else changeLocalProject{projectStore.update(editing,name,objective)}
+     }){Text(if(editing==null)"Create" else "Save changes")}})
  }
  if(openProjectDialog){
    AlertDialog(onDismissRequest={openProjectDialog=false},title={Text("Open local project")},
@@ -891,12 +895,19 @@ import kotlinx.coroutines.withContext
     if(projectArchive?.projects?.size==ProfessionalProjectStore.MAX_PROJECTS)Text("Local project capacity reached")
     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())){
       if(projectArchive==null && !projectBusy)TextButton(onClick={projectReload++}){Text("Reload projects")}
-      if(projectArchive?.activeProject!=null)
+      if(projectArchive?.activeProject!=null){
+        TextButton(enabled=!projectBusy,onClick={
+          projectArchive?.activeProject?.let{project->
+            projectName=project.name;projectObjective=project.objective.orEmpty()
+            editProjectTarget=project
+          }
+        }){Text("Edit project")}
         TextButton(enabled=!projectBusy,onClick={changeLocalProject{projectStore.closeProject()}}){Text("Close project")}
+      }
     }
     ProfessionalWorkspace(centralSnapshot,professionalBindings,project=projectArchive?.activeProject?.context(),
       onNewProject=if(!projectBusy && projectArchive?.projects?.size?.let{it<ProfessionalProjectStore.MAX_PROJECTS}==true)
-        ({projectName="";projectObjective="";createProjectDialog=true})else null,
+        ({projectName="";projectObjective="";editProjectTarget=null;createProjectDialog=true})else null,
       onOpenProject=if(!projectBusy && projectArchive!=null)({openProjectDialog=true})else null,
       onViewHistory={navigate("Session History")},modifier=Modifier.weight(1f).fillMaxWidth())
   }
