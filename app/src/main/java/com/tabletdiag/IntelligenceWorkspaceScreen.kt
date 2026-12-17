@@ -115,8 +115,14 @@ fun IntelligenceWorkspaceScreen(
     fun execute(selection: DynamicDeviceControlInterface.Selection?, learning: Boolean,
         expected: StudioBox25Coordinator.LiveBinding?, approvedRecord: DeviceIntelligenceRecord?,
         approvedQuery: String, approvedEnding: CommandLineEnding) {
-        if (expected == null || binding !== expected) return
-        if (busy || !transport.currentBinding(expected)) return
+        if (expected == null || binding !== expected || !transport.currentBinding(expected)) {
+            notice = "Device session changed. Select the operation again for the current device."
+            return
+        }
+        if (busy) {
+            notice = "Another operation is running. Wait for it to finish."
+            return
+        }
         busy = true
         response = null
         if (learning) {
