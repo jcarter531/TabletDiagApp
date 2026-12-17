@@ -367,4 +367,59 @@ class ProfessionalFeatureAuditTest {
             registeredEngines = 6, workspaceReads = allReads, support=LocalSupportEvidence(5,2,1,1))
         assertEquals(9,audit(input).stubViolationCount)
     }
+
+    private val host = GuidanceSnapshot("3.0")
+    private val saved = host.capture(false, 10L)
+    private fun variant(scope: SnapshotScope = saved.scope, version: String = saved.firmwareVersion,
+        target: String = saved.targetIdentity, generation: Long = 0L,
+        entries: Map<String,String> = saved.entries) =
+        ConfigurationSnapshotRecord.create(saved.snapshotId, scope, target, version, saved.sessionId,
+            generation, saved.capturedEpochMs, entries, saved.limitations)
+
+    @Test fun guidanceCaptureIsMinimal() {
+        assertEquals(SnapshotScope.WORKSPACE_PREFERENCES,saved.scope)
+        assertEquals(mapOf("guided-mode" to "false"),saved.entries)
+        assertTrue(saved.verifyChecksum())
+    }
+    @Test fun guidanceRetainsExplicitOff() { assertEquals(false,host.read(saved)) }
+    @Test fun guidanceDetectsChange() { assertEquals(true,host.changed(saved,true)) }
+    @Test fun guidanceMatchesLiveValue() { assertEquals(false,host.changed(saved,false)) }
+    @Test fun guidanceRejectsAnotherHost() { assertNull(GuidanceSnapshot("3.0").read(saved)) }
+    @Test fun guidanceRejectsDeviceScope() { assertNull(host.read(variant(scope=SnapshotScope.DEVICE_CONFIGURATION))) }
+    @Test fun guidanceRejectsDifferentBuild() { assertNull(host.read(variant(version="2.6"))) }
+    @Test fun guidanceRejectsForeignTarget() { assertNull(host.read(variant(target="usb"))) }
+    @Test fun guidanceRejectsUnexpectedGeneration() { assertNull(host.read(variant(generation=1L))) }
+    @Test fun guidanceRejectsExtraSettings() {
+        assertNull(host.read(variant(entries=saved.entries + ("other" to "true"))))
+    }
+    @Test fun guidanceRejectsMalformedValue() {
+        assertNull(host.read(variant(entries=mapOf("guided-mode" to "1"))))
+    }
+    @Test fun guidanceRejectsTampering() {
+        val corrupt = ConfigurationSnapshotRecord(saved.snapshotId,saved.scope,saved.targetIdentity,
+            saved.firmwareVersion,saved.sessionId,0L,10L,mapOf("guided-mode" to "true"),
+            saved.canonicalSha256,saved.limitations)
+        assertNull(host.changed(corrupt,false))
+        assertNull(host.restoreValue(corrupt,false,false))
+    }
+    @Test fun guidanceBlocksBusyOrUnavailableRestore() {
+        assertNull(host.restoreValue(saved,true,true))
+        assertNull(host.restoreValue(saved,null,false))
+    }
+    @Test fun guidanceOnlyRestoresDifferences() {
+        assertNull(host.restoreValue(saved,false,false))
+        assertEquals(false,host.restoreValue(saved,true,false))
+        assertEquals(true,host.restoreValue(host.capture(true,11L),false,false))
+    }
+    @Test fun guidanceDoesNotCertifyHardwareRollback() {
+        val input = serial.copy(guidanceSnapshotVerified=true)
+        assertEquals(degraded,status(input,"configuration-snapshots"))
+        assertEquals(missing,status(input,"rollback"))
+        assertEquals(missing,status(input,"workspace-write"))
+    }
+    @Test fun guidanceSnapshotPreservesSessionGate() {
+        assertEquals(missing,status(empty,"configuration-snapshots"))
+        assertEquals(FeatureWiringStatus.WIRED_GATED_BY_SESSION_OR_WRITEGATE,
+            status(empty.copy(guidanceSnapshotVerified=true),"configuration-snapshots"))
+    }
 }
