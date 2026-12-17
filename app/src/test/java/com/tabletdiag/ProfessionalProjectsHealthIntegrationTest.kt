@@ -238,4 +238,86 @@ class ProfessionalProjectsHealthIntegrationTest {
         assertTrue(runCatching { history.append(report()) }.isFailure)
         assertArrayEquals(before, reportArchive().readBytes())
     }
+
+    @Test fun editingProjectPersistsIdentityAndCreationTime() {
+        val original = store().create("Old", "Before", time).activeProject!!
+        val edited = store().update(original, "New", "After").activeProject!!
+        assertEquals(original.id, edited.id)
+        assertEquals(time, edited.createdEpochMs)
+        assertEquals("New", edited.name)
+        assertEquals("After", store().load().activeProject!!.objective)
+    }
+
+    @Test fun editingInactiveProjectPreservesActiveSelectionAndOrder() {
+        val first = store().create("First", null, time).activeProject!!
+        val second = store().create("Second", null, time + 1).activeProject!!
+        val edited = store().update(first, "Renamed", null)
+        assertEquals(second.id, edited.activeId)
+        assertEquals(listOf(second.id, first.id), edited.projects.map { it.id })
+        assertEquals("Renamed", edited.projects.last().name)
+    }
+
+    @Test fun editingProjectCanClearObjective() {
+        val first = store().create("Bench", "Old objective", time).activeProject!!
+        assertNull(store().update(first, "Bench", "  ").activeProject!!.objective)
+    }
+
+    @Test fun editingProjectTrimsLocalMetadata() {
+        val first = store().create("Bench", null, time).activeProject!!
+        val updated = store().update(first, "  New  ", "  Goal  ").activeProject!!
+        assertEquals("New", updated.name)
+        assertEquals("Goal", updated.objective)
+    }
+
+    @Test fun staleProjectEditorDoesNotOverwriteNewerChange() {
+        val first = store().create("Bench", null, time).activeProject!!
+        store().update(first, "Updated", null)
+        val file = File(temp.root, "projects.bin")
+        val before = file.readBytes()
+        assertTrue(runCatching { store().update(first, "Stale", null) }.isFailure)
+        assertArrayEquals(before, file.readBytes())
+    }
+
+    @Test fun unknownProjectEditorCannotCreateRecord() {
+        val unknown = ProfessionalProjectRecord(UUID(0, 42), "Missing", null, time)
+        assertTrue(runCatching { store().update(unknown, "New", null) }.isFailure)
+        assertFalse(File(temp.root, "projects.bin").exists())
+    }
+
+    @Test fun editingRejectsInvalidNameWithoutDataLoss() {
+        val first = store().create("Bench", null, time).activeProject!!
+        val file = File(temp.root, "projects.bin")
+        val before = file.readBytes()
+        assertTrue(runCatching { store().update(first, " ", null) }.isFailure)
+        assertTrue(runCatching { store().update(first, "x".repeat(81), null) }.isFailure)
+        assertArrayEquals(before, file.readBytes())
+    }
+
+    @Test fun editingRejectsInvalidObjectiveWithoutDataLoss() {
+        val first = store().create("Bench", null, time).activeProject!!
+        val file = File(temp.root, "projects.bin")
+        val before = file.readBytes()
+        assertTrue(runCatching { store().update(first, "Bench", "x".repeat(513)) }.isFailure)
+        assertTrue(runCatching { store().update(first, "Bench", "A\nB") }.isFailure)
+        assertArrayEquals(before, file.readBytes())
+    }
+
+    @Test fun unchangedProjectEditDoesNotRewriteArchive() {
+        val first = store().create("Bench", "Goal", time).activeProject!!
+        val file = File(temp.root, "projects.bin")
+        val before = file.readBytes()
+        assertEquals(first, store().update(first, " Bench ", " Goal ").activeProject)
+        assertArrayEquals(before, file.readBytes())
+    }
+
+    @Test fun projectEditorIsWiredToLocalStoreOnly() {
+        val host = source("DashboardScreen")
+        assertTrue(host.contains("Text(\"Edit project\")"))
+        assertTrue(host.contains("editProjectTarget=project"))
+        assertTrue(host.contains("changeLocalProject{projectStore.update(editing,name,objective)}"))
+        val implementation = source("ProfessionalProjectStore").substringAfter("fun update(").substringBefore("fun select(")
+        assertFalse(implementation.contains("WriteGate"))
+        assertFalse(implementation.contains("Confirmation"))
+        assertTrue(implementation.contains("before.activeId"))
+    }
 }
