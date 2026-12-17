@@ -126,7 +126,8 @@ class UsbHardwareManager(private val context: Context, private val changed: () -
  appendLine(runCatching { "${d.manufacturerName} ${d.productName}" }.getOrDefault("Strings unavailable")); appendLine("Permission: ${usb.hasPermission(d)}")
  for(i in 0 until d.interfaceCount) { val a=d.getInterface(i); appendLine("Interface ${a.id}: class ${a.interfaceClass}, subclass ${a.interfaceSubclass}, protocol ${a.interfaceProtocol}"); for(j in 0 until a.endpointCount) { val e=a.getEndpoint(j); appendLine("  EP %02X type %d packet %d".format(e.address,e.type,e.maxPacketSize)) } }
  }.also { journal(d).operation("USB descriptors: "+it) }
- fun inspectWithStatus(d:UsbDevice):String = UsbInspection.describe(inspect(d)) {
+ fun inspectWithStatus(d:UsbDevice):String = inspectWithStatus(d) {}
+ internal fun inspectWithStatus(d:UsbDevice, onStatusLength:(Int)->Unit):String = UsbInspection.describe(inspect(d)) {
    if(!usb.hasPermission(d)) { journal(d).error("USB control transfer denied: no permission"); -1 } else {
      val c = open(d)
      val j=journal(d)
@@ -137,6 +138,7 @@ class UsbHardwareManager(private val context: Context, private val changed: () -
       if(n in 1..2) j.transfer(PersistentLoggingEngine.Direction.RX,buffer,n)
       if(n<0 || n>2) j.error("USB control transfer failed: returned=$n")
       else if(n<2) j.operation("USB control short transfer: actual=$n requested=2")
+      onStatusLength(n)
       n
      } catch(e:Exception) { j.error("USB control exception: "+e.javaClass.simpleName); throw e }
      finally { c.close(); j.operation("USB diagnostic connection closed") }
