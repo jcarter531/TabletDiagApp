@@ -101,9 +101,16 @@ fun IntelligenceWorkspaceScreen(
                         }?.let { coordinator.inspectUsb(hardware, it) }
                     }.getOrNull()
                 }
-                ids = if (transport.currentBinding(current)) withContext(Dispatchers.IO) {
+                val observedIds = if (transport.currentBinding(current)) withContext(Dispatchers.IO) {
                     coordinator.executableOperationIds()
                 } else emptySet()
+                if (transport.currentBinding(current)) {
+                    ids = observedIds
+                } else {
+                    snapshot = null
+                    profile = null
+                    ids = emptySet()
+                }
             } else {
                 snapshot = null
                 profile = null
@@ -125,6 +132,7 @@ fun IntelligenceWorkspaceScreen(
             return
         }
         busy = true
+        notice = "Executing approved operation through the current device session."
         response = null
         if (learning) {
             learned = emptyList()
