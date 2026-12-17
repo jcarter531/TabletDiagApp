@@ -101,7 +101,9 @@ class CentralSessionController(
             authorizationState = authorization,
             transportType = observation.transportType,
             targetDeviceId = observation.targetDeviceId,
-            ownerBindingId = observation.bindingId
+            ownerBindingId = observation.bindingId,
+            isOperationInFlight = observation.activeWriteId != null,
+            uncertainInFlightOperationId = previous.uncertainInFlightOperationId ?: observation.uncertainWriteId
         )
         val reason = when (connection) {
             CentralConnectionState.DISCONNECTED -> "Owner disconnected"

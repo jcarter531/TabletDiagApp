@@ -34,10 +34,15 @@ data class TransportOwnerObservation(
     val transportType: String? = null,
     val targetDeviceId: String? = null,
     val transportReady: Boolean = false,
-    val gateArmed: Boolean = false
+    val gateArmed: Boolean = false,
+    val activeWriteId: String? = null,
+    val uncertainWriteId: String? = null
 ) {
     init {
         require(revision >= 0)
+        require(uncertainWriteId == null || uncertainWriteId.isNotBlank())
+        require(activeWriteId == null || (activeWriteId.isNotBlank() && bindingId != null &&
+            transportType in setOf("USB_SERIAL", "BLE") && activeWriteId != uncertainWriteId))
         if (bindingId == null) {
             require(sessionId == null && transportType == null && targetDeviceId == null)
             require(!transportReady && !gateArmed)
@@ -50,4 +55,27 @@ data class TransportOwnerObservation(
             require(transportType != "BLE" || !gateArmed || transportReady)
         }
     }
+}
+
+/** Metadata only. Never grants authorization, retries a request, or records payloads.
+ * The first unresolved delivery remains visible for this coordinator's lifetime.
+ */
+internal fun TransportOwnerObservation.withOwner(next: TransportOwnerObservation): TransportOwnerObservation {
+    val retained = bindingId != null && bindingId == next.bindingId && sessionId == next.sessionId &&
+        targetDeviceId == next.targetDeviceId && transportType == next.transportType
+    return next.copy(revision = revision,
+        activeWriteId = if (retained) activeWriteId else null,
+        uncertainWriteId = uncertainWriteId ?: if (retained) null else activeWriteId)
+}
+
+internal fun TransportOwnerObservation.writeStarted(owner: String, id: String): TransportOwnerObservation {
+    if (sessionId != owner || activeWriteId != null || id.isBlank() || uncertainWriteId == id ||
+        transportType !in setOf("USB_SERIAL", "BLE")) return this
+    return copy(revision = Math.addExact(revision, 1L), activeWriteId = id)
+}
+
+internal fun TransportOwnerObservation.writeEnded(owner: String, id: String, completed: Boolean): TransportOwnerObservation {
+    if (sessionId != owner || activeWriteId != id) return this
+    return copy(revision = Math.addExact(revision, 1L), activeWriteId = null,
+        uncertainWriteId = uncertainWriteId ?: if (completed) null else id)
 }
