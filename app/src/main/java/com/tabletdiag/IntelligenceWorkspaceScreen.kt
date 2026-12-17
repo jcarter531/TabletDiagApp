@@ -297,7 +297,14 @@ fun IntelligenceWorkspaceScreen(
             else -> "No decoded response is available for the current operation. This does not establish whether the device supports the command."
         }, style = MaterialTheme.typography.bodySmall)
         controlSummary(binding, snapshot?.record, ids)
-        DynamicDeviceControlInterface.Render(coordinator, snapshot, ids, response, busy,
+        Text(when {
+            binding == null -> "Connect a device to enable verified controls."
+            busy -> "Controls are temporarily unavailable while an operation runs."
+            pending != null || pendingLearning -> "Finish or cancel the current confirmation before selecting another control."
+            ids.isEmpty() -> "No executable operations verified for this session. Saved commands require revalidation."
+            else -> "Select an available verified control below. Existing authorization and confirmation rules still apply."
+        }, style = MaterialTheme.typography.bodySmall)
+        DynamicDeviceControlInterface.Render(coordinator, snapshot, ids, response, busy || pending != null || pendingLearning,
             onRequest = { selection ->
                 val current = binding
                 if (!busy && pending == null && !pendingLearning && current != null && transport.currentBinding(current)) {
