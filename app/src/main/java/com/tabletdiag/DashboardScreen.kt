@@ -19,6 +19,10 @@ import kotlinx.coroutines.withContext
  val rootContext=LocalContext.current.applicationContext
  val sessionController=sharedSessionController ?: remember { CentralSessionController() }
  val centralSnapshot by sessionController.state.collectAsState()
+ var auditReportSaved by remember { mutableStateOf(false) }
+ var auditSerialOpened by remember { mutableStateOf(false) }
+ var auditOpen by remember { mutableStateOf(false) }
+ val auditVisits=remember { mutableStateMapOf<ProfessionalDestination,Boolean>() }
  val ownsCoordinatorLifecycle = (sharedCoordinator == null)
  val coordinator=sharedCoordinator ?: remember(rootContext){StudioBox25Coordinator(rootContext)}
  val intelligenceCoordinator=sharedIntelligenceCoordinator ?: remember(rootContext,coordinator){StudioBox26Coordinator(coordinator,java.io.File(rootContext.noBackupFilesDir,"device-intelligence"))}
@@ -331,6 +335,7 @@ import kotlinx.coroutines.withContext
        }
        val report=professionalSupport.generateSanitizedReport("local",now,topology,health,summaries)
        professionalReports=withContext(Dispatchers.IO){professionalReportHistory.append(report)}
+       auditReportSaved=true
        professionalReportMessage="Sanitized report saved locally; operation outcome is unknown"
      } catch(e:kotlinx.coroutines.CancellationException){throw e}
      catch(_:Exception){professionalReportMessage="Report generation or storage failed; no success claimed"}
@@ -439,6 +444,12 @@ import kotlinx.coroutines.withContext
    setStatus("Device observation expired; refresh inventory")
  }
  val professionalBindings=professionalHostToolBindings(::navigate,{refresh++})
+ val auditPage=page
+ SideEffect {
+   ProfessionalDestination.values().firstOrNull { professionalPageForDestination(it)==auditPage }
+     ?.let { if(auditVisits[it]!=true) auditVisits[it]=true }
+ }
+ LaunchedEffect(page){ if(page!="Health Center")auditOpen=false }
 
  // Private project metadata is deliberately independent from the device/session owner.
  val projectStore=remember(rootContext){ProfessionalProjectStore(java.io.File(rootContext.noBackupFilesDir,"professional-projects"))}
@@ -634,6 +645,25 @@ import kotlinx.coroutines.withContext
   "Health Center" -> {
     StudioBoxProfessionalTheme {
       Column(Modifier.weight(1f).fillMaxWidth(),verticalArrangement=Arrangement.spacedBy(8.dp)){
+        TextButton(onClick={auditOpen=true}){Text("Feature audit")}
+        if(auditOpen){
+          val auditOwner by coordinator.transportObservation.collectAsState()
+          var auditTime by remember { mutableStateOf(System.currentTimeMillis()) }
+          LaunchedEffect(Unit){while(true){kotlinx.coroutines.delay(5000);auditTime=System.currentTimeMillis()}}
+          ProfessionalAuditDialog(ProfessionalAuditInputs(
+            visited=auditVisits.keys.toSet(),
+            toolsBound=ProfessionalToolRoute.values().all{professionalBindings.has(it)},
+            healthInitialized=professionalHealthReady,
+            freshComponents=if(professionalHealthReady) professionalHealthCoverage(professionalHealth,auditTime).observed else 0,
+            reportsLoaded=professionalReports!=null && !professionalReportBusy,
+            reportGenerated=auditReportSaved,
+            sessionObserved=centralSnapshot.ownerBindingId!=null && centralSnapshot.ownerBindingId==auditOwner.bindingId,
+            serialConnected=matchingSerialOwner(centralSnapshot,auditOwner),
+            serialVisited=auditSerialOpened,
+            writePending=centralSnapshot.isOperationInFlight || auditOwner.activeWriteId!=null,
+            deliveryUncertain=centralSnapshot.uncertainInFlightOperationId!=null || auditOwner.uncertainWriteId!=null
+          )){auditOpen=false}
+        }
         Text("Refresh checks available service adapters only; physical diagnostics require their existing workspaces.")
         Text("Resource samples are collected while Health Center is visible; gaps do not indicate zero use.")
         ProfessionalHealthCenter(
@@ -705,7 +735,7 @@ import kotlinx.coroutines.withContext
  Text(imageUri?.lastPathSegment ?: "No image selected")
  listOf("flash","erase","reboot","boot","oem unlock","flashing unlock","flashing lock").forEach{action->Button(enabled=armed && !busy && device?.let{hw.supportsFastboot(it)}==true && (action !in listOf("flash","erase") || partition.isNotBlank()) && (action !in listOf("flash","boot") || imageUri!=null),onClick={device?.let{pending=Pending(action,it,partition,imageUri,false)}}){Text(action.replaceFirstChar{it.uppercase()})}}
  if(busy) Text("Fastboot operation running") } } }
- if(page=="BLE" || (page=="USB" && device!=null && hw.supportsSerial(device))) Column(Modifier.weight(2f).fillMaxHeight(),verticalArrangement=Arrangement.spacedBy(8.dp)) { Row(Modifier.weight(1f),horizontalArrangement=Arrangement.spacedBy(8.dp)){ Column(Modifier.weight(1f).fillMaxHeight().border(1.dp,MaterialTheme.colorScheme.outline).padding(12.dp)){Text("ASCII / UTF-8"); Text(ownedLog,Modifier.weight(1f).verticalScroll(rememberScrollState()),fontFamily=FontFamily.Monospace) }; Column(Modifier.weight(1f).fillMaxHeight().border(1.dp,MaterialTheme.colorScheme.outline).padding(12.dp)){Text("HEX"); Text(ownedHex,Modifier.weight(1f).verticalScroll(rememberScrollState()),fontFamily=FontFamily.Monospace) } }; Row { Checkbox(raw,{raw=it}); Text("Hex input") }; OutlinedTextField(input,{input=it},Modifier.fillMaxWidth(),label={Text("Transmit")}); Button(enabled=(page=="BLE" && bleArmed && bleTarget!=null) || (page=="USB" && armed && serialTarget!=null && serialTarget==device?.let{WriteGate.identity(it)}),onClick={confirmedBle=page=="BLE";confirmedTarget=if(confirmedBle)bleTarget else serialTarget;confirmedInput=input;confirmedRaw=raw;serialConfirm=true}){Text("Confirm serial TX")}; if(serialConfirm) AlertDialog(onDismissRequest={serialConfirm=false},title={Text("Confirm serial transmission")},text={Text("Target: "+confirmedTarget+"\n"+confirmedInput)},dismissButton={TextButton(onClick={serialConfirm=false}){Text("Cancel")}},confirmButton={Button(onClick={serialConfirm=false;val target=confirmedTarget;val value=confirmedInput; val isRaw=confirmedRaw;val isBle=confirmedBle; task { val bytes=if(isRaw) value.trim().split(Regex("\\s+")).filter{it.isNotEmpty()}.map{require(it.length==2);it.toInt(16).toByte()}.toByteArray() else value.toByteArray(); check(target!=null);val identity=if(isBle){check(bleTarget==target && active?.let{coordinator.serialManager(it).bluetoothArmed(target)}==true);BluetoothAuthorization.identity(target)}else{check(serialTarget==target && device?.let{WriteGate.identity(it)}==target);target};val token=Confirmation.issue(identity,PayloadAction.serial(bytes));coordinator.sendSerial(checkNotNull(shared),bytes,token) }}){Text("Send bytes")}}) }
+ if(page=="BLE" || (page=="USB" && device!=null && hw.supportsSerial(device))) Column(Modifier.weight(2f).fillMaxHeight(),verticalArrangement=Arrangement.spacedBy(8.dp)) { SideEffect { auditSerialOpened=true }; Row(Modifier.weight(1f),horizontalArrangement=Arrangement.spacedBy(8.dp)){ Column(Modifier.weight(1f).fillMaxHeight().border(1.dp,MaterialTheme.colorScheme.outline).padding(12.dp)){Text("ASCII / UTF-8"); Text(ownedLog,Modifier.weight(1f).verticalScroll(rememberScrollState()),fontFamily=FontFamily.Monospace) }; Column(Modifier.weight(1f).fillMaxHeight().border(1.dp,MaterialTheme.colorScheme.outline).padding(12.dp)){Text("HEX"); Text(ownedHex,Modifier.weight(1f).verticalScroll(rememberScrollState()),fontFamily=FontFamily.Monospace) } }; Row { Checkbox(raw,{raw=it}); Text("Hex input") }; OutlinedTextField(input,{input=it},Modifier.fillMaxWidth(),label={Text("Transmit")}); Button(enabled=(page=="BLE" && bleArmed && bleTarget!=null) || (page=="USB" && armed && serialTarget!=null && serialTarget==device?.let{WriteGate.identity(it)}),onClick={confirmedBle=page=="BLE";confirmedTarget=if(confirmedBle)bleTarget else serialTarget;confirmedInput=input;confirmedRaw=raw;serialConfirm=true}){Text("Confirm serial TX")}; if(serialConfirm) AlertDialog(onDismissRequest={serialConfirm=false},title={Text("Confirm serial transmission")},text={Text("Target: "+confirmedTarget+"\n"+confirmedInput)},dismissButton={TextButton(onClick={serialConfirm=false}){Text("Cancel")}},confirmButton={Button(onClick={serialConfirm=false;val target=confirmedTarget;val value=confirmedInput; val isRaw=confirmedRaw;val isBle=confirmedBle; task { val bytes=if(isRaw) value.trim().split(Regex("\\s+")).filter{it.isNotEmpty()}.map{require(it.length==2);it.toInt(16).toByte()}.toByteArray() else value.toByteArray(); check(target!=null);val identity=if(isBle){check(bleTarget==target && active?.let{coordinator.serialManager(it).bluetoothArmed(target)}==true);BluetoothAuthorization.identity(target)}else{check(serialTarget==target && device?.let{WriteGate.identity(it)}==target);target};val token=Confirmation.issue(identity,PayloadAction.serial(bytes));coordinator.sendSerial(checkNotNull(shared),bytes,token) }}){Text("Send bytes")}}) }
  }
 }
 
