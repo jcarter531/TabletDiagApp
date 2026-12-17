@@ -28,6 +28,7 @@ internal fun LocalSupportDialog(view: SupportView, engine: OperationsSupportEngi
     var refresh by remember { mutableIntStateOf(0) }
     var map by remember { mutableStateOf<HardwareTopologySnapshot?>(null) }
     var tools by remember { mutableStateOf<List<ToolDependencyStatus>?>(null) }
+    var integrity by remember { mutableStateOf<Map<String, BundledToolIntegrity>?>(null) }
     var volumes by remember { mutableStateOf<Int?>(null) }
     var busy by remember { mutableStateOf(true) }
     val latest by rememberUpdatedState(previous)
@@ -39,7 +40,13 @@ internal fun LocalSupportDialog(view: SupportView, engine: OperationsSupportEngi
                 SupportView.HELP -> onEvidence(latest.copy(helpTopics = engine.searchHelpTopics("").size))
                 SupportView.TOOLS -> {
                     tools = withContext(Dispatchers.IO) { bundledToolInventory(engine, runner::available) }
-                    onEvidence(latest.copy(toolsPresent = tools?.count { it.availability == DependencyAvailability.BUILTIN_READY }))
+                    integrity = withContext(Dispatchers.IO) {
+                        listOf("adb", "fastboot").associateWith(runner::bundledFileIntegrity)
+                    }
+                    val present = tools?.count { it.availability == DependencyAvailability.BUILTIN_READY }
+                    val verified = integrity?.count { (key, state) -> state == BundledToolIntegrity.VERIFIED &&
+                        tools.orEmpty().any { it.toolId == key && it.availability == DependencyAvailability.BUILTIN_READY } }
+                    onEvidence(latest.copy(toolsPresent = present, toolsVerified = verified))
                 }
                 SupportView.MAP -> {
                     map = withContext(Dispatchers.IO) {
@@ -65,9 +72,10 @@ internal fun LocalSupportDialog(view: SupportView, engine: OperationsSupportEngi
             map = null
             volumes = null
             tools = null
+            integrity = null
             onEvidence(when (view) {
                 SupportView.MAP -> latest.copy(usbNodes = null, mountedRemovable = null)
-                SupportView.TOOLS -> latest.copy(toolsPresent = null)
+                SupportView.TOOLS -> latest.copy(toolsPresent = null, toolsVerified = null)
                 SupportView.HELP -> latest.copy(helpTopics = null)
             })
         } finally { busy = false }
@@ -95,8 +103,15 @@ internal fun LocalSupportDialog(view: SupportView, engine: OperationsSupportEngi
                         val label = if (tool.availability == DependencyAvailability.BUILTIN_READY)
                             "Executable present" else "Missing or not executable"
                         Text(tool.displayName + " · " + label)
+                        Text(when (integrity?.get(tool.toolId)) {
+                            BundledToolIntegrity.VERIFIED -> "Matches packaged SHA-256 manifest"
+                            BundledToolIntegrity.MISMATCH -> "Checksum mismatch — do not use"
+                            BundledToolIntegrity.NOT_PRESENT -> "Executable unavailable"
+                            BundledToolIntegrity.UNREADABLE -> "File integrity could not be read"
+                            else -> "Checksum manifest unavailable"
+                        })
                     }
-                    Text("Local file check only. Versions, checksums and device access remain unverified.")
+                    Text("Offline byte check only. Versions, dependencies and device access remain unverified.")
                 }
                 SupportView.MAP -> {
                     val current = map
