@@ -294,6 +294,12 @@ import kotlinx.coroutines.withContext
    ProfessionalReportHistory(java.io.File(rootContext.noBackupFilesDir,"professional-reports"))
  }
  val professionalSupport=remember { OperationsSupportEngine() }
+ var supportView by remember { mutableStateOf<SupportView?>(null) }
+ var supportEvidence by remember { mutableStateOf(LocalSupportEvidence()) }
+ supportView?.let { view ->
+   LocalSupportDialog(view,professionalSupport,hw,runner,centralSnapshot,professionalHealth,
+     revision,{supportEvidence=it},supportEvidence,{supportView=null})
+ }
  var professionalReports by remember { mutableStateOf<List<SanitizedDiagnosticReport>?>(null) }
  var professionalReportBusy by remember { mutableStateOf(false) }
  var professionalReportReload by remember { mutableIntStateOf(0) }
@@ -593,6 +599,7 @@ import kotlinx.coroutines.withContext
     ProfessionalDevices(professionalRows,onScan={refresh++},onInspect=::inspectProfessionalDevice,
       onBluetoothScan={navigate("BLE");requestBle("scan")})
     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(8.dp)){
+      TextButton(onClick={supportView=SupportView.MAP}){Text("USB map")}
       TextButton(onClick={navigate("USB")}){Text("Open USB controls")}
       TextButton(onClick={navigate("BLE")}){Text("Open Bluetooth controls")}
     }
@@ -600,6 +607,8 @@ import kotlinx.coroutines.withContext
   "Professional Tools" -> {
     // These links retain all the existing specialized workspaces; none executes a hardware command.
     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(4.dp)){
+      TextButton(onClick={supportView=SupportView.HELP}){Text("Offline help")}
+      TextButton(onClick={supportView=SupportView.TOOLS}){Text("Bundled tools")}
       listOf("BLE","Root","W960T","USB Control","Intelligence","Command Center","Session History").forEach{target->
         TextButton(onClick={navigate(target)}){Text(target)}
       }
@@ -673,7 +682,7 @@ import kotlinx.coroutines.withContext
             learningCount=learningEvidence?.let{currentLearningCount(it.first,it.second,it.third,centralSnapshot,auditOwner)},
             offlineCheck=archiveCheck,
             registeredEngines=professionalHealthController.registeredEngineCount,
-            workspaceReads=workspaceReads.keys.toSet()
+            workspaceReads=workspaceReads.keys.toSet(),support=supportEvidence
           )){auditOpen=false}
         }
         Text("Refresh checks available service adapters only; physical diagnostics require their existing workspaces.")
