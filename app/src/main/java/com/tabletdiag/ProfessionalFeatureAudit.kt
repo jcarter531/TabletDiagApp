@@ -17,7 +17,8 @@ internal data class ProfessionalAuditInputs(
     val offlineCheck: OfflineArchiveCheck? = null,
     val registeredEngines: Int? = null,
     val workspaceReads: Set<WorkspaceReadEvidence> = emptySet(),
-    val support: LocalSupportEvidence = LocalSupportEvidence()
+    val support: LocalSupportEvidence = LocalSupportEvidence(),
+    val guidanceSnapshotVerified: Boolean = false
 ) {
     init {
         require(freshComponents >= 0)
@@ -103,6 +104,11 @@ internal suspend fun professionalFeatureAudit(input: ProfessionalAuditInputs, no
             input.healthInitialized && count == expected,
             "$count of $expected engine IDs registered. Registration alone does not verify hardware.",
             if (!input.healthInitialized) "Health initialization is incomplete." else "Some engines have no registered adapter."))
+    }
+    if (input.guidanceSnapshotVerified) {
+        audit.registerBackendEvidence("configuration-snapshots", FeatureBackendEvidence(true, false,
+            "A local guidance snapshot passed checksum and scope verification.",
+            "Only the app guidance preference was captured. Device configuration remains unverified."))
     }
     val support = input.support
     support.helpTopics?.let { count ->
