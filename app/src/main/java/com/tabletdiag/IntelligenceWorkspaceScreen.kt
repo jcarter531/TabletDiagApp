@@ -207,7 +207,7 @@ fun IntelligenceWorkspaceScreen(
     }
 
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text("StudioBox 2.6 · Autonomous Discovery", style = MaterialTheme.typography.titleLarge)
+        Text("StudioBox 3.0 · Autonomous Discovery", style = MaterialTheme.typography.titleLarge)
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text("Hardware: " + capability)
@@ -243,15 +243,15 @@ fun IntelligenceWorkspaceScreen(
         Text("Read-only usage query (choose a query supported by your device)")
         Row {
             listOf("help","?","custom ?").forEach { q ->
-                TextButton(enabled = !busy && !pendingLearning,onClick = { query = q }) {
+                TextButton(enabled = !busy && !pendingLearning && pending == null,onClick = { query = q }) {
                     Text(if (query == q) "✓ " + q else q)
                 }
             }
         }
-        TextButton(enabled = !busy && !pendingLearning,onClick = {
+        TextButton(enabled = !busy && !pendingLearning && pending == null,onClick = {
             ending = CommandLineEnding.values()[(ending.ordinal + 1) % CommandLineEnding.values().size]
         }) { Text("Line ending: " + ending.name) }
-        OutlinedButton(enabled = learningReady && !busy && query in setOf("help","?","custom ?"),
+        OutlinedButton(enabled = learningReady && !busy && !pendingLearning && pending == null && query in setOf("help","?","custom ?"),
             onClick = { pendingBinding = binding; pendingRecord = snapshot?.record; pendingLearning = true }) { Text("Learn Commands") }
         Text("W960T documented read-only verification (select only for a known W960T target)")
         listOf("Custom CheckVersion" to "1. Verify firmware version",
