@@ -47,7 +47,7 @@ class StudioBox30ShellController(
     private val refreshAction = RecoveryActionType.REFRESH_DETECTION_AND_PERMISSIONS
     private val recoverySupervisor = RecoverySupervisor(
         incidents = incidentEngine,
-        uncertainOperationId = { sessionSnapshot.value.uncertainInFlightOperationId },
+        uncertainOperationId = { sessionSnapshot.value.uncertainInFlightOperationId ?: coordinator.transportObservation.value.uncertainWriteId },
         adapters = mapOf(refreshAction to object : SafeRecoveryAdapter {
             override suspend fun performInternalMaintenance(action: RecoveryActionType): Boolean {
                 if (action != refreshAction || !recoveryAllowed()) return false
@@ -68,9 +68,7 @@ class StudioBox30ShellController(
 
     private fun recoveryAllowed(): Boolean {
         val s = sessionSnapshot.value
-        return !closed && !s.isOperationInFlight &&
-            s.uncertainInFlightOperationId == null &&
-            s.authorizationState != CentralAuthorizationState.ARMED &&
+        return !closed && recheckSafe(s,coordinator.transportObservation.value) &&
             coordinator.state().authorization == StudioBox25Coordinator.Authorization.LOCKED
     }
 
@@ -141,8 +139,24 @@ class StudioBox30ShellController(
     suspend fun onTriggerSafeRecovery(incidentId: String): RecoveryAttemptRecord =
         lifecycle.withLock {
             initializeInternal()
-            recoverySupervisor.recover(incidentId, refreshAction,
-                destructiveOrStateChanging = !recoveryAllowed())
+            recoverLocked(incidentId)
+        }
+
+    internal suspend fun recheckIncident(selected: HardwareIncident): RecoveryAttemptRecord? =
+        lifecycle.withLock {
+            initializeInternal()
+            val current = incidentSnapshot.value.incidents.firstOrNull { it.incidentId == selected.incidentId }
+            if (current == null || current != selected || !recoveryAllowed() ||
+                recheckBlock(current,sessionSnapshot.value,coordinator.transportObservation.value,
+                    recoverySnapshot.value,System.currentTimeMillis()) != null) return@withLock null
+            recoverLocked(current.incidentId)
+        }
+
+    private suspend fun recoverLocked(incidentId: String): RecoveryAttemptRecord =
+        recoverySupervisor.recover(incidentId, refreshAction,
+            destructiveOrStateChanging = !recoveryAllowed()).also { result ->
+            if (result.outcome == RecoveryOutcome.DEFERRED_COOLDOWN)
+                incidentEngine.finishUnverifiedCheck(incidentId)
         }
 
     /** Shared coordinators and central session controller remain host-owned. */
@@ -161,4 +175,29 @@ class StudioBox30ShellController(
             Unit
         }
     }
+}
+
+internal fun recheckSafe(state: CentralSessionSnapshot, owner: TransportOwnerObservation): Boolean =
+    !state.isOperationInFlight && state.uncertainInFlightOperationId == null &&
+        state.authorizationState != CentralAuthorizationState.ARMED &&
+        !owner.gateArmed && owner.activeWriteId == null && owner.uncertainWriteId == null
+
+internal fun recheckBlock(incident: HardwareIncident, state: CentralSessionSnapshot,
+    owner: TransportOwnerObservation, recovery: RecoverySnapshot, now: Long): String? = when {
+    incident.resolutionState == IncidentResolutionState.RESOLVED -> "Already resolved."
+    incident.resolutionState == IncidentResolutionState.ESCALATED_MANUAL ||
+        incident.incidentId in recovery.manualEscalationIncidentIds -> "Manual review required."
+    incident.sessionId != null && incident.sessionId != state.sessionId -> "Incident belongs to another session."
+    !recheckSafe(state,owner) -> "Disarm writes and verify any pending delivery first."
+    now < (recovery.nextEligibleEpochMs[incident.incidentId] ?: 0L) -> "Waiting for the retry cooldown."
+    else -> null
+}
+
+internal fun RecoveryAttemptRecord.checkMessage(): String = when (outcome) {
+    RecoveryOutcome.SUCCEEDED_VERIFIED -> "Fresh health verification passed."
+    RecoveryOutcome.DEFERRED_COOLDOWN -> "Attempt $attemptNumber. Resolution unverified. No automatic retry."
+    RecoveryOutcome.BLOCKED_MAX_RETRIES -> "Retry limit reached. Review manually."
+    RecoveryOutcome.BLOCKED_UNSAFE_OR_DESTRUCTIVE -> "Recheck blocked by safety checks."
+    RecoveryOutcome.BLOCKED_UNCERTAIN_WRITE_PENDING -> "Delivery uncertain. Verify manually before continuing."
+    RecoveryOutcome.FAILED_ESCALATED_MANUAL -> "Resolution unverified. Manual review required."
 }

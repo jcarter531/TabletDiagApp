@@ -213,6 +213,15 @@ class IncidentDetectionEngine(
                     }))
             }
         }
+    /** A passive recheck has finished without proof of resolution. Preserve newer transitions. */
+    internal suspend fun finishUnverifiedCheck(id: String) = mutate { _ ->
+        val entry = records.entries.firstOrNull { it.value.incidentId == id }
+        if (entry != null && entry.value.resolutionState == IncidentResolutionState.RECOVERING) {
+            entry.setValue(entry.value.copy(resolutionState = IncidentResolutionState.OPEN,
+                recoveryStatus = "Service recheck ended without verification"))
+        }
+    }
+
     suspend fun markRecovering(incidentId: String, detail: String) =
         transition(incidentId, IncidentResolutionState.RECOVERING, detail)
     suspend fun resolveIncident(incidentId: String, resolutionDetail: String) =
