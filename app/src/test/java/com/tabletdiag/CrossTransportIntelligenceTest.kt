@@ -31,7 +31,13 @@ class CrossTransportIntelligenceTest {
  @Test fun attachmentNonce() { assertTrue(source("UsbHardwareManager").contains("attachmentNonces.remove(WriteGate.identity(d))")) }
  @Test fun verifiedFraming() { assertTrue(source("SerialConsoleManager").contains("profile.framing.confidence != IntelligenceConfidence.Verified")) }
  @Test fun noGuess() { assertTrue(source("SerialConsoleManager").contains("if (framing == null")) }
- @Test fun verifiedConnect() { assertTrue(source("SerialConsoleManager").contains("connect(d,framing)")) }
+ @Test fun verifiedConnect() {
+  val manager=source("SerialConsoleManager")
+  assertTrue(manager.contains("connect(d,framing,portIndex)"))
+  assertTrue(manager.contains("resolveSerialPortIndex(driver.ports.size,portIndex)"))
+  assertTrue(manager.contains("driver.ports[selectedPort]"))
+  assertFalse(manager.contains("driver.ports.first()"))
+ }
  @Test fun blePassive() { assertTrue(source("SerialConsoleManager").contains("passiveDiscovery.inspectBle(identity,g.services)")) }
  @Test fun bleGeneration() { assertTrue(source("SerialConsoleManager").contains("g !== gatt || token != generation")) }
  @Test fun bleSubscription() { assertTrue(source("SerialConsoleManager").contains("engine.notificationCompleted(token, d.uuid, s, s == 0)")) }
