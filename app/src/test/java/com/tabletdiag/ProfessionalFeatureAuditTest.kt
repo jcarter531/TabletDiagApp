@@ -89,4 +89,110 @@ class ProfessionalFeatureAuditTest {
     @Test fun activeOwnerDoesNotCertifyUnopenedTerminal() {
         assertEquals(missing, status(empty.copy(serialConnected = true), "serial-hex"))
     }
+
+    @get:org.junit.Rule val folder = org.junit.rules.TemporaryFolder()
+    private val now = 100000L
+    private val archive get() = java.io.File(folder.root, "Offline_Intelligence_v3.json")
+    private fun record(id:String="private-id",schema:Int=3,revalidate:Boolean=true,
+        commands:Set<String> = linkedSetOf("a","b"), checksum:String?=null,
+        adapter:String?="private-adapter",family:String?="family",
+        errors:List<String> = listOf("private error")):DeviceFingerprintRecord {
+        fun build(h:String)=DeviceFingerprintRecord(id,schema,"10C4:EA60",adapter,family,"v1","ASCII",
+            "115200 8N1","115200 8N1",commands,setOf("private capability"),errors,
+            listOf("private recovery"),"private provenance",listOf("private limitation"),h,now,revalidate)
+        return build(checksum ?: build("").computeCanonicalSha256())
+    }
+
+    @Test fun absentArchiveDoesNotCreateStorage() = runBlocking {
+        val root = java.io.File(folder.root, "absent")
+        assertEquals(OfflineArchiveCheck.ABSENT, DeviceIntelligenceDatabase(root).inspectOfflineArchive())
+        assertFalse(root.exists())
+    }
+
+    @Test fun emptyArchiveDoesNotProvePersistence() = runBlocking {
+        archive.writeText("""{"schemaVersion":3,"records":[]}""")
+        assertEquals(OfflineArchiveCheck.EMPTY, DeviceIntelligenceDatabase(folder.root).inspectOfflineArchive())
+    }
+
+    @Test fun validArchiveRemainsByteIdenticalAndDoesNotActivateProfile() = runBlocking {
+        DeviceIntelligenceDatabase(folder.root).saveFingerprint(record())
+        val bytes = archive.readBytes()
+        val db = DeviceIntelligenceDatabase(folder.root)
+        assertEquals(OfflineArchiveCheck.VERIFIED, db.inspectOfflineArchive())
+        assertArrayEquals(bytes, archive.readBytes())
+        assertTrue(db.intelligenceSnapshot.value.records.isEmpty())
+        assertNull(db.intelligenceSnapshot.value.activeRevalidatedProfile)
+    }
+
+    @Test fun corruptedFingerprintRemainsUntouched() = runBlocking {
+        DeviceIntelligenceDatabase(folder.root).saveFingerprint(record())
+        archive.writeText(archive.readText().replace("private-id","changed-id"))
+        val bytes = archive.readBytes()
+        assertEquals(OfflineArchiveCheck.UNVERIFIED, DeviceIntelligenceDatabase(folder.root).inspectOfflineArchive())
+        assertArrayEquals(bytes, archive.readBytes())
+    }
+
+    @Test fun legacyArchiveNeverMigratesDuringAudit() = runBlocking {
+        val legacy = """{"schemaVersion":2,"records":[]}"""
+        archive.writeText(legacy)
+        assertEquals(OfflineArchiveCheck.UNVERIFIED, DeviceIntelligenceDatabase(folder.root).inspectOfflineArchive())
+        assertEquals(legacy, archive.readText())
+    }
+
+    @Test fun quarantinedArchiveIsNotReady() = runBlocking {
+        archive.writeText("""{"schemaVersion":3,"records":[],"quarantinedCount":1}""")
+        assertEquals(OfflineArchiveCheck.UNVERIFIED, DeviceIntelligenceDatabase(folder.root).inspectOfflineArchive())
+    }
+
+    @Test fun offlineEvidenceRequiresVerifiedRecords() {
+        for (result in OfflineArchiveCheck.values()) {
+            assertEquals(if (result == OfflineArchiveCheck.VERIFIED) ready else degraded,
+                status(empty.copy(offlineCheck = result), "offline-intelligence"))
+        }
+    }
+
+    @Test fun learningRejectsReplacementSessions() {
+        assertNull(currentLearningCount("b", "other", 1, connected, owner))
+        assertNull(currentLearningCount("other", "s", 1, connected, owner))
+        assertEquals(2, currentLearningCount("b", "s", 2, connected, owner))
+    }
+
+    @Test fun learningDropsDisconnectedEvidence() {
+        assertNull(currentLearningCount("b","s",1,connected,owner.copy(transportReady = false)))
+    }
+
+    @Test fun emptyResponseDoesNotCertifyLearning() {
+        assertEquals(degraded, status(serial.copy(learningCount = 0), "command-learning"))
+    }
+
+    @Test fun candidatesDoNotGrantDynamicExecution() {
+        val input = serial.copy(learningCount = 2)
+        assertEquals(ready, status(input, "command-learning"))
+        assertEquals(missing, status(input, "dynamic-control-write"))
+        assertEquals(missing, status(input, "dynamic-controls"))
+    }
+
+    @Test fun uncertaintySuppressesLearningReadiness() {
+        val input = serial.copy(learningCount = 2)
+        assertEquals(degraded, status(input.copy(deliveryUncertain = true), "command-learning"))
+        assertEquals(degraded, status(input.copy(writePending = true), "command-learning"))
+    }
+
+    @Test fun partialRegistryReportsMissingAdapters() {
+        assertEquals(degraded, status(empty.copy(healthInitialized = true, registeredEngines = 6), "service-registry"))
+    }
+
+    @Test fun completeRegistryRequiresInitialization() {
+        val input = empty.copy(registeredEngines = EngineId.values().size)
+        assertEquals(degraded, status(input, "service-registry"))
+        assertEquals(ready, status(input.copy(healthInitialized = true), "service-registry"))
+    }
+
+    @Test fun threeAdditionalEvidenceSourcesLeaveNineteenUnverified() {
+        val input = serial.copy(visited = ProfessionalDestination.values().toSet(), toolsBound = true,
+            healthInitialized = true, freshComponents = 1, reportsLoaded = true, reportGenerated = true,
+            sessionObserved = true, learningCount = 1, offlineCheck = OfflineArchiveCheck.EMPTY, registeredEngines = 6)
+        assertEquals(19, audit(input).stubViolationCount)
+        assertFalse(audit(input).isReleaseReady)
+    }
 }
