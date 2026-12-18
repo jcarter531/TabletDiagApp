@@ -283,20 +283,23 @@ def main():
     device = Emulator(args.adb, args.out)
     evidence = {"commit": args.commit, "build_run": args.build_run,
                 "apk_sha256": hashlib.sha256(args.apk.read_bytes()).hexdigest(),
-                "device": SERIAL, "screens": [], "capture_errors": [], "status": "incomplete"}
+                "device": SERIAL, "screens": [], "compact_navigation": [],
+                "capture_errors": [], "status": "incomplete"}
     manifest = args.out / "visual-evidence.json"
 
     def save():
         evidence["system_hint_dismissals"] = device.system_hint_dismissals
         manifest.write_text(json.dumps(evidence, indent=2) + "\n")
 
-    def capture(name, heading, wide=True):
+    def capture(name, heading, wide=True, expected_size=(1920, 1200)):
         result = device.capture(name, heading, wide)
         evidence["screens"].append(result)
         save()
+        if (result["width"], result["height"]) != expected_size:
+            evidence["capture_errors"].append(f"Unexpected screenshot dimensions: {name}")
         if not result["landscape"] or not result["heading_observed"]:
             evidence["capture_errors"].append(f"Expected visible landscape heading not found: {name}")
-            save()
+        save()
 
     save()
     try:
@@ -324,7 +327,20 @@ def main():
         # to switch to the constrained landscape acceptance case.
         device.run("shell", "wm", "size", "960x640")
         device.restart()
-        capture("09-dashboard-narrow-landscape", "Hardware and session overview", wide=False)
+        capture("09-dashboard-narrow-landscape", "Hardware and session overview", wide=False,
+                expected_size=(960, 640))
+        for selected, destination in (("Dashboard", "Devices"), ("Devices", "Dashboard")):
+            try:
+                result = device.navigate_compact(selected, destination)
+                evidence["compact_navigation"].append(result)
+                save()
+                capture("11-narrow-devices" if destination == "Devices" else "12-narrow-dashboard-return",
+                        "Devices" if destination == "Devices" else "Hardware and session overview",
+                        wide=False, expected_size=(960, 640))
+            except Exception as exc:
+                evidence["capture_errors"].append(f"Compact {selected} to {destination}: {exc}")
+                save()
+                break
         device.run("shell", "wm", "size", "1920x1200")
         device.run("shell", "settings", "put", "system", "font_scale", "1.3")
         device.restart()
