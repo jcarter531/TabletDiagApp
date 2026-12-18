@@ -47,6 +47,33 @@ def named_nodes(xml, name):
             if node.get("text") == name or node.get("content-desc") == name]
 
 
+def immersive_hint_point(xml):
+    """Recognize the exact Android full-screen tutorial, never a generic OK dialog."""
+    root = ET.fromstring(xml)
+    nodes = list(root.iter("node"))
+    titles = [n for n in nodes if n.get("package") == "android"
+              and n.get("resource-id") == "android:id/immersive_cling_title"
+              and n.get("text") == "Viewing full screen"]
+    buttons = [n for n in nodes if n.get("package") == "android"
+               and n.get("resource-id") == "android:id/ok"
+               and n.get("class") == "android.widget.Button"
+               and n.get("text") == "Got it"
+               and n.get("clickable") == "true" and n.get("enabled") == "true"]
+    if len(titles) != 1 or len(buttons) != 1:
+        return None
+    return node_center(buttons[0])
+
+
+def app_window_ready(xml):
+    """An app can be resumed behind a system dialog. Require the active UI tree."""
+    root = ET.fromstring(xml)
+    windows = list(root.findall("node"))
+    return (len(windows) == 1 and windows[0].get("package") == PACKAGE
+            and any(n.get("package") == PACKAGE
+                    and (n.get("text") or n.get("content-desc"))
+                    and node_center(n) is not None for n in windows[0].iter("node")))
+
+
 def sidebar_point(xml, name, width, height):
     if name not in DESTINATIONS:
         raise ValueError("Only top-level navigation is permitted")
