@@ -175,6 +175,22 @@ class VisualEvidenceTests(unittest.TestCase):
                     device.navigate_compact("Dashboard", "Devices")
             device.run.assert_called_once_with("shell", "input", "tap", 124, 49)
 
+    def test_display_verification_requires_exact_size_font_and_density(self):
+        with TemporaryDirectory() as temp:
+            device = Emulator("adb", Path(temp))
+            device.screenshot = Mock(return_value=(png(960, 640), (960, 640)))
+            device.run = Mock(side_effect=["1.0\n", "Physical density: 320\nOverride density: 240\n"])
+            self.assertEqual({"width": 960, "height": 640, "font_scale": 1.0, "density_dpi": 240},
+                             device.verify_display(960, 640, 1.0))
+            for scale, density, size in (
+                    ("1.3", "Override density: 240", (960, 640)),
+                    ("1.0", "Physical density: 320", (960, 640)),
+                    ("1.0", "Override density: 240", (1920, 1200))):
+                device.screenshot = Mock(return_value=(png(*size), size))
+                device.run = Mock(side_effect=[scale, density])
+                with self.assertRaises(RuntimeError):
+                    device.verify_display(960, 640, 1.0)
+
     def test_foreground_requires_resumed_app_not_activity_history(self):
         self.assertTrue(foreground_is_app("topResumedActivity=ActivityRecord{ com.tabletdiag/.MainActivity }"))
         self.assertFalse(foreground_is_app("ActivityRecord{ com.tabletdiag/.MainActivity }\n"

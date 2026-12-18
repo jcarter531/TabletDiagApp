@@ -219,6 +219,15 @@ class Emulator:
         time.sleep(5)
         self.foreground()
 
+    def verify_display(self, width, height, font_scale):
+        _, actual_size = self.screenshot()
+        actual_scale = self.run("shell", "settings", "get", "system", "font_scale").strip()
+        density = self.run("shell", "wm", "density")
+        observed_density = re.findall(r"(?:Physical|Override) density:\s*(\d+)", density)
+        if actual_size != (width, height) or float(actual_scale) != font_scale or not observed_density or observed_density[-1] != "240":
+            raise RuntimeError("Emulator display does not match requested acceptance configuration")
+        return {"width": width, "height": height, "font_scale": float(actual_scale), "density_dpi": 240}
+
     def navigate(self, name):
         xml = self.ready_window()
         _, (width, height) = self.screenshot()
@@ -283,7 +292,7 @@ def main():
     device = Emulator(args.adb, args.out)
     evidence = {"commit": args.commit, "build_run": args.build_run,
                 "apk_sha256": hashlib.sha256(args.apk.read_bytes()).hexdigest(),
-                "device": SERIAL, "screens": [], "compact_navigation": [],
+                "device": SERIAL, "screens": [], "compact_navigation": [], "display_configurations": [],
                 "capture_errors": [], "status": "incomplete"}
     manifest = args.out / "visual-evidence.json"
 
@@ -301,6 +310,10 @@ def main():
             evidence["capture_errors"].append(f"Expected visible landscape heading not found: {name}")
         save()
 
+    def verify_display(width, height, font_scale):
+        evidence["display_configurations"].append(device.verify_display(width, height, font_scale))
+        save()
+
     save()
     try:
         if device.run("shell", "getprop", "sys.boot_completed").strip() != "1":
@@ -315,6 +328,7 @@ def main():
         device.run("shell", "wm", "density", "240")
         device.run("shell", "settings", "put", "system", "font_scale", "1.0")
         device.restart()
+        verify_display(1920, 1200, 1.0)
         capture("01-dashboard", "Dashboard")
         for index, name in enumerate(DESTINATIONS[1:], 2):
             try:
@@ -327,6 +341,7 @@ def main():
         # to switch to the constrained landscape acceptance case.
         device.run("shell", "wm", "size", "960x640")
         device.restart()
+        verify_display(960, 640, 1.0)
         capture("09-dashboard-narrow-landscape", "Hardware and session overview", wide=False,
                 expected_size=(960, 640))
         for selected, destination in (("Dashboard", "Devices"), ("Devices", "Dashboard")):
@@ -344,6 +359,7 @@ def main():
         device.run("shell", "wm", "size", "1920x1200")
         device.run("shell", "settings", "put", "system", "font_scale", "1.3")
         device.restart()
+        verify_display(1920, 1200, 1.3)
         capture("10-dashboard-large-text", "Dashboard")
         if evidence["capture_errors"]:
             raise RuntimeError("One or more visual captures require review: "
