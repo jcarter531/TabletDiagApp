@@ -1,6 +1,8 @@
 package com.tabletdiag
 
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
+import java.io.File
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -80,5 +82,65 @@ class StudioBoxProfessionalDesignTest {
         val long="X".repeat(160)
         assertEquals("X".repeat(80)+" • saved metadata, revalidation required",
             professionalSavedProfileLabel(savedProfile(long)))
+    }
+
+    @Test fun professionalTextMeetsMinimumContrastOnDarkSurfaces() {
+        val backgrounds = listOf(t.Background, t.Sidebar, t.Panel, t.RaisedPanel)
+        val foregrounds = listOf(t.TextPrimary, t.TextSecondary, t.Unavailable)
+        backgrounds.forEach { bg ->
+            foregrounds.forEach { fg ->
+                val ratio = (fg.luminance() + 0.05f) / (bg.luminance() + 0.05f)
+                assertTrue("Insufficient contrast: $ratio", ratio >= 4.5f)
+            }
+        }
+    }
+    @Test fun dashboardUsesFourColumnsAtWideContentWidth() {
+        assertEquals(4, professionalDashboardColumns(640f, 1f))
+        assertEquals(4, professionalDashboardColumns(1000f, 1f))
+    }
+    @Test fun dashboardUsesTwoColumnsAtMediumContentWidth() {
+        assertEquals(2, professionalDashboardColumns(320f, 1f))
+        assertEquals(2, professionalDashboardColumns(639f, 1f))
+    }
+    @Test fun dashboardUsesOneColumnOnNarrowContentWidth() {
+        assertEquals(1, professionalDashboardColumns(319f, 1f))
+    }
+    @Test fun dashboardReducesColumnsForLargeSystemFonts() {
+        assertEquals(2, professionalDashboardColumns(640f, 1.5f))
+        assertEquals(1, professionalDashboardColumns(400f, 2f))
+        assertEquals(4, professionalDashboardColumns(640f, 0.85f))
+    }
+    @Test fun transportLabelsAreReadableWithoutImplyingVerifiedIdentity() {
+        assertEquals("Offline only", professionalCapabilityLabel("OFFLINE_ONLY"))
+        assertEquals("USB attached · unverified", professionalCapabilityLabel("USB_CONNECTED_UNVERIFIED"))
+        assertEquals("USB permission required", professionalCapabilityLabel("USB_PERMISSION_MISSING"))
+        assertEquals("USB serial ready", professionalCapabilityLabel("USB_SERIAL_READY"))
+        assertEquals("Bluetooth ready", professionalCapabilityLabel("BLE_READY"))
+        assertEquals("Bluetooth connecting", professionalCapabilityLabel("BLE_CONNECTING"))
+        assertEquals("Bluetooth permission required", professionalCapabilityLabel("BLE_PERMISSION_MISSING"))
+        assertEquals("Unknown capability", professionalCapabilityLabel("Unknown capability"))
+    }
+    @Test fun sessionLabelsDistinguishConnectionAndAuthorization() {
+        assertEquals("Disconnected", professionalConnectionLabel(CentralConnectionState.DISCONNECTED))
+        assertEquals("Connected", professionalConnectionLabel(CentralConnectionState.CONNECTED))
+        assertEquals("Fault detected", professionalConnectionLabel(CentralConnectionState.FAULTED))
+        assertEquals("Disarmed", professionalAuthorizationLabel(CentralAuthorizationState.DISARMED))
+        assertEquals("Armed", professionalAuthorizationLabel(CentralAuthorizationState.ARMED))
+        assertEquals("Revoked", professionalAuthorizationLabel(CentralAuthorizationState.REVOKED))
+    }
+    private fun designSource(name: String): String {
+        val path = "src/main/java/com/tabletdiag/$name.kt"
+        return listOf(File(path), File("app", path)).first { it.isFile }.readText()
+    }
+    @Test fun darkThemeAndPanelsProvideReadableDefaultContentColor() {
+        assertTrue(designSource("StudioBoxProfessionalTheme").contains("LocalContentColor provides t.TextPrimary"))
+        assertTrue(designSource("StudioBoxProfessionalComponents").contains("LocalContentColor provides t.TextPrimary"))
+    }
+    @Test fun dashboardUsesResponsiveRowsRatherThanHorizontalMetricScroll() {
+        val dashboard = designSource("ProfessionalDashboard")
+        assertTrue(dashboard.contains("professionalDashboardColumns(maxWidth.value, fontScale)"))
+        assertTrue(dashboard.contains("Modifier.weight(1f).fillMaxHeight()"))
+        assertFalse(dashboard.contains("horizontalScroll"))
+        assertTrue(designSource("StudioBoxProfessionalComponents").contains("measuredValue ?: \"Unavailable\""))
     }
 }

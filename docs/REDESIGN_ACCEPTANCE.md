@@ -52,3 +52,16 @@ Scan for known BLE peripherals on an authorized tablet. Confirm the device list 
 ## Recovery checkpoint
 
 Keep the source archive, workflow link, commit SHA, APK digest, signer fingerprint, and verification manifest. To recover, inspect the authorized repository branch and restore from the exact certified Git commit in an isolated workspace. Re-run the exact regression and protected-overlay checks; build and verify the APK again. Do not overwrite a user's configuration, rearm writes, replay device operations, force-push protected branches, or reuse an uncertain hardware operation.
+
+
+## Dashboard visual regression acceptance (tablet and phone)
+
+Use the installed candidate, not a generated preview. Capture the Dashboard in landscape and portrait, then repeat with increased Android font size. Verify that:
+
+- All default text on the navy surfaces and panel bodies is readable; muted text remains legible.
+- The inventory cards occupy the available width, align within each row, and show an explicit readable "Unavailable" for unknown counts (never a fabricated zero).
+- Connected devices, System health, Quick tools and Recent activity fit in the viewport or are reachable by vertical scrolling, without sideways scrolling the dashboard metrics.
+- Navigation search, Activity and the Bluetooth permission/status action fit without obscuring the dashboard. Open the permission prompt only through the existing action.
+- All eight destination actions, scan, more tools, back/forward, and the persistent disarm action remain reachable. Confirm status labels still distinguish observed inventory, transport readiness, unverified targets, authorization, and uncertain delivery.
+
+The contrast and responsive-breakpoint tests are source/model checks, not rendered screenshot approval. Record actual device screenshots and any remaining rendering defects before approving the visual redesign.
