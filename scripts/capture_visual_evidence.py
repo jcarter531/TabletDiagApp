@@ -327,6 +327,24 @@ class Emulator:
                 "menu_png": name + ".png",
                 "menu_png_sha256": hashlib.sha256(png).hexdigest()}
 
+    def exercise_filter(self, page, selected, destination):
+        xml = self.ready_window()
+        _, (width, height) = self.screenshot()
+        x, y = filter_transition_point(xml, page, selected, destination, width, height)
+        self.run("shell", "input", "tap", x, y)
+        time.sleep(1)
+        changed = self.ready_window()
+        file = "filter-" + page.lower() + "-" + destination.lower().replace(" ", "-")
+        (self.out / (file + ".xml")).write_bytes(changed)
+        png, size = self.screenshot()
+        (self.out / (file + ".png")).write_bytes(png)
+        self.foreground()
+        if size != (width, height):
+            raise RuntimeError("Display changed during local filter verification")
+        verify_filter_result(changed, page, destination, width, height)
+        return {"page": page, "from": selected, "to": destination, "png": file + ".png",
+                "png_sha256": hashlib.sha256(png).hexdigest(), "selection_and_content_verified": True}
+
     def capture(self, name, heading, wide=True):
         self.ready_window()
         png, (width, height) = self.screenshot()

@@ -241,6 +241,31 @@ class VisualEvidenceTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 verify_filter_result(xml, "Tools", "Diagnostic", 1920, 1200)
 
+    def test_filter_roundtrip_records_actual_selection_and_never_invokes_hardware(self):
+        with TemporaryDirectory() as temp:
+            device = Emulator("adb", Path(temp))
+            device.ready_window = Mock(side_effect=[filter_window("Devices", "All devices"),
+                                                   filter_window("Devices", "Bluetooth")])
+            device.screenshot = Mock(return_value=(png(1920, 1200), (1920, 1200)))
+            device.foreground = Mock()
+            device.run = Mock()
+            with patch("capture_visual_evidence.time.sleep"):
+                result = device.exercise_filter("Devices", "All devices", "Bluetooth")
+            self.assertTrue(result["selection_and_content_verified"])
+            self.assertEqual("Bluetooth", result["to"])
+            device.run.assert_called_once_with("shell", "input", "tap", 967, 534)
+            self.assertTrue((Path(temp) / "filter-devices-bluetooth.png").is_file())
+
+    def test_filter_does_not_tap_if_active_selection_is_unexpected(self):
+        with TemporaryDirectory() as temp:
+            device = Emulator("adb", Path(temp))
+            device.ready_window = Mock(return_value=filter_window("Devices", "USB"))
+            device.screenshot = Mock(return_value=(png(1920, 1200), (1920, 1200)))
+            device.run = Mock()
+            with self.assertRaises(ValueError):
+                device.exercise_filter("Devices", "All devices", "Bluetooth")
+            device.run.assert_not_called()
+
     def test_foreground_requires_resumed_app_not_activity_history(self):
         self.assertTrue(foreground_is_app("topResumedActivity=ActivityRecord{ com.tabletdiag/.MainActivity }"))
         self.assertFalse(foreground_is_app("ActivityRecord{ com.tabletdiag/.MainActivity }\n"
