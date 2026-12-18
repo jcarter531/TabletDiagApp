@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.Color
@@ -18,7 +19,7 @@ fun ProfessionalPanel(title: String, modifier: Modifier = Modifier, content: @Co
     Column(modifier.background(t.Panel, shape).border(t.BorderWidth, t.Border, shape).padding(t.PanelPadding),
         verticalArrangement = Arrangement.spacedBy(t.PanelGap)) {
         Text(title, style = MaterialTheme.typography.titleMedium, color = t.TextPrimary)
-        content()
+        CompositionLocalProvider(LocalContentColor provides t.TextPrimary) { content() }
     }
 }
 
@@ -53,7 +54,34 @@ fun ProfessionalAction(label: String, enabled: Boolean, onClick: () -> Unit, mod
 @Composable
 fun ProfessionalMetric(label: String, measuredValue: String?, modifier: Modifier = Modifier) {
     ProfessionalPanel(label, modifier) {
-        Text(measuredValue ?: "Unavailable", style = MaterialTheme.typography.headlineMedium,
+        Text(measuredValue ?: "Unavailable",
+            style = if (measuredValue == null) MaterialTheme.typography.bodyLarge else MaterialTheme.typography.headlineMedium,
             color = if (measuredValue == null) StudioBoxProfessionalTokens.Unavailable else StudioBoxProfessionalTokens.TextPrimary)
     }
+}
+
+/** Display only: never infer a connection or change an authorization state. */
+fun professionalCapabilityLabel(state: String): String = when (state) {
+    "OFFLINE_ONLY" -> "Offline only"
+    "USB_PERMISSION_MISSING" -> "USB permission required"
+    "USB_CONNECTED_UNVERIFIED" -> "USB attached · unverified"
+    "USB_SERIAL_READY" -> "USB serial ready"
+    "BLE_CONNECTING" -> "Bluetooth connecting"
+    "BLE_READY" -> "Bluetooth ready"
+    "BLE_PERMISSION_MISSING" -> "Bluetooth permission required"
+    else -> state
+}
+
+fun professionalConnectionLabel(state: CentralConnectionState): String = when (state) {
+    CentralConnectionState.DISCONNECTED -> "Disconnected"
+    CentralConnectionState.ATTACHING -> "Attaching"
+    CentralConnectionState.CONNECTED -> "Connected"
+    CentralConnectionState.DISCONNECTING -> "Disconnecting"
+    CentralConnectionState.FAULTED -> "Fault detected"
+}
+
+fun professionalAuthorizationLabel(state: CentralAuthorizationState): String = when (state) {
+    CentralAuthorizationState.DISARMED -> "Disarmed"
+    CentralAuthorizationState.ARMED -> "Armed"
+    CentralAuthorizationState.REVOKED -> "Revoked"
 }
