@@ -11,6 +11,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalConfiguration
 
 @Composable
 fun ProfessionalTopBar(query: String, onQueryChange: (String) -> Unit,
@@ -63,6 +64,13 @@ fun ProfessionalTopBar(query: String, onQueryChange: (String) -> Unit,
 fun professionalMatchingDestinations(query: String): List<ProfessionalDestination> =
     ProfessionalDestination.values().filter { it.label.contains(query.trim(), ignoreCase = true) }
 
+/** Keep all eight destinations within four rows where width and text size allow it. */
+fun professionalCompactMenuWidth(screenWidthDp: Int): Int =
+    (screenWidthDp - 24).coerceIn(1, 400)
+
+fun professionalCompactMenuColumns(menuWidthDp: Float, fontScale: Float): Int =
+    if (menuWidthDp / fontScale.coerceAtLeast(1f) >= 300f) 2 else 1
+
 /** The compact workspace menu is navigation only; it cannot authorize hardware operations. */
 @Composable
 fun ProfessionalCompactNavigationBar(
@@ -75,6 +83,8 @@ fun ProfessionalCompactNavigationBar(
 ) {
     val t = StudioBoxProfessionalTokens
     var expanded by remember { mutableStateOf(false) }
+    val menuWidth = professionalCompactMenuWidth(LocalConfiguration.current.screenWidthDp)
+    val columns = professionalCompactMenuColumns(menuWidth.toFloat(), LocalDensity.current.fontScale)
     fun closeMenu() { expanded = false; onQueryChange("") }
     Row(Modifier.fillMaxWidth().background(t.Sidebar).padding(horizontal = 12.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -83,18 +93,24 @@ fun ProfessionalCompactNavigationBar(
                 modifier = Modifier.heightIn(min = t.MinimumTouchTarget)) {
                 Text(selected.label + " ▾")
             }
-            DropdownMenu(expanded = expanded, onDismissRequest = { closeMenu() }) {
+            DropdownMenu(expanded = expanded, onDismissRequest = { closeMenu() },
+                modifier = Modifier.width(menuWidth.dp)) {
                 OutlinedTextField(query, onQueryChange, singleLine = true,
-                    modifier = Modifier.widthIn(max = 280.dp).padding(horizontal = 8.dp),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
                     label = { Text("Navigation search") })
                 val destinations = professionalMatchingDestinations(query)
                 if (destinations.isEmpty()) Text("No matching destinations",
                     modifier = Modifier.padding(12.dp), color = t.TextSecondary)
-                destinations.forEach { destination ->
-                    DropdownMenuItem(text = {
-                        Text(destination.label, color = if (destination == selected) t.Accent else t.TextPrimary)
-                    }, onClick = { onSelect(destination); closeMenu() },
-                        modifier = Modifier.heightIn(min = t.MinimumTouchTarget))
+                destinations.chunked(columns).forEach { group ->
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        group.forEach { destination ->
+                            DropdownMenuItem(text = {
+                                Text(destination.label, color = if (destination == selected) t.Accent else t.TextPrimary)
+                            }, onClick = { onSelect(destination); closeMenu() },
+                                modifier = Modifier.weight(1f).heightIn(min = t.MinimumTouchTarget))
+                        }
+                        repeat(columns - group.size) { Spacer(Modifier.weight(1f)) }
+                    }
                 }
             }
         }
