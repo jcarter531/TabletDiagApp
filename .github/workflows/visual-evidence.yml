@@ -1,0 +1,98 @@
+name: StudioBox Visual Evidence
+on:
+  push:
+    branches: [3.0-ui-redesign]
+    paths:
+      - '.github/workflows/visual-evidence.yml'
+      - 'scripts/boot_visual_emulator.sh'
+      - 'scripts/capture_visual_evidence.py'
+      - 'scripts/test_capture_visual_evidence.py'
+      - 'app/src/main/java/com/tabletdiag/Professional*.kt'
+      - 'app/src/main/java/com/tabletdiag/StudioBoxProfessional*.kt'
+      - 'app/src/main/java/com/tabletdiag/DashboardScreen.kt'
+      - 'app/src/main/java/com/tabletdiag/MainActivity.kt'
+      - 'app/src/main/AndroidManifest.xml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  visual-evidence:
+    if: github.ref_name == '3.0-ui-redesign'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test evidence parsing and validate boot script
+        run: |
+          python3 -m unittest discover -s scripts -p 'test_capture_visual_evidence.py' -v
+          bash -n scripts/boot_visual_emulator.sh
+      - name: Resolve the successful Build APK run for this exact source revision
+        id: build
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p visual-evidence
+          printf 'Source commit: %s\n' "$GITHUB_SHA" > visual-evidence/build.txt
+          for ((attempt=0; attempt<72; attempt++)); do
+            response=$(curl -fsS --retry 3 --retry-delay 2 \
+              -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+              --get "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/build-apk.yml/runs" \
+              --data-urlencode 'branch=3.0-ui-redesign' --data-urlencode "head_sha=$GITHUB_SHA" \
+              --data-urlencode 'event=push' --data-urlencode 'per_page=20')
+            row=$(jq -r --arg sha "$GITHUB_SHA" '.workflow_runs | map(select(.head_sha == $sha and .event == "push")) | sort_by(.run_number) | last // empty | "\(.id) \(.status) \(.conclusion // "-")"' <<< "$response")
+            if [[ -n "$row" ]]; then
+              read -r id status conclusion <<< "$row"
+              printf 'Build run %s: %s / %s\n' "$id" "$status" "$conclusion"
+              if [[ "$status" == completed ]]; then
+                [[ "$conclusion" == success ]] || { echo 'Exact APK build did not pass' >&2; exit 1; }
+                printf 'Build run: %s\n' "$id" >> visual-evidence/build.txt
+                printf 'run_id=%s\n' "$id" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            fi
+            sleep 10
+          done
+          echo 'No successful exact-revision APK build found within 12 minutes' >&2
+          exit 1
+      - uses: actions/download-artifact@v4
+        with:
+          name: StudioBox-Android-3.0-Dev
+          run-id: ${{ steps.build.outputs.run_id }}
+          github-token: ${{ github.token }}
+          path: visual-apk
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Boot isolated Android emulator
+        run: bash scripts/boot_visual_emulator.sh visual-evidence
+      - name: Install and capture actual StudioBox visual evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          apk=visual-apk/StudioBox-Android-3.0-Dev.apk
+          test -s "$apk"
+          python3 scripts/capture_visual_evidence.py \
+            --adb "$sdk/platform-tools/adb" --apk "$apk" --out visual-evidence \
+            --commit "$GITHUB_SHA" --build-run "${{ steps.build.outputs.run_id }}"
+      - name: Upload actual screenshots and diagnostic evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: StudioBox-Visual-Evidence
+          path: visual-evidence/
+          if-no-files-found: warn
+      - name: Stop the disposable emulator
+        if: always()
+        shell: bash
+        run: |
+          sdk="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          if [[ -x "$sdk/platform-tools/adb" ]]; then
+            "$sdk/platform-tools/adb" -s emulator-5554 emu kill || true
+          fi

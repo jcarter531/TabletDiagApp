@@ -56,7 +56,7 @@ Keep the source archive, workflow link, commit SHA, APK digest, signer fingerpri
 
 ## Dashboard visual regression acceptance (tablet and phone)
 
-Use the installed candidate, not a generated preview. Capture the Dashboard in landscape and portrait, then repeat with increased Android font size. Verify that:
+Use the installed candidate, not a generated preview. Capture the Dashboard in wide and narrow landscape layouts, then repeat with increased Android font size. The current MainActivity manifest explicitly locks orientation to sensorLandscape; portrait rendering is not an available mode in this candidate and must not be certified. Verify that:
 
 - All default text on the navy surfaces and panel bodies is readable; muted text remains legible.
 - The inventory cards occupy the available width, align within each row, and show an explicit readable "Unavailable" for unknown counts (never a fabricated zero).
@@ -65,3 +65,10 @@ Use the installed candidate, not a generated preview. Capture the Dashboard in l
 - All eight destination actions, scan, more tools, back/forward, and the persistent disarm action remain reachable. Confirm status labels still distinguish observed inventory, transport readiness, unverified targets, authorization, and uncertain delivery.
 
 The contrast and responsive-breakpoint tests are source/model checks, not rendered screenshot approval. Record actual device screenshots and any remaining rendering defects before approving the visual redesign.
+
+
+## Automated visual evidence (separate workflow)
+
+The **StudioBox Visual Evidence** workflow waits for the successful Build APK run on the exact same redesign commit and downloads its existing signed debug APK. It does not rebuild, modify, resign, or substitute an APK. It boots a disposable Android emulator with an explicitly located AVD, records reported ABIs, installs without automatically granting Bluetooth permissions, and captures the eight top-level destinations at tablet landscape size. It also attempts a narrow landscape dashboard and a larger-font dashboard. Each PNG is paired with UI hierarchy evidence, source/build identifiers and the APK hash.
+
+A successful capture only establishes that the expected page appeared on the emulator; contrast, alignment, clipping, scrolling, touch targets and physical transport functionality remain separate acceptance checks. If the emulator cannot boot, the exact APK cannot install (including an unsupported native ABI), or the expected page cannot be confirmed, the visual workflow fails and uploads available diagnostics. The independent APK build/certification result is unchanged. Do not replace failed visual evidence with mock UI or infer tablet acceptance from a build.
