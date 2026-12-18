@@ -6,6 +6,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 
 /** Host-supplied project data. A transport session is not automatically a project. */
@@ -57,6 +58,7 @@ fun ProfessionalWorkspace(
     onViewHistory: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
+    val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
     Column(modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text("Workspace", style = MaterialTheme.typography.headlineMedium)
         Text("Engineering workspace for device operations, analysis and development.")
@@ -66,7 +68,7 @@ fun ProfessionalWorkspace(
                 modifier = Modifier.heightIn(min = 48.dp)) { Text("Open Project") }
         }
         ProfessionalPanel(project?.let { "Project: " + it.name } ?: "Project context unavailable", Modifier.fillMaxWidth()) {
-            Text("Session: " + (snapshot.sessionId ?: "None"))
+            Text("Session: " + snapshot.sessionId.ifBlank { "None" })
             Text("Started: " + (project?.startedLabel ?: "Unavailable"))
             Text("Objective: " + (project?.objective ?: "Unavailable"))
             if (onNewProject == null || onOpenProject == null) Text("One or more project actions are currently unavailable; check the workspace status.")
@@ -74,10 +76,10 @@ fun ProfessionalWorkspace(
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             val devicePanel: @Composable (Modifier) -> Unit = { m ->
                 ProfessionalPanel("Device Context", m) {
-                    Text("Connection: " + snapshot.connectionState.name)
+                    Text("Connection: " + professionalConnectionLabel(snapshot.connectionState))
                     Text("Reported target: " + (snapshot.targetDeviceId ?: "None"))
                     Text("Interface: " + (snapshot.transportType ?: "Unavailable"))
-                    Text("Authorization: " + snapshot.authorizationState.name)
+                    Text("Authorization: " + professionalAuthorizationLabel(snapshot.authorizationState))
                     Text("Bridge identity does not establish downstream identity.", style = MaterialTheme.typography.bodySmall)
                 }
             }
@@ -93,17 +95,22 @@ fun ProfessionalWorkspace(
             }
             val controlsPanel: @Composable (Modifier) -> Unit = { m ->
                 ProfessionalPanel("Quick Controls", m) {
-                    ProfessionalWorkspaceQuickControl.values().toList().chunked(2).forEach { pair ->
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            pair.forEach { control ->
-                                ProfessionalAction(control.label, bindings.has(control.route),
-                                    { bindings.open(control.route) }, Modifier.weight(1f))
+                    BoxWithConstraints(Modifier.fillMaxWidth()) {
+                        val columns = if (maxWidth.value / fontScale >= 260f) 2 else 1
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            ProfessionalWorkspaceQuickControl.values().toList().chunked(columns).forEach { group ->
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    group.forEach { control ->
+                                        ProfessionalAction(control.label, bindings.has(control.route),
+                                            { bindings.open(control.route) }, Modifier.weight(1f))
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
-            if (maxWidth >= 840.dp) {
+            if (maxWidth.value / fontScale >= 840f) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     devicePanel(Modifier.weight(1f))
                     taskPanel(Modifier.weight(1f))
@@ -146,7 +153,7 @@ fun ProfessionalWorkspace(
                     ProfessionalAction("View All", onViewHistory != null, { onViewHistory?.invoke() })
                 }
             }
-            if (maxWidth >= 600.dp) {
+            if (maxWidth.value / fontScale >= 600f) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     task(Modifier.weight(1f))
                     history(Modifier.weight(1f))

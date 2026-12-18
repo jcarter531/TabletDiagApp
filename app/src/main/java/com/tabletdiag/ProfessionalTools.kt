@@ -7,6 +7,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 
 enum class ProfessionalToolCategory(val label: String) {
@@ -62,6 +63,12 @@ class ProfessionalToolBindings(routes: Map<ProfessionalToolRoute, () -> Unit>) {
     }
 }
 
+/** Preserve readable tool-card widths when Android text size increases. */
+fun professionalToolColumns(contentWidthDp: Float, fontScale: Float): Int {
+    val width = contentWidthDp / fontScale.coerceAtLeast(1f)
+    return if (width >= 840f) 3 else if (width >= 480f) 2 else 1
+}
+
 @Composable
 fun ProfessionalTools(
     bindings: ProfessionalToolBindings,
@@ -69,6 +76,7 @@ fun ProfessionalTools(
     modifier: Modifier = Modifier
 ) {
     var category by remember { mutableStateOf<ProfessionalToolCategory?>(null) }
+    val fontScale = LocalDensity.current.fontScale
     Column(modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text("Tools", style = MaterialTheme.typography.headlineMedium)
         Text("Advanced diagnostic, engineering and device management utilities")
@@ -79,12 +87,12 @@ fun ProfessionalTools(
             }
         }
         BoxWithConstraints(Modifier.fillMaxWidth()) {
-            val columns = if (maxWidth >= 840.dp) 3 else if (maxWidth >= 480.dp) 2 else 1
+            val columns = professionalToolColumns(maxWidth.value, fontScale)
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 professionalToolsFor(category).chunked(columns).forEach { group ->
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         group.forEach { tool ->
-                            ProfessionalPanel(tool.title, Modifier.weight(1f)) {
+                            ProfessionalPanel(tool.title, Modifier.weight(1f).fillMaxHeight()) {
                                 val status = evidence[tool] ?: ProfessionalStatus.UNAVAILABLE
                                 ProfessionalStatusLabel(if (status == ProfessionalStatus.UNAVAILABLE) "Evidence unavailable"
                                     else status.name.lowercase().replaceFirstChar { it.uppercase() }, status)
