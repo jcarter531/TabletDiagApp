@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Capture actual APK rendering on the named, disposable Android emulator.
 
-Only navigate the eight top-level pages. Do not arm writes, grant permissions,
-invoke hardware tools, or simulate devices. Keep failures visible in evidence.
+Only navigate the eight top-level pages and exercise local display filters.
+Do not arm writes, grant permissions, invoke hardware tools, or simulate devices.
+Keep failures visible in evidence.
 """
 import argparse
 import hashlib
@@ -376,6 +377,7 @@ def main():
     evidence = {"commit": args.commit, "build_run": args.build_run,
                 "apk_sha256": hashlib.sha256(args.apk.read_bytes()).hexdigest(),
                 "device": SERIAL, "screens": [], "compact_navigation": [], "display_configurations": [],
+                "local_filter_transitions": [],
                 "capture_errors": [], "status": "incomplete"}
     manifest = args.out / "visual-evidence.json"
 
@@ -417,6 +419,12 @@ def main():
             try:
                 device.navigate(name)
                 capture(f"{index:02d}-" + name.lower().replace(" ", "-"), name)
+                if name in FILTER_ROUNDTRIPS:
+                    initial, target = FILTER_ROUNDTRIPS[name]
+                    for selected, destination in ((initial, target), (target, initial)):
+                        evidence["local_filter_transitions"].append(
+                            device.exercise_filter(name, selected, destination))
+                        save()
             except Exception as exc:
                 evidence["capture_errors"].append(f"{name}: {exc}")
                 save()
