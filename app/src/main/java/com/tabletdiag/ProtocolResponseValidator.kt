@@ -33,6 +33,19 @@ class ProtocolResponseValidator {
     private fun hash(bytes: ByteArray) = MessageDigest.getInstance("SHA-256")
         .digest(bytes).joinToString("") { "%02x".format(it.toInt() and 255) }
 
+    /** Exact success frame observed on a physical W960T (20-byte LF request,
+     * 62-byte response). No extra or duplicated lines, partial prompts, or
+     * alternative acknowledgement markers are accepted as identity evidence. */
+    internal fun capturedW960Version(rx: ByteArray): Match? {
+        if (rx.size !in 1..65536 || rx.any {
+            val b = it.toInt() and 255
+            b !in 32..126 && b !in setOf(10,13)
+        }) return null
+        val captured = Regex("""custom CheckVersion (A[0-9]{4}B[0-9]{4}) \(\[ATEdone\)\]\r\nW960T_MG12_ZB_app>""")
+            .matchEntire(rx.toString(Charsets.US_ASCII)) ?: return null
+        return Match(Signature.W960_VERSION,hash(rx),captured.groupValues[1])
+    }
+
     /** Conservative candidate grammars; exact vendor response formats require capture validation.
      * Unknown commands, including sensor diagnostics with unknown effects, are excluded. */
     fun validate(command: String, rx: ByteArray, protocol: DiscoveryTransport): Match? {
@@ -57,7 +70,7 @@ class ProtocolResponseValidator {
             return Match(signature,digest,value)
         }
         return when (command) {
-            "Custom CheckVersion" -> field("(?i)(?:firmware version|version|CheckVersion)\\s*[:=]\\s*([A-Z0-9][A-Z0-9._-]{2,63})",Signature.W960_VERSION)
+            "Custom CheckVersion" -> capturedW960Version(rx) ?: field("(?i)(?:firmware version|version|CheckVersion)\\s*[:=]\\s*([A-Z0-9][A-Z0-9._-]{2,63})",Signature.W960_VERSION)
             "Custom readSN" -> field("(?i)(?:serial number|SN|readSN)\\s*[:=]\\s*([A-Z0-9][A-Z0-9_-]{3,63})",Signature.W960_SERIAL)
             "Custom usbConfigGet" -> field("(?i)(?:USB config|usbConfigGet)\\s*[:=]\\s*(0|1|enabled|disabled)",Signature.W960_USB_CONFIG)
             "Custom help", "custom ?", "help", "?" -> {
