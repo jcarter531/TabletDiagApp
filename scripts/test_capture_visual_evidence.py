@@ -1,9 +1,13 @@
 import struct
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
 import zlib
 
 from capture_visual_evidence import (
-    content_heading, foreground_is_app, node_center, png_dimensions, sidebar_point
+    Emulator, app_window_ready, content_heading, foreground_is_app, immersive_hint_point,
+    node_center, png_dimensions, sidebar_point
 )
 import xml.etree.ElementTree as ET
 
@@ -24,6 +28,22 @@ def chunk(kind, data):
 def png(width, height):
     ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IEND", b"")
+
+
+
+def immersive_window():
+    # Resource IDs and bounds observed in Build #353's real Android UI hierarchy.
+    return b"""<hierarchy><node package="android" bounds="[0,0][1920,1200]">
+    <node package="android" resource-id="android:id/immersive_cling_title"
+          text="Viewing full screen" bounds="[675,78][1245,187]"/>
+    <node package="android" resource-id="android:id/ok" class="android.widget.Button"
+          text="Got it" clickable="true" enabled="true" bounds="[1053,266][1185,338]"/>
+    </node></hierarchy>"""
+
+
+def app_window():
+    return hierarchy('<node package="com.tabletdiag" bounds="[0,0][1920,1200]">'
+                     + node("Dashboard", "[20,100][220,150]") + "</node>").encode()
 
 
 class VisualEvidenceTests(unittest.TestCase):
@@ -81,6 +101,62 @@ class VisualEvidenceTests(unittest.TestCase):
         self.assertTrue(foreground_is_app("topResumedActivity=ActivityRecord{ com.tabletdiag/.MainActivity }"))
         self.assertFalse(foreground_is_app("ActivityRecord{ com.tabletdiag/.MainActivity }\n"
                                            "topResumedActivity=ActivityRecord{ other.app/.MainActivity }"))
+
+
+    def test_fullscreen_tutorial_matches_observed_android_button(self):
+        self.assertEqual((1119, 302), immersive_hint_point(immersive_window()))
+
+    def test_generic_ok_and_permission_dialog_are_not_dismissed(self):
+        for altered in (
+            immersive_window().replace(b"immersive_cling_title", b"permission_message"),
+            immersive_window().replace(b"Viewing full screen", b"Allow Bluetooth?"),
+            immersive_window().replace(b'package="android"', b'package="com.tabletdiag"'),
+            immersive_window().replace(b'clickable="true"', b'clickable="false"'),
+            immersive_window().replace(b'android:id/ok', b'android:id/permission_allow_button'),
+        ):
+            self.assertIsNone(immersive_hint_point(altered))
+
+    def test_ambiguous_tutorial_button_is_rejected(self):
+        xml = immersive_window().replace(
+            b"</node></hierarchy>",
+            b'<node package="android" resource-id="android:id/ok" class="android.widget.Button" '
+            b'text="Got it" clickable="true" enabled="true" bounds="[10,10][30,30]"/></node></hierarchy>')
+        self.assertIsNone(immersive_hint_point(xml))
+
+    def test_ready_requires_active_studiobox_root_not_resumed_behind_hint(self):
+        self.assertTrue(app_window_ready(app_window()))
+        self.assertFalse(app_window_ready(immersive_window()))
+        self.assertFalse(app_window_ready(hierarchy(node("", "[0,0][100,100]"))))
+        self.assertFalse(app_window_ready(
+            hierarchy('<node package="android">' + node("Dashboard", "[0,0][100,100]") + "</node>")))
+
+    def test_ready_window_taps_only_verified_hint_then_returns_app_tree(self):
+        with TemporaryDirectory() as temp:
+            device = Emulator("adb", Path(temp))
+            device.foreground = Mock()
+            device.xml = Mock(side_effect=[immersive_window(), app_window()])
+            device.screenshot = Mock(return_value=(png(1920, 1200), (1920, 1200)))
+            device.run = Mock()
+            with patch("capture_visual_evidence.time.sleep"):
+                self.assertEqual(app_window(), device.ready_window(attempts=2))
+            device.run.assert_called_once_with("shell", "input", "tap", 1119, 302)
+            self.assertEqual(1, device.system_hint_dismissals)
+            self.assertTrue((Path(temp) / "system-immersive-hint-1.png").is_file())
+
+    def test_unknown_window_is_preserved_and_never_tapped(self):
+        unknown = immersive_window().replace(b"Viewing full screen", b"Allow access?")
+        with TemporaryDirectory() as temp:
+            device = Emulator("adb", Path(temp))
+            device.foreground = Mock()
+            device.xml = Mock(return_value=unknown)
+            device.run = Mock()
+            device.screenshot = Mock()
+            with patch("capture_visual_evidence.time.sleep"):
+                with self.assertRaises(RuntimeError):
+                    device.ready_window(attempts=2)
+            device.run.assert_not_called()
+            device.screenshot.assert_not_called()
+            self.assertEqual(unknown, (Path(temp) / "last-blocking-window.xml").read_bytes())
 
 
 if __name__ == "__main__":
