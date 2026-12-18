@@ -2,6 +2,7 @@
 # Deterministic command-level tests only; never start an emulator or access hardware.
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/visual_sdk_install.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/prepare_visual_host.sh"
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 image='system-images;android-34;google_apis;x86_64'
@@ -71,3 +72,26 @@ install_visual_sdk "$manager" "$root/retry" "$image" "$root/repair.log"
 [[ $(cat "$COUNT_FILE") == 1 ]]
 [[ $(cat "$ARGS_FILE") == "--sdk_root=$root/retry emulator" ]]
 echo 'PASS: a broken emulator executable requests only the missing package'
+
+printf '0\n' > "$COUNT_FILE"
+printf '#!/bin/sh\necho "qemu-system-x86_64: error while loading shared libraries: libpulse.so.0: cannot open shared object file" >&2\nexit 127\n' > "$root/retry/emulator/emulator"
+if install_visual_sdk "$manager" "$root/retry" "$image" "$root/host-missing.log" 2>/dev/null; then
+  echo 'Unexpected SDK success when host runtime is missing' >&2; exit 1
+fi
+[[ $(cat "$COUNT_FILE") == 0 ]]
+grep -q 'host runtime dependency is missing' "$root/host-missing.log"
+echo 'PASS: missing host library fails immediately without retrying the SDK'
+
+printf '  libpulse.so.0 (libc6,x86-64) => /lib/x86_64-linux-gnu/libpulse.so.0\n' > "$root/host-valid"
+printf '  libpulse.so.0 (libc6) => /lib/i386-linux-gnu/libpulse.so.0\n  libpulse-simple.so.0 (libc6,x86-64) => /lib/x86_64-linux-gnu/libpulse-simple.so.0\n' > "$root/host-invalid"
+visual_host_has_pulse "$root/host-valid"
+if visual_host_has_pulse "$root/host-invalid"; then
+  echo 'Unexpected host runtime match for wrong architecture/library' >&2; exit 1
+fi
+echo 'PASS: exact 64-bit runtime library is required'
+
+if (GITHUB_ACTIONS=false RUNNER_OS=Linux RUNNER_ARCH=X64 prepare_visual_host "$root/not-ci" 2>/dev/null); then
+  echo 'Unexpected package installation outside CI' >&2; exit 1
+fi
+[[ ! -e "$root/not-ci" ]]
+echo 'PASS: host preparation refuses non-CI package installation'
