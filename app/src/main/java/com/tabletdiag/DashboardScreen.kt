@@ -734,9 +734,9 @@ import kotlinx.coroutines.withContext
    OutlinedButton(onClick={val generation=sessionController.state.value.generation;WriteGate.disarm();intelligenceCoordinator.cancel();clearPendingConfirmations();coordinator.reset();shared=null;attachmentKey=null;selected="";cleanupEpoch++;armed=false;pending=null;stopScan();task{serial.close()};scope.launch { sessionController.onTransportDisconnected(generation, "user_disconnect") };setStatus("Disconnected")}){Text("Disconnect")}
  }
  Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(8.dp)){
-   Text("Transport: "+capabilityStatus)
-   Text(device?.let{"USB %04X:%04X".format(it.vendorId,it.productId)} ?: "No USB target selected")
-   Text(when(rooted){true->"ROOTED";false->"UNROOTED (USB HOST)";null->"CHECKING ROOT"})
+   Text("Transport: "+professionalCapabilityLabel(capabilityStatus),color=MaterialTheme.colorScheme.onSurfaceVariant,style=MaterialTheme.typography.bodySmall)
+   Text(device?.let{"USB %04X:%04X".format(it.vendorId,it.productId)} ?: "No USB target selected",color=MaterialTheme.colorScheme.onSurfaceVariant,style=MaterialTheme.typography.bodySmall)
+   Text(when(rooted){true->"Root access available";false->"USB host · no root access";null->"Checking root access"},color=MaterialTheme.colorScheme.onSurfaceVariant,style=MaterialTheme.typography.bodySmall)
  }
  Row(Modifier.weight(1f).fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(12.dp)) {
  val professionalPage=page in setOf("Reports","Settings","Health Center","Professional Tools","Workspace","Activity")
@@ -745,7 +745,7 @@ import kotlinx.coroutines.withContext
     ProfessionalDashboard(centralSnapshot,professionalRows.size,null,null,null,
       onScan={refresh++;navigate("Devices")},onTools={navigate("Professional Tools")})
     ProfessionalPanel("System observations",Modifier.fillMaxWidth()){
-      Text("USB / BLE capability: "+capabilityStatus)
+      Text("USB / BLE capability: "+professionalCapabilityLabel(capabilityStatus))
       Text("Hardware certification: pending")
       Text("ADB bundled: "+runner.available("adb"));Text("Fastboot bundled: "+runner.available("fastboot"))
       Text("Available local storage: "+context.filesDir.usableSpace+" bytes")
