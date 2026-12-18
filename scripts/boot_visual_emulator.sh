@@ -17,9 +17,8 @@ name=studiobox-preview
 avd_dir="$ANDROID_AVD_HOME/$name.avd"
 image='system-images;android-34;google_apis;x86_64'
 printf 'SDK: %s\nAVD home: %s\nAVD directory: %s\n' "$sdk" "$ANDROID_AVD_HOME" "$avd_dir" > "$out/emulator-setup.txt"
-if ! "$manager" --sdk_root="$sdk" 'platform-tools' 'emulator' "$image" > "$out/sdk-install.log" 2>&1; then
-  tail -80 "$out/sdk-install.log" >&2; exit 1
-fi
+source "$(dirname "${BASH_SOURCE[0]}")/visual_sdk_install.sh"
+install_visual_sdk "$manager" "$sdk" "$image" "$out/sdk-install.log"
 printf 'no\n' | avdmanager create avd --name "$name" --package "$image" --path "$avd_dir" --force >> "$out/emulator-setup.txt" 2>&1
 # The prior run generated the AVD in a different SDK user directory. Only repair
 # the pointer after verifying the real config exists; do not synthesize a device.
