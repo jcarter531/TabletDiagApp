@@ -7,6 +7,7 @@ on:
       - 'scripts/boot_visual_emulator.sh'
       - 'scripts/visual_sdk_install.sh'
       - 'scripts/test_visual_sdk_install.sh'
+      - 'scripts/prepare_visual_host.sh'
       - 'scripts/capture_visual_evidence.py'
       - 'scripts/test_capture_visual_evidence.py'
       - 'app/src/main/java/com/tabletdiag/Professional*.kt'
@@ -33,6 +34,7 @@ jobs:
           bash -n scripts/boot_visual_emulator.sh
           bash -n scripts/visual_sdk_install.sh
           bash -n scripts/test_visual_sdk_install.sh
+          bash -n scripts/prepare_visual_host.sh
           bash scripts/test_visual_sdk_install.sh
       - name: Resolve the successful Build APK run for this exact source revision
         id: build
@@ -74,6 +76,8 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - name: Verify Linux emulator host runtime
+        run: bash scripts/prepare_visual_host.sh visual-evidence
       - name: Boot isolated Android emulator
         run: bash scripts/boot_visual_emulator.sh visual-evidence
       - name: Install and capture actual StudioBox visual evidence
