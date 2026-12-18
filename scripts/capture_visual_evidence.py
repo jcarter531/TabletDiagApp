@@ -18,6 +18,12 @@ PACKAGE = "com.tabletdiag"
 SERIAL = "emulator-5554"
 DESTINATIONS = ("Dashboard", "Devices", "Tools", "Workspace", "Activity",
                 "Health Center", "Reports", "Settings")
+FILTER_GROUPS = {
+    "Devices": ("All devices", "USB", "Bluetooth", "Ethernet", "Serial", "ADB/Fastboot"),
+    "Tools": ("All Tools", "Diagnostic", "Flash / Firmware", "Communication", "Maintenance"),
+}
+FILTER_ROUNDTRIPS = {"Devices": ("All devices", "Bluetooth"),
+                     "Tools": ("All Tools", "Diagnostic")}
 BOUNDS = re.compile(r"^\[(\d+),(\d+)\]\[(\d+),(\d+)\]$")
 
 
@@ -139,6 +145,65 @@ def content_heading(xml, name, width, height, wide=True):
                and p[0] >= width * (0.22 if wide else 0)
                and p[1] >= height * (0.08 if wide else 0.18)
                for node in named_nodes(xml, name))
+
+
+def filter_chip_states(xml, page, width, height):
+    """Recognize the actual Compose checkable filter parents, never a hardware action.
+
+    Build #356's real hierarchy exposes a non-clickable TextView child and an
+    enabled checkable parent. The selected chip reports checked=true and may
+    not be clickable. All labels in the known wide-screen group must be present.
+    """
+    if page not in FILTER_GROUPS or not app_window_ready(xml) or not content_heading(xml, page, width, height):
+        raise ValueError("Expected active workspace filter context")
+    root = ET.fromstring(xml)
+    parents = {child: parent for parent in root.iter("node") for child in parent.findall("node")}
+    result = {}
+    for name in FILTER_GROUPS[page]:
+        candidates = []
+        for n in root.iter("node"):
+            if n.get("text") != name or n.get("package") != PACKAGE:
+                continue
+            p = parents.get(n)
+            if (p is None or p.get("package") != PACKAGE or p.get("enabled") != "true"
+                    or p.get("checkable") != "true" or p.get("checked") not in ("true", "false")):
+                continue
+            point = node_center(p)
+            if point is None or not (width * .22 <= point[0] < width and height * .08 <= point[1] < height):
+                continue
+            candidates.append((p.get("checked") == "true", p.get("clickable") == "true", point))
+        if len(candidates) != 1:
+            raise ValueError(f"Expected exactly one checkable {page} filter {name!r}")
+        result[name] = candidates[0]
+    if sum(state[0] for state in result.values()) != 1:
+        raise ValueError("Filter group must have exactly one selected chip")
+    return result
+
+
+def filter_transition_point(xml, page, selected, destination, width, height):
+    if page not in FILTER_ROUNDTRIPS or (selected, destination) not in (
+            FILTER_ROUNDTRIPS[page], FILTER_ROUNDTRIPS[page][::-1]):
+        raise ValueError("Only the approved local filter roundtrip is permitted")
+    states = filter_chip_states(xml, page, width, height)
+    if not states[selected][0] or states[destination][0] or not states[destination][1]:
+        raise ValueError("Unexpected current filter or unavailable target chip")
+    return states[destination][2]
+
+
+def verify_filter_result(xml, page, selected, width, height):
+    states = filter_chip_states(xml, page, width, height)
+    if selected not in states or not states[selected][0]:
+        raise RuntimeError("Requested filter was not selected")
+    labels = {n.get("text") for n in ET.fromstring(xml).iter("node")
+              if n.get("package") == PACKAGE and node_center(n) is not None}
+    if page == "Devices":
+        required, forbidden = {"Device inventory"}, set()
+    elif selected == "Diagnostic":
+        required, forbidden = {"Hardware Scanner", "USB Tools"}, {"File Explorer", "Firmware Manager"}
+    else:
+        required, forbidden = {"Hardware Scanner", "File Explorer", "Firmware Manager"}, set()
+    if not required.issubset(labels) or forbidden.intersection(labels):
+        raise RuntimeError("Selected filter did not produce the expected visible workspace content")
 
 
 def foreground_is_app(activity_dump):

@@ -8,7 +8,8 @@ import zlib
 from capture_visual_evidence import (
     Emulator, app_window_ready, content_heading, foreground_is_app, immersive_hint_point,
     node_center, png_dimensions, sidebar_point, compact_button_point, compact_menu_point,
-    clickable_named_point
+    clickable_named_point, filter_chip_states, filter_transition_point, verify_filter_result,
+    FILTER_GROUPS
 )
 import xml.etree.ElementTree as ET
 
@@ -67,6 +68,26 @@ def compact_menu():
                      + enabled_label("Dashboard", "[30,160][420,232]")
                      + enabled_label("Devices", "[30,232][420,304]")
                      + '</node></node>').encode()
+
+
+def filter_window(page, selected, titles=None):
+    # Compose FilterChip hierarchy and selected/non-clickable behavior observed in Build #356.
+    nodes = [node(page, "[427,300][650,355]")]
+    for index, label in enumerate(FILTER_GROUPS[page]):
+        x = 427 + index * 220
+        checked = str(label == selected).lower()
+        clickable = str(label != selected).lower()
+        bounds = f"[{x},498][{x+200},570]"
+        nodes.append(f'<node package="com.tabletdiag" enabled="true" checkable="true" '
+                     f'checked="{checked}" clickable="{clickable}" bounds="{bounds}">'
+                     + node(label, bounds) + '</node>')
+    if titles is None:
+        titles = ("Device inventory",) if page == "Devices" else (
+            ("Hardware Scanner", "USB Tools") if selected == "Diagnostic" else
+            ("Hardware Scanner", "File Explorer", "Firmware Manager"))
+    nodes.extend(node(title, f"[427,{600+i*80}][1000,{655+i*80}]") for i, title in enumerate(titles))
+    return hierarchy('<node package="com.tabletdiag" bounds="[0,0][1920,1200]">'
+                     + ''.join(nodes) + '</node>').encode()
 
 
 class VisualEvidenceTests(unittest.TestCase):
@@ -190,6 +211,35 @@ class VisualEvidenceTests(unittest.TestCase):
                 device.run = Mock(side_effect=[scale, density])
                 with self.assertRaises(RuntimeError):
                     device.verify_display(960, 640, 1.0)
+
+    def test_filter_transitions_resolve_only_checkable_local_chips(self):
+        for page, selected, destination in (("Devices", "All devices", "Bluetooth"),
+                                             ("Tools", "All Tools", "Diagnostic")):
+            xml = filter_window(page, selected)
+            states = filter_chip_states(xml, page, 1920, 1200)
+            self.assertTrue(states[selected][0])
+            self.assertFalse(states[selected][1])
+            self.assertEqual(states[destination][2],
+                             filter_transition_point(xml, page, selected, destination, 1920, 1200))
+            with self.assertRaises(ValueError):
+                filter_transition_point(xml, page, selected, "Open BLE scan", 1920, 1200)
+
+    def test_filter_rejects_missing_duplicate_and_ambiguous_selection(self):
+        xml = filter_window("Devices", "All devices")
+        for altered in (xml.replace(b'checkable="true"', b'checkable="false"'),
+                        xml.replace(b'text="USB"', b'text="Bluetooth"'),
+                        xml.replace(b'checked="false"', b'checked="true"'),
+                        xml.replace(b'package="com.tabletdiag"', b'package="android"')):
+            with self.assertRaises(ValueError):
+                filter_chip_states(altered, "Devices", 1920, 1200)
+
+    def test_filter_result_requires_changed_selection_and_filtered_content(self):
+        verify_filter_result(filter_window("Tools", "Diagnostic"), "Tools", "Diagnostic", 1920, 1200)
+        for xml in (filter_window("Tools", "All Tools"),
+                    filter_window("Tools", "Diagnostic", ("Hardware Scanner",)),
+                    filter_window("Tools", "Diagnostic", ("Hardware Scanner", "USB Tools", "File Explorer"))):
+            with self.assertRaises(RuntimeError):
+                verify_filter_result(xml, "Tools", "Diagnostic", 1920, 1200)
 
     def test_foreground_requires_resumed_app_not_activity_history(self):
         self.assertTrue(foreground_is_app("topResumedActivity=ActivityRecord{ com.tabletdiag/.MainActivity }"))
