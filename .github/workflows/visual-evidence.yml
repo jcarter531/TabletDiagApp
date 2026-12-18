@@ -5,6 +5,8 @@ on:
     paths:
       - '.github/workflows/visual-evidence.yml'
       - 'scripts/boot_visual_emulator.sh'
+      - 'scripts/visual_sdk_install.sh'
+      - 'scripts/test_visual_sdk_install.sh'
       - 'scripts/capture_visual_evidence.py'
       - 'scripts/test_capture_visual_evidence.py'
       - 'app/src/main/java/com/tabletdiag/Professional*.kt'
@@ -20,7 +22,7 @@ jobs:
   visual-evidence:
     if: github.ref_name == '3.0-ui-redesign'
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
@@ -29,6 +31,9 @@ jobs:
         run: |
           python3 -m unittest discover -s scripts -p 'test_capture_visual_evidence.py' -v
           bash -n scripts/boot_visual_emulator.sh
+          bash -n scripts/visual_sdk_install.sh
+          bash -n scripts/test_visual_sdk_install.sh
+          bash scripts/test_visual_sdk_install.sh
       - name: Resolve the successful Build APK run for this exact source revision
         id: build
         shell: bash
