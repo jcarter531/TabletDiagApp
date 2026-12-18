@@ -5,9 +5,10 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
-import androidx.compose.runtime.Composable
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.platform.LocalDensity
 
@@ -54,6 +55,58 @@ fun ProfessionalTopBar(query: String, onQueryChange: (String) -> Unit,
                     }
                 }
             }
+        }
+    }
+}
+
+/** Search remains available in the workspace menu without consuming a second header row. */
+fun professionalMatchingDestinations(query: String): List<ProfessionalDestination> =
+    ProfessionalDestination.values().filter { it.label.contains(query.trim(), ignoreCase = true) }
+
+/** The compact workspace menu is navigation only; it cannot authorize hardware operations. */
+@Composable
+fun ProfessionalCompactNavigationBar(
+    selected: ProfessionalDestination,
+    onSelect: (ProfessionalDestination) -> Unit,
+    query: String,
+    onQueryChange: (String) -> Unit,
+    bluetoothStatus: String,
+    onBluetoothAction: (() -> Unit)?
+) {
+    val t = StudioBoxProfessionalTokens
+    var expanded by remember { mutableStateOf(false) }
+    fun closeMenu() { expanded = false; onQueryChange("") }
+    Row(Modifier.fillMaxWidth().background(t.Sidebar).padding(horizontal = 12.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Box(Modifier.weight(1f)) {
+            OutlinedButton(onClick = { expanded = true },
+                modifier = Modifier.heightIn(min = t.MinimumTouchTarget)) {
+                Text(selected.label + " ▾")
+            }
+            DropdownMenu(expanded = expanded, onDismissRequest = { closeMenu() }) {
+                OutlinedTextField(query, onQueryChange, singleLine = true,
+                    modifier = Modifier.widthIn(max = 280.dp).padding(horizontal = 8.dp),
+                    label = { Text("Navigation search") })
+                val destinations = professionalMatchingDestinations(query)
+                if (destinations.isEmpty()) Text("No matching destinations",
+                    modifier = Modifier.padding(12.dp), color = t.TextSecondary)
+                destinations.forEach { destination ->
+                    DropdownMenuItem(text = {
+                        Text(destination.label, color = if (destination == selected) t.Accent else t.TextPrimary)
+                    }, onClick = { onSelect(destination); closeMenu() },
+                        modifier = Modifier.heightIn(min = t.MinimumTouchTarget))
+                }
+            }
+        }
+        if (onBluetoothAction != null) {
+            TextButton(onClick = onBluetoothAction,
+                modifier = Modifier.weight(1.4f).heightIn(min = t.MinimumTouchTarget),
+                contentPadding = PaddingValues(horizontal = 8.dp)) {
+                Text(bluetoothStatus, style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.End)
+            }
+        } else {
+            Text(bluetoothStatus, modifier = Modifier.weight(1.4f), color = t.TextSecondary,
+                style = MaterialTheme.typography.bodySmall, textAlign = TextAlign.End)
         }
     }
 }
