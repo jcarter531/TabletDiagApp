@@ -4,11 +4,13 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 
 data class ProfessionalDeviceRow(
@@ -74,24 +76,41 @@ fun ProfessionalDevices(
     val filters = listOf("All devices", "USB", "Bluetooth", "Ethernet", "Serial", "ADB/Fastboot")
     val visible = devices?.filter { professionalDeviceMatches(it, filter) }
     Column(modifier, verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text("Devices")
-        Text("Discover and inspect connected hardware")
-        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            ProfessionalAction("Refresh USB inventory", onScan != null, { onScan?.invoke() })
-            ProfessionalAction("Open BLE scan", onBluetoothScan != null, { onBluetoothScan?.invoke() })
+        val t = StudioBoxProfessionalTokens
+        val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        Text("Devices", style = MaterialTheme.typography.headlineMedium, color = t.TextPrimary)
+        Text("Discover and inspect connected hardware", style = MaterialTheme.typography.bodyMedium,
+            color = t.TextSecondary)
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            if (maxWidth.value / fontScale >= 640f) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(Modifier.weight(2f), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ProfessionalAction("Refresh USB inventory", onScan != null, { onScan?.invoke() }, Modifier.weight(1f))
+                        ProfessionalAction("Open BLE scan", onBluetoothScan != null, { onBluetoothScan?.invoke() }, Modifier.weight(1f))
+                    }
+                    ProfessionalMetric("Observed inventory", devices?.size?.toString(), Modifier.weight(1f))
+                }
+            } else {
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ProfessionalAction("Refresh USB inventory", onScan != null, { onScan?.invoke() }, Modifier.fillMaxWidth())
+                    ProfessionalAction("Open BLE scan", onBluetoothScan != null, { onBluetoothScan?.invoke() }, Modifier.fillMaxWidth())
+                    ProfessionalMetric("Observed inventory", devices?.size?.toString(), Modifier.fillMaxWidth())
+                }
+            }
         }
-        ProfessionalMetric("Observed inventory", devices?.size?.toString())
         Text("BLE signal bars show the latest scan RSSI, not connection quality or verified target identity.")
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             filters.forEach { option ->
-                ProfessionalAction(option, option != filter, { filter = option })
+                FilterChip(selected = option == filter, onClick = { filter = option },
+                    label = { Text(option) }, modifier = Modifier.heightIn(min = t.MinimumTouchTarget))
             }
         }
         ProfessionalPanel("Device inventory", Modifier.fillMaxWidth()) {
             if (visible == null) Text("Inventory unavailable")
             else if (visible.isEmpty()) Text("No matching devices")
             else BoxWithConstraints(Modifier.fillMaxWidth()) {
-                val table = maxWidth >= 720.dp
+                val table = maxWidth.value / fontScale >= 720f
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (table) Row {
                         listOf("Device name", "Type", "Connection", "Status", "Signal / health", "Actions").forEach {

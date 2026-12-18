@@ -58,6 +58,8 @@ fun StudioBoxProfessionalTheme(content: @Composable () -> Unit) {
         colorScheme = darkColorScheme(
             primary = t.Accent, onPrimary = Color(0xFF071222),
             primaryContainer = t.Selected, onPrimaryContainer = t.TextPrimary,
+            secondary = t.Accent, onSecondary = Color(0xFF071222),
+            secondaryContainer = t.Selected, onSecondaryContainer = t.TextPrimary,
             background = t.Background, onBackground = t.TextPrimary,
             surface = t.Panel, onSurface = t.TextPrimary,
             surfaceVariant = t.RaisedPanel, onSurfaceVariant = t.TextSecondary,
