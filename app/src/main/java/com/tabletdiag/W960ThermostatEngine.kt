@@ -97,6 +97,15 @@ class W960ThermostatEngine {
             result.deliveryUncertain || result.end !in setOf(SerialConsoleManager.ResponseEnd.IDLE, SerialConsoleManager.ResponseEnd.DELIMITER)) return candidate
         val raw = result.rxBytes()
         if (raw.isEmpty() || raw.size > 65536) return candidate
+        val captured = ProtocolResponseValidator().capturedW960Version(raw)
+        if (captured != null) {
+            val version = captured.value ?: return candidate
+            return candidate.copy(state=W960TargetState.CONFIRMED_W960T_MG12_ZIGBEE,
+                downstreamModel="W960T MG12 Zigbee", firmwareVersion=version,
+                evidence=listOf(W960Evidence(W960EvidenceTier.EXECUTION_VERIFIED,
+                    "Captured W960T command acknowledgement and model prompt in completed version exchange",
+                    result.response.endedAtUtc,binding.connectionSession,captured.responseSha256)))
+        }
         val lines = raw.toString(Charsets.US_ASCII).lineSequence().map { it.trim() }.toList()
         val models = lines.mapNotNull { Regex("^(?:Model|Device model)\\s*[:=]\\s*(.+)$", RegexOption.IGNORE_CASE).matchEntire(it)?.groupValues?.get(1) }
         val versions = lines.mapNotNull { Regex("^(?:Firmware|Firmware version)\\s*[:=]\\s*([0-9][A-Za-z0-9._-]{0,63})$", RegexOption.IGNORE_CASE).matchEntire(it)?.groupValues?.get(1) }
