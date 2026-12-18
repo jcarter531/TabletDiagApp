@@ -64,6 +64,12 @@ fun professionalDeviceMatches(device: ProfessionalDeviceRow, filter: String): Bo
     else -> device.connection.equals(filter, ignoreCase = true)
 }
 
+/** Three slots fit ordinary compact landscape; two keep actions alongside each other. */
+fun professionalDeviceSummaryColumns(contentWidthDp: Float, fontScale: Float): Int {
+    val width = contentWidthDp / fontScale.coerceAtLeast(1f)
+    return if (width >= 540f) 3 else if (width >= 340f) 2 else 1
+}
+
 @Composable
 fun ProfessionalDevices(
     devices: List<ProfessionalDeviceRow>?,
@@ -82,14 +88,23 @@ fun ProfessionalDevices(
         Text("Discover and inspect connected hardware", style = MaterialTheme.typography.bodyMedium,
             color = t.TextSecondary)
         BoxWithConstraints(Modifier.fillMaxWidth()) {
-            if (maxWidth.value / fontScale >= 640f) {
+            val summaryColumns = professionalDeviceSummaryColumns(maxWidth.value, fontScale)
+            val actions: @Composable (Modifier) -> Unit = { actionModifier ->
+                Row(actionModifier, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ProfessionalAction("Refresh USB inventory", onScan != null, { onScan?.invoke() }, Modifier.weight(1f))
+                    ProfessionalAction("Open BLE scan", onBluetoothScan != null, { onBluetoothScan?.invoke() }, Modifier.weight(1f))
+                }
+            }
+            if (summaryColumns == 3) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Row(Modifier.weight(2f), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        ProfessionalAction("Refresh USB inventory", onScan != null, { onScan?.invoke() }, Modifier.weight(1f))
-                        ProfessionalAction("Open BLE scan", onBluetoothScan != null, { onBluetoothScan?.invoke() }, Modifier.weight(1f))
-                    }
+                    actions(Modifier.weight(2f))
                     ProfessionalMetric("Observed inventory", devices?.size?.toString(), Modifier.weight(1f))
+                }
+            } else if (summaryColumns == 2) {
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    actions(Modifier.fillMaxWidth())
+                    ProfessionalMetric("Observed inventory", devices?.size?.toString(), Modifier.fillMaxWidth())
                 }
             } else {
                 Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
