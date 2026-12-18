@@ -61,13 +61,13 @@ fun ProfessionalActivity(events: List<ProfessionalActivityEvent>?, incidents: In
     Column(modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text("Activity", style = MaterialTheme.typography.headlineMedium)
         Text("Chronological system activity and event log")
-        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            ProfessionalMetric("Supplied events", events?.size?.toString(), Modifier.width(144.dp))
-            ProfessionalMetric("Informational", events?.count { it.severity == ProfessionalEventSeverity.INFO }?.toString(), Modifier.width(144.dp))
-            ProfessionalMetric("Warnings", events?.count { it.severity == ProfessionalEventSeverity.WARNING }?.toString(), Modifier.width(144.dp))
-            ProfessionalMetric("Faults", events?.count { it.severity == ProfessionalEventSeverity.FAULT }?.toString(), Modifier.width(144.dp))
-            ProfessionalMetric("Active incidents", incidents?.openCount?.toString(), Modifier.width(144.dp))
-        }
+        ProfessionalMetricGrid(listOf(
+            "Supplied events" to events?.size?.toString(),
+            "Informational" to events?.count { it.severity == ProfessionalEventSeverity.INFO }?.toString(),
+            "Warnings" to events?.count { it.severity == ProfessionalEventSeverity.WARNING }?.toString(),
+            "Faults" to events?.count { it.severity == ProfessionalEventSeverity.FAULT }?.toString(),
+            "Active incidents" to incidents?.openCount?.toString()
+        ))
         if (events?.any { it.severity == ProfessionalEventSeverity.UNKNOWN } == true)
             Text("Unclassified entries are included in total events only.")
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {

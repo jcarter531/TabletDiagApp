@@ -155,12 +155,12 @@ fun ProfessionalReports(
             }
             ProfessionalAction("Generate Report", onGenerate != null, { onGenerate?.invoke() })
         }
-        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            ProfessionalMetric("Total Reports", reports?.size?.toString(), Modifier.width(160.dp))
-            ProfessionalMetric("Successful", reports?.count { it.result == ProfessionalReportResult.SUCCESS }?.toString(), Modifier.width(160.dp))
-            ProfessionalMetric("Warnings", reports?.count { it.result == ProfessionalReportResult.WARNING }?.toString(), Modifier.width(160.dp))
-            ProfessionalMetric("Errors", reports?.count { it.result == ProfessionalReportResult.ERROR }?.toString(), Modifier.width(160.dp))
-        }
+        ProfessionalMetricGrid(listOf(
+            "Total Reports" to reports?.size?.toString(),
+            "Successful" to reports?.count { it.result == ProfessionalReportResult.SUCCESS }?.toString(),
+            "Warnings" to reports?.count { it.result == ProfessionalReportResult.WARNING }?.toString(),
+            "Errors" to reports?.count { it.result == ProfessionalReportResult.ERROR }?.toString()
+        ))
         if (reports?.any { it.result == ProfessionalReportResult.UNKNOWN } == true)
             Text("Reports with unknown outcomes are counted in total reports only.")
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
