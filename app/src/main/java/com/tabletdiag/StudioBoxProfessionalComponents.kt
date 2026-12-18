@@ -10,6 +10,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 
 @Composable
@@ -57,6 +58,42 @@ fun ProfessionalMetric(label: String, measuredValue: String?, modifier: Modifier
         Text(measuredValue ?: "Unavailable",
             style = if (measuredValue == null) MaterialTheme.typography.bodyLarge else MaterialTheme.typography.headlineMedium,
             color = if (measuredValue == null) StudioBoxProfessionalTokens.Unavailable else StudioBoxProfessionalTokens.TextPrimary)
+    }
+}
+
+/** Plan balanced rows without forcing a narrow metric card at large font scales. */
+fun professionalMetricRowSizes(metricCount: Int, contentWidthDp: Float, fontScale: Float): List<Int> {
+    require(metricCount >= 0)
+    if (metricCount == 0) return emptyList()
+    val readableWidth = contentWidthDp / fontScale.coerceAtLeast(1f)
+    val capacity = (readableWidth / 160f).toInt().coerceIn(1, metricCount)
+    val rows = (metricCount - 1) / capacity + 1
+    return List(rows) { index ->
+        metricCount / rows + if (index < metricCount % rows) 1 else 0
+    }
+}
+
+/** Full-width, balanced metric grid. Values stay nullable until actually measured. */
+@Composable
+fun ProfessionalMetricGrid(metrics: List<Pair<String, String?>>, modifier: Modifier = Modifier) {
+    if (metrics.isEmpty()) return
+    val gap = StudioBoxProfessionalTokens.PanelGap
+    val fontScale = LocalDensity.current.fontScale
+    BoxWithConstraints(modifier.fillMaxWidth()) {
+        val sizes = professionalMetricRowSizes(metrics.size, maxWidth.value, fontScale)
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(gap)) {
+            var offset = 0
+            sizes.forEach { count ->
+                val group = metrics.subList(offset, offset + count)
+                offset += count
+                Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min),
+                    horizontalArrangement = Arrangement.spacedBy(gap)) {
+                    group.forEach { (label, value) ->
+                        ProfessionalMetric(label, value, Modifier.weight(1f).fillMaxHeight())
+                    }
+                }
+            }
+        }
     }
 }
 
