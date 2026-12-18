@@ -146,6 +146,35 @@ class VisualEvidenceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 clickable_named_point(ET.fromstring(xml), "Devices", 960, 640)
 
+    def test_compact_navigation_requires_new_selection_and_closed_menu(self):
+        with TemporaryDirectory() as temp:
+            device = Emulator("adb", Path(temp))
+            device.ready_window = Mock(side_effect=[compact_window(), compact_window("Devices")])
+            device.xml = Mock(return_value=compact_menu())
+            device.screenshot = Mock(return_value=(png(960, 640), (960, 640)))
+            device.foreground = Mock()
+            device.run = Mock()
+            with patch("capture_visual_evidence.time.sleep"):
+                result = device.navigate_compact("Dashboard", "Devices")
+            self.assertEqual("Devices", result["to"])
+            self.assertEqual([("shell", "input", "tap", 124, 49),
+                              ("shell", "input", "tap", 225, 268)],
+                             [call.args for call in device.run.call_args_list])
+            self.assertTrue((Path(temp) / "compact-menu-from-dashboard.png").is_file())
+
+    def test_compact_navigation_does_not_tap_unknown_menu(self):
+        with TemporaryDirectory() as temp:
+            device = Emulator("adb", Path(temp))
+            device.ready_window = Mock(return_value=compact_window())
+            device.xml = Mock(return_value=immersive_window())
+            device.screenshot = Mock(return_value=(png(960, 640), (960, 640)))
+            device.foreground = Mock()
+            device.run = Mock()
+            with patch("capture_visual_evidence.time.sleep"):
+                with self.assertRaises(ValueError):
+                    device.navigate_compact("Dashboard", "Devices")
+            device.run.assert_called_once_with("shell", "input", "tap", 124, 49)
+
     def test_foreground_requires_resumed_app_not_activity_history(self):
         self.assertTrue(foreground_is_app("topResumedActivity=ActivityRecord{ com.tabletdiag/.MainActivity }"))
         self.assertFalse(foreground_is_app("ActivityRecord{ com.tabletdiag/.MainActivity }\n"

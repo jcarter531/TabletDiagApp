@@ -227,6 +227,32 @@ class Emulator:
         time.sleep(2)
         self.foreground()
 
+    def navigate_compact(self, selected, destination):
+        xml = self.ready_window()
+        _, (width, height) = self.screenshot()
+        x, y = compact_button_point(xml, selected, width, height)
+        self.run("shell", "input", "tap", x, y)
+        time.sleep(1)
+        self.foreground()
+        menu = self.xml()
+        # Preserve the actual dropdown even when a selector fails.
+        name = "compact-menu-from-" + selected.lower().replace(" ", "-")
+        (self.out / (name + ".xml")).write_bytes(menu)
+        png, size = self.screenshot()
+        (self.out / (name + ".png")).write_bytes(png)
+        if size != (width, height):
+            raise RuntimeError("Display size changed while opening workspace menu")
+        x, y = compact_menu_point(menu, destination, width, height)
+        self.run("shell", "input", "tap", x, y)
+        time.sleep(2)
+        closed = self.ready_window()
+        compact_button_point(closed, destination, width, height)
+        if named_nodes(closed, "Navigation search"):
+            raise RuntimeError("Compact workspace menu did not close after selection")
+        return {"from": selected, "to": destination,
+                "menu_png": name + ".png",
+                "menu_png_sha256": hashlib.sha256(png).hexdigest()}
+
     def capture(self, name, heading, wide=True):
         self.ready_window()
         png, (width, height) = self.screenshot()
