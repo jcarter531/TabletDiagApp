@@ -143,4 +143,36 @@ class StudioBoxProfessionalDesignTest {
         assertFalse(dashboard.contains("horizontalScroll"))
         assertTrue(designSource("StudioBoxProfessionalComponents").contains("measuredValue ?: \"Unavailable\""))
     }
+
+    @Test fun sharedMetricGridUsesOneRowOnWideTablets() {
+        assertEquals(listOf(5), professionalMetricRowSizes(5, 800f, 1f))
+        assertEquals(listOf(4), professionalMetricRowSizes(4, 640f, 1f))
+    }
+    @Test fun sharedMetricGridBalancesOddCardCounts() {
+        assertEquals(listOf(3, 2), professionalMetricRowSizes(5, 640f, 1f))
+        assertEquals(listOf(2, 2, 1), professionalMetricRowSizes(5, 320f, 1f))
+    }
+    @Test fun sharedMetricGridWrapsForNarrowScreensAndLargeFonts() {
+        assertEquals(listOf(1, 1, 1, 1), professionalMetricRowSizes(4, 319f, 1f))
+        assertEquals(listOf(2, 2), professionalMetricRowSizes(4, 640f, 1.5f))
+        assertEquals(listOf(1, 1, 1, 1, 1), professionalMetricRowSizes(5, 480f, 2f))
+    }
+    @Test fun sharedMetricGridNeverDropsMetrics() {
+        assertEquals(emptyList<Int>(), professionalMetricRowSizes(0, 500f, 1f))
+        for (count in 1..12) {
+            for (width in listOf(100f, 319f, 320f, 639f, 640f, 960f)) {
+                val plan = professionalMetricRowSizes(count, width, 1.4f)
+                assertTrue(plan.all { it > 0 })
+                assertEquals(count, plan.sum())
+                assertTrue(plan.maxOrNull()!! - plan.minOrNull()!! <= 1)
+            }
+        }
+    }
+    @Test fun activityReportsAndHealthUseResponsiveMetricGrid() {
+        listOf("ProfessionalActivity", "ProfessionalReports", "ProfessionalHealthCenter").forEach { screen ->
+            val source = designSource(screen)
+            assertTrue(screen, source.contains("ProfessionalMetricGrid(listOf("))
+            assertFalse(screen, source.contains("ProfessionalMetric("))
+        }
+    }
 }
