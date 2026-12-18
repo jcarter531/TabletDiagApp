@@ -1,9 +1,11 @@
 package com.tabletdiag
 
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -61,7 +63,10 @@ fun StudioBoxProfessionalTheme(content: @Composable () -> Unit) {
             surfaceVariant = t.RaisedPanel, onSurfaceVariant = t.TextSecondary,
             outline = t.Border, error = t.Fault
         ),
-        typography = t.Typography,
-        content = content
-    )
+        typography = t.Typography
+    ) {
+        // A painted Box/Column does not provide a Material content color. Set the
+        // readable default even when a legacy workspace uses plain Text().
+        CompositionLocalProvider(LocalContentColor provides t.TextPrimary) { content() }
+    }
 }
