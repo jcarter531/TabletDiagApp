@@ -104,6 +104,7 @@ class Emulator:
     def __init__(self, adb, out):
         self.adb = adb
         self.out = out
+        self.system_hint_dismissals = 0
 
     def run(self, *args, binary=False, timeout=45, check=True):
         result = subprocess.run([self.adb, "-s", SERIAL, *map(str, args)],
@@ -126,6 +127,39 @@ class Emulator:
         ET.fromstring(data)
         return data
 
+    def ready_window(self, attempts=8):
+        """Wait for StudioBox's actual active tree; only dismiss the known tutorial."""
+        tapped = False
+        last_problem = "StudioBox window not available"
+        for _ in range(attempts):
+            self.foreground()
+            try:
+                xml = self.xml()
+            except (RuntimeError, ET.ParseError, subprocess.TimeoutExpired) as exc:
+                last_problem = str(exc)
+                time.sleep(1)
+                continue
+            if app_window_ready(xml):
+                return xml
+            (self.out / "last-blocking-window.xml").write_bytes(xml)
+            point = immersive_hint_point(xml)
+            if point is not None and not tapped:
+                index = self.system_hint_dismissals + 1
+                (self.out / f"system-immersive-hint-{index}.xml").write_bytes(xml)
+                png, (width, height) = self.screenshot()
+                (self.out / f"system-immersive-hint-{index}.png").write_bytes(png)
+                x, y = point
+                if not (0 < x < width and 0 < y < height):
+                    raise RuntimeError("Android full-screen tutorial button is outside display")
+                self.run("shell", "input", "tap", x, y)
+                self.system_hint_dismissals += 1
+                tapped = True
+                last_problem = "Android full-screen tutorial did not clear"
+            else:
+                last_problem = "Active UI is not StudioBox; unknown or persistent system window"
+            time.sleep(1)
+        raise RuntimeError(last_problem)
+
     def screenshot(self):
         data = self.run("exec-out", "screencap", "-p", binary=True)
         return data, png_dimensions(data)
@@ -139,19 +173,21 @@ class Emulator:
         self.foreground()
 
     def navigate(self, name):
-        self.foreground()
+        xml = self.ready_window()
         _, (width, height) = self.screenshot()
-        x, y = sidebar_point(self.xml(), name, width, height)
+        x, y = sidebar_point(xml, name, width, height)
         self.run("shell", "input", "tap", x, y)
         time.sleep(2)
         self.foreground()
 
     def capture(self, name, heading, wide=True):
-        self.foreground()
+        self.ready_window()
         png, (width, height) = self.screenshot()
         (self.out / (name + ".png")).write_bytes(png)
         xml = self.xml()
         (self.out / (name + ".xml")).write_bytes(xml)
+        if not app_window_ready(xml):
+            raise RuntimeError("StudioBox active UI changed during screenshot")
         self.foreground()
         return {"name": name, "width": width, "height": height,
                 "landscape": width > height,
@@ -178,6 +214,7 @@ def main():
     manifest = args.out / "visual-evidence.json"
 
     def save():
+        evidence["system_hint_dismissals"] = device.system_hint_dismissals
         manifest.write_text(json.dumps(evidence, indent=2) + "\n")
 
     def capture(name, heading, wide=True):
@@ -210,7 +247,8 @@ def main():
             except Exception as exc:
                 evidence["capture_errors"].append(f"{name}: {exc}")
                 save()
-        device.navigate("Dashboard")
+        # A fresh process starts at Dashboard; do not depend on a visible sidebar
+        # to switch to the constrained landscape acceptance case.
         device.run("shell", "wm", "size", "960x640")
         device.restart()
         capture("09-dashboard-narrow-landscape", "Hardware and session overview", wide=False)
