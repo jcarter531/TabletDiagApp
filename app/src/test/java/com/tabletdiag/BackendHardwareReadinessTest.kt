@@ -111,6 +111,93 @@ class BackendHardwareReadinessTest {
         val t=candidate(); val result=exchange(t, "Model: W960T MG12 Zigbee\nFirmware: 1.2.3", CommandResponseState.COMPLETED, true, false, SerialConsoleManager.ResponseEnd.LIMIT); assertEquals(false, W960ThermostatEngine().identifyVersion(t,result).state==W960TargetState.CONFIRMED_W960T_MG12_ZIGBEE)
     }
 
+    // 62-byte RX fixture transcribed from the physical W960T UART capture;
+    // remaining examples are intentionally malformed synthetic variants.
+    private val capturedVersion = "custom CheckVersion A1017B3003 ([ATEdone)]\r\nW960T_MG12_ZB_app>"
+    private fun capturedMatch(s:String=capturedVersion,command:String="Custom CheckVersion",
+        protocol:DiscoveryTransport=DiscoveryTransport.USB_SERIAL) =
+        ProtocolResponseValidator().validate(command,s.toByteArray(Charsets.US_ASCII),protocol)
+    private fun capturedTarget(s:String=capturedVersion,
+        end:SerialConsoleManager.ResponseEnd=SerialConsoleManager.ResponseEnd.IDLE,
+        uncertain:Boolean=false, tx:Boolean=true):W960Target {
+        val t=candidate()
+        return W960ThermostatEngine().identifyVersion(t,
+            exchange(t,s,CommandResponseState.COMPLETED,tx,uncertain,end))
+    }
+
+    @Test fun physicalW960VersionCaptureValidates() {
+        assertEquals(62,capturedVersion.toByteArray(Charsets.US_ASCII).size)
+        val match=checkNotNull(capturedMatch())
+        assertEquals(ProtocolResponseValidator.Signature.W960_VERSION,match.signature)
+        assertEquals("A1017B3003",match.value)
+        val digest=java.security.MessageDigest.getInstance("SHA-256")
+            .digest(capturedVersion.toByteArray(Charsets.US_ASCII))
+            .joinToString("") { "%02x".format(it.toInt() and 255) }
+        assertEquals(digest,match.responseSha256)
+    }
+    @Test fun physicalW960VersionPromotesOnlyLiveCandidate() {
+        val t=capturedTarget()
+        assertEquals(W960TargetState.CONFIRMED_W960T_MG12_ZIGBEE,t.state)
+        assertEquals("A1017B3003",t.firmwareVersion)
+        assertEquals(t.binding!!.connectionSession,t.evidence.single().session)
+        assertEquals(capturedMatch()!!.responseSha256,t.evidence.single().responseDigest)
+    }
+    @Test fun physicalW960VersionRejectsMissingPrompt() {
+        val raw=capturedVersion.substringBefore("\r\n")
+        assertNull(capturedMatch(raw))
+        assertEquals(W960TargetState.SERIAL_BRIDGE_ONLY,capturedTarget(raw).state)
+    }
+    @Test fun physicalW960VersionRejectsWrongPrompt() {
+        val raw=capturedVersion.replace("W960T_MG12_ZB_app>","other_app>")
+        assertNull(capturedMatch(raw))
+        assertEquals(W960TargetState.SERIAL_BRIDGE_ONLY,capturedTarget(raw).state)
+    }
+    @Test fun physicalW960VersionRejectsMissingAcknowledgement() {
+        val raw=capturedVersion.replace(" ([ATEdone)]","")
+        assertNull(capturedMatch(raw))
+        assertEquals(W960TargetState.SERIAL_BRIDGE_ONLY,capturedTarget(raw).state)
+    }
+    @Test fun physicalW960VersionRejectsFailureAcknowledgement() {
+        val raw=capturedVersion.replace("ATEdone","ATEfail")
+        assertNull(capturedMatch(raw))
+        assertEquals(W960TargetState.SERIAL_BRIDGE_ONLY,capturedTarget(raw).state)
+    }
+    @Test fun physicalW960VersionRejectsInvalidVersion() {
+        val raw=capturedVersion.replace("A1017B3003","ERROR")
+        assertNull(capturedMatch(raw))
+        assertEquals(W960TargetState.SERIAL_BRIDGE_ONLY,capturedTarget(raw).state)
+    }
+    @Test fun physicalW960VersionRejectsDuplicateOrMixedFrames() {
+        listOf(capturedVersion+"\r\n"+capturedVersion,"error\r\n"+capturedVersion,
+            capturedVersion+"\r\nunexpected").forEach {
+            assertNull(capturedMatch(it))
+            assertEquals(W960TargetState.SERIAL_BRIDGE_ONLY,capturedTarget(it).state)
+        }
+    }
+    @Test fun physicalW960VersionRejectsResponseForOtherCommand() {
+        assertNull(capturedMatch(command="Custom readSN"))
+        assertNull(capturedMatch(command="Custom usbConfigGet"))
+    }
+    @Test fun physicalW960VersionRejectsUncertainOrFailedDelivery() {
+        assertEquals(W960TargetState.SERIAL_BRIDGE_ONLY,capturedTarget(uncertain=true).state)
+        assertEquals(W960TargetState.SERIAL_BRIDGE_ONLY,capturedTarget(tx=false).state)
+        assertEquals(W960TargetState.SERIAL_BRIDGE_ONLY,capturedTarget(end=SerialConsoleManager.ResponseEnd.LIMIT).state)
+    }
+    @Test fun physicalW960VersionRejectsStaleSession() {
+        val old=candidate()
+        val newer=candidate()
+        val result=exchange(old,capturedVersion,CommandResponseState.COMPLETED,true,false,SerialConsoleManager.ResponseEnd.IDLE)
+        assertEquals(W960TargetState.SERIAL_BRIDGE_ONLY,W960ThermostatEngine().identifyVersion(newer,result).state)
+    }
+    @Test fun physicalW960VersionDoesNotAuthorizeConfiguration() {
+        val t=capturedTarget()
+        assertEquals(W960ConfigDecision.BLOCKED,W960ThermostatEngine().setpointDecision(t,
+            W960SetpointProposal(20.0,25.0,W960Unit.CELSIUS),null))
+        assertThrows(IllegalArgumentException::class.java){
+            W960ThermostatEngine().prepareDiagnostic(t,"custom setTemperature")
+        }
+    }
+
     @Test fun bridgeSetpointBlocked() {
         assertEquals(W960ConfigDecision.BLOCKED,W960ThermostatEngine().setpointDecision(candidate(),W960SetpointProposal(20.0,25.0,W960Unit.CELSIUS),null))
     }
