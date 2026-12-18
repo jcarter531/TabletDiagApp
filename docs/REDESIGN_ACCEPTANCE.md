@@ -77,3 +77,12 @@ A successful capture only establishes that the expected page appeared on the emu
 ### First-run Android full-screen tutorial
 
 Build #353 successfully installed and rendered the real APK, but its initial screenshot showed Android's "Viewing full screen" tutorial over StudioBox. The accessibility tree belonged to Android even though StudioBox was reported as the resumed activity. That capture is diagnostic evidence, not visual acceptance. Before selecting a destination, the capture tool now requires the active UI hierarchy to belong to StudioBox. It may dismiss only the exact recognized Android tutorial title and enabled "Got it" button on the disposable emulator, records the original blocking window and screenshot, and waits for the actual app hierarchy. Other system dialogs, including Bluetooth and USB permission prompts, are never accepted automatically. Missing or ambiguous evidence fails explicitly.
+
+
+### Compact navigation and local filter evidence
+
+The visual workflow records the actual emulator display size, density and font scale for its acceptance configurations. At 960 × 640 it attempts a Dashboard → Devices → Dashboard roundtrip using the compact workspace menu. It must observe the expected selected destination and the rendered body heading, retain the actual popup screenshots, and never tap an unidentified control.
+
+At the wide tablet size it also attempts Devices → Bluetooth filter → All devices and Tools → Diagnostic filter → All Tools. These are local display filters only; selecting the Bluetooth filter does not start a BLE scan. The capture requires the active StudioBox workspace, a unique app-owned enabled checkable chip for every expected filter label, and exactly one selected chip. Each transition must show the requested selected state and the expected visible content. It retains a PNG and UI hierarchy for each completed transition. An unexpected window, ambiguous selector, missing result or incorrect dimensions fails the visual workflow without authorizing or invoking hardware actions.
+
+These automated observations do not confirm device communication, physical touch behavior, or every tool action. Record human approval of the actual tablet appearance and complete the authorized hardware checks above before final release. For every visual artifact, compare its exact commit and APK SHA-256 with the Build APK candidate manifest.
