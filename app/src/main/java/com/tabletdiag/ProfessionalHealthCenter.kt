@@ -124,13 +124,13 @@ fun ProfessionalHealthCenter(
                 }
             }
         }
-        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            ProfessionalMetric("Operational", coverage?.operational?.toString(), Modifier.width(136.dp))
-            ProfessionalMetric("Warnings", coverage?.warnings?.toString(), Modifier.width(136.dp))
-            ProfessionalMetric("Faults", coverage?.faults?.toString(), Modifier.width(136.dp))
-            ProfessionalMetric("Components", coverage?.total?.toString(), Modifier.width(136.dp))
-            ProfessionalMetric("Devices", devices?.size?.toString(), Modifier.width(136.dp))
-        }
+        ProfessionalMetricGrid(listOf(
+            "Operational" to coverage?.operational?.toString(),
+            "Warnings" to coverage?.warnings?.toString(),
+            "Faults" to coverage?.faults?.toString(),
+            "Components" to coverage?.total?.toString(),
+            "Devices" to devices?.size?.toString()
+        ))
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             val left: @Composable (Modifier) -> Unit = { m ->
                 Column(m, verticalArrangement = Arrangement.spacedBy(12.dp)) {
