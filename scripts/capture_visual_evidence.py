@@ -1,0 +1,212 @@
+#!/usr/bin/env python3
+"""Capture actual APK rendering on the named, disposable Android emulator.
+
+Only navigate the eight top-level pages. Do not arm writes, grant permissions,
+invoke hardware tools, or simulate devices. Keep failures visible in evidence.
+"""
+import argparse
+import hashlib
+import json
+import re
+import struct
+import subprocess
+import time
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+PACKAGE = "com.tabletdiag"
+SERIAL = "emulator-5554"
+DESTINATIONS = ("Dashboard", "Devices", "Tools", "Workspace", "Activity",
+                "Health Center", "Reports", "Settings")
+BOUNDS = re.compile(r"^\[(\d+),(\d+)\]\[(\d+),(\d+)\]$")
+
+
+def png_dimensions(data):
+    if (len(data) < 45 or data[:8] != b"\x89PNG\r\n\x1a\n" or
+            data[8:16] != b"\x00\x00\x00\x0dIHDR"):
+        raise ValueError("Not a valid PNG screenshot header")
+    width, height = struct.unpack(">II", data[16:24])
+    if not (width > 0 and height > 0 and b"IEND" in data[-12:]):
+        raise ValueError("Invalid or incomplete screenshot")
+    return width, height
+
+
+def node_center(node):
+    match = BOUNDS.fullmatch(node.get("bounds", ""))
+    if not match:
+        return None
+    x1, y1, x2, y2 = map(int, match.groups())
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return (x1 + x2) // 2, (y1 + y2) // 2
+
+
+def named_nodes(xml, name):
+    root = ET.fromstring(xml)
+    return [node for node in root.iter("node")
+            if node.get("text") == name or node.get("content-desc") == name]
+
+
+def sidebar_point(xml, name, width, height):
+    if name not in DESTINATIONS:
+        raise ValueError("Only top-level navigation is permitted")
+    candidates = [p for node in named_nodes(xml, name)
+                  if node.get("package") == PACKAGE
+                  and (p := node_center(node)) is not None
+                  and 0 < p[0] < width * 0.25 and 0 < p[1] < height]
+    if len(set(candidates)) != 1:
+        raise ValueError(f"Expected one visible sidebar destination {name!r}, found {candidates}")
+    return candidates[0]
+
+
+def content_heading(xml, name, width, height, wide=True):
+    # Exclude the sidebar and header, including the top bar's Activity shortcut.
+    return any(node.get("package") == PACKAGE and (p := node_center(node)) is not None
+               and p[0] >= width * (0.22 if wide else 0)
+               and p[1] >= height * (0.08 if wide else 0.18)
+               for node in named_nodes(xml, name))
+
+
+def foreground_is_app(activity_dump):
+    return any(PACKAGE + "/" in line
+               for line in activity_dump.splitlines()
+               if "topResumedActivity" in line or "mResumedActivity" in line)
+
+
+class Emulator:
+    def __init__(self, adb, out):
+        self.adb = adb
+        self.out = out
+
+    def run(self, *args, binary=False, timeout=45, check=True):
+        result = subprocess.run([self.adb, "-s", SERIAL, *map(str, args)],
+                                capture_output=True, timeout=timeout)
+        if check and result.returncode:
+            raise RuntimeError(f"ADB operation {args[0]} failed: "
+                               + (result.stdout + result.stderr).decode(errors="replace"))
+        return result.stdout if binary else result.stdout.decode(errors="replace")
+
+    def foreground(self):
+        info = self.run("shell", "dumpsys", "activity", "activities")
+        if not foreground_is_app(info):
+            raise RuntimeError("StudioBox is not the resumed activity")
+
+    def xml(self):
+        remote = "/sdcard/studiobox-visual-window.xml"
+        self.run("shell", "rm", "-f", remote)
+        self.run("shell", "uiautomator", "dump", remote, timeout=30)
+        data = self.run("exec-out", "cat", remote, binary=True)
+        ET.fromstring(data)
+        return data
+
+    def screenshot(self):
+        data = self.run("exec-out", "screencap", "-p", binary=True)
+        return data, png_dimensions(data)
+
+    def restart(self):
+        self.run("shell", "am", "force-stop", PACKAGE)
+        launch = self.run("shell", "am", "start", "-W", "-n", PACKAGE + "/.MainActivity")
+        if "Error:" in launch:
+            raise RuntimeError(launch)
+        time.sleep(5)
+        self.foreground()
+
+    def navigate(self, name):
+        self.foreground()
+        _, (width, height) = self.screenshot()
+        x, y = sidebar_point(self.xml(), name, width, height)
+        self.run("shell", "input", "tap", x, y)
+        time.sleep(2)
+        self.foreground()
+
+    def capture(self, name, heading, wide=True):
+        self.foreground()
+        png, (width, height) = self.screenshot()
+        (self.out / (name + ".png")).write_bytes(png)
+        xml = self.xml()
+        (self.out / (name + ".xml")).write_bytes(xml)
+        self.foreground()
+        return {"name": name, "width": width, "height": height,
+                "landscape": width > height,
+                "heading": heading,
+                "heading_observed": content_heading(xml, heading, width, height, wide),
+                "png_sha256": hashlib.sha256(png).hexdigest()}
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--adb", required=True)
+    parser.add_argument("--apk", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--commit", required=True)
+    parser.add_argument("--build-run", required=True)
+    args = parser.parse_args()
+    if not re.fullmatch(r"[0-9a-f]{40}", args.commit):
+        raise ValueError("An exact source commit is required")
+    args.out.mkdir(parents=True, exist_ok=True)
+    device = Emulator(args.adb, args.out)
+    evidence = {"commit": args.commit, "build_run": args.build_run,
+                "apk_sha256": hashlib.sha256(args.apk.read_bytes()).hexdigest(),
+                "device": SERIAL, "screens": [], "capture_errors": [], "status": "incomplete"}
+    manifest = args.out / "visual-evidence.json"
+
+    def save():
+        manifest.write_text(json.dumps(evidence, indent=2) + "\n")
+
+    def capture(name, heading, wide=True):
+        result = device.capture(name, heading, wide)
+        evidence["screens"].append(result)
+        save()
+        if not result["landscape"] or not result["heading_observed"]:
+            evidence["capture_errors"].append(f"Expected visible landscape heading not found: {name}")
+            save()
+
+    save()
+    try:
+        if device.run("shell", "getprop", "sys.boot_completed").strip() != "1":
+            raise RuntimeError("Visual emulator is not booted")
+        abi = device.run("shell", "getprop", "ro.product.cpu.abilist").strip()
+        evidence["reported_abis"] = abi
+        save()
+        install = device.run("install", str(args.apk), timeout=120)
+        if "Success" not in install:
+            raise RuntimeError("Exact APK did not install: " + install)
+        device.run("shell", "wm", "size", "1920x1200")
+        device.run("shell", "wm", "density", "240")
+        device.run("shell", "settings", "put", "system", "font_scale", "1.0")
+        device.restart()
+        capture("01-dashboard", "Dashboard")
+        for index, name in enumerate(DESTINATIONS[1:], 2):
+            try:
+                device.navigate(name)
+                capture(f"{index:02d}-" + name.lower().replace(" ", "-"), name)
+            except Exception as exc:
+                evidence["capture_errors"].append(f"{name}: {exc}")
+                save()
+        device.navigate("Dashboard")
+        device.run("shell", "wm", "size", "960x640")
+        device.restart()
+        capture("09-dashboard-narrow-landscape", "Hardware and session overview", wide=False)
+        device.run("shell", "wm", "size", "1920x1200")
+        device.run("shell", "settings", "put", "system", "font_scale", "1.3")
+        device.restart()
+        capture("10-dashboard-large-text", "Dashboard")
+        if evidence["capture_errors"]:
+            raise RuntimeError("One or more visual captures require review: "
+                               + "; ".join(evidence["capture_errors"]))
+        evidence["status"] = "captured"
+    except Exception as exc:
+        evidence["status"] = "failed"
+        evidence["error"] = str(exc)
+        raise
+    finally:
+        save()
+        try:
+            (args.out / "logcat.txt").write_text(device.run("logcat", "-d", "-t", "1500", check=False))
+            (args.out / "activities.txt").write_text(device.run("shell", "dumpsys", "activity", "activities", check=False))
+        except Exception as exc:
+            (args.out / "diagnostics-error.txt").write_text(str(exc))
+
+
+if __name__ == "__main__":
+    main()
