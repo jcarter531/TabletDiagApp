@@ -7,7 +7,8 @@ import zlib
 
 from capture_visual_evidence import (
     Emulator, app_window_ready, content_heading, foreground_is_app, immersive_hint_point,
-    node_center, png_dimensions, sidebar_point
+    node_center, png_dimensions, sidebar_point, compact_button_point, compact_menu_point,
+    clickable_named_point
 )
 import xml.etree.ElementTree as ET
 
@@ -44,6 +45,28 @@ def immersive_window():
 def app_window():
     return hierarchy('<node package="com.tabletdiag" bounds="[0,0][1920,1200]">'
                      + node("Dashboard", "[20,100][220,150]") + "</node>").encode()
+
+
+def enabled_label(label, bounds, package="com.tabletdiag", enabled=True):
+    return (f'<node package="{package}" enabled="{str(enabled).lower()}" clickable="true" bounds="{bounds}">'
+            f'<node package="{package}" text="{label}" enabled="true" clickable="false" bounds="{bounds}"/>'
+            '</node>')
+
+
+def compact_window(selected="Dashboard"):
+    return hierarchy('<node package="com.tabletdiag" bounds="[0,0][960,640]">'
+                     + enabled_label(selected + " ▾", "[18,8][230,90]")
+                     + node("Hardware and session overview", "[40,200][400,250]")
+                     + "</node>").encode()
+
+
+def compact_menu():
+    return hierarchy('<node package="com.tabletdiag" bounds="[0,0][960,640]">'
+                     + '<node package="com.tabletdiag" bounds="[20,80][460,500]">'
+                     + node("Navigation search", "[30,90][250,130]")
+                     + enabled_label("Dashboard", "[30,160][420,232]")
+                     + enabled_label("Devices", "[30,232][420,304]")
+                     + '</node></node>').encode()
 
 
 class VisualEvidenceTests(unittest.TestCase):
@@ -96,6 +119,32 @@ class VisualEvidenceTests(unittest.TestCase):
         self.assertFalse(content_heading(xml, "Hardware and session overview", 960, 640, False))
         xml = hierarchy(node("Hardware and session overview", "[40,280][400,320]"))
         self.assertTrue(content_heading(xml, "Hardware and session overview", 960, 640, False))
+
+    def test_compact_button_requires_current_workspace_and_header(self):
+        self.assertEqual((124, 49), compact_button_point(compact_window(), "Dashboard", 960, 640))
+        for xml in (compact_window("Devices"),
+                    compact_window().replace(b"[18,8][230,90]", b"[18,260][230,340]")):
+            with self.assertRaises(ValueError):
+                compact_button_point(xml, "Dashboard", 960, 640)
+
+    def test_compact_menu_selects_only_enabled_workspace_items(self):
+        self.assertEqual((225, 268), compact_menu_point(compact_menu(), "Devices", 960, 640))
+        for name in ("Arm USB target", "Bluetooth", "Settings"):
+            with self.assertRaises(ValueError):
+                compact_menu_point(compact_menu(), name, 960, 640)
+
+    def test_compact_menu_rejects_missing_context_and_foreign_window(self):
+        for xml in (compact_window(), compact_menu().replace(b"Navigation search", b"Other search"),
+                    compact_menu().replace(b"com.tabletdiag", b"android")):
+            with self.assertRaises(ValueError):
+                compact_menu_point(xml, "Devices", 960, 640)
+
+    def test_click_target_rejects_disabled_or_ambiguous_items(self):
+        for xml in (hierarchy(enabled_label("Devices", "[10,10][90,90]", enabled=False)),
+                    hierarchy(enabled_label("Devices", "[10,10][90,90]"),
+                              enabled_label("Devices", "[10,100][90,150]"))):
+            with self.assertRaises(ValueError):
+                clickable_named_point(ET.fromstring(xml), "Devices", 960, 640)
 
     def test_foreground_requires_resumed_app_not_activity_history(self):
         self.assertTrue(foreground_is_app("topResumedActivity=ActivityRecord{ com.tabletdiag/.MainActivity }"))

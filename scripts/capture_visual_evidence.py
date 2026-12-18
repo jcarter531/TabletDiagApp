@@ -86,6 +86,53 @@ def sidebar_point(xml, name, width, height):
     return candidates[0]
 
 
+def clickable_named_point(root, name, width, height):
+    """Resolve an app-owned, enabled click target, including a Compose text child."""
+    parents = {child: parent for parent in root.iter("node") for child in parent.findall("node")}
+    candidates = set()
+    for node in root.iter("node"):
+        if node.get("text") != name and node.get("content-desc") != name:
+            continue
+        while node is not None and node.get("package") == PACKAGE and node.get("enabled") == "true":
+            if node.get("clickable") == "true":
+                point = node_center(node)
+                if point is not None and 0 < point[0] < width and 0 < point[1] < height:
+                    candidates.add(point)
+                break
+            node = parents.get(node)
+    if len(candidates) != 1:
+        raise ValueError(f"Expected one enabled application click target for {name!r}")
+    return candidates.pop()
+
+
+def compact_button_point(xml, selected, width, height):
+    if selected not in DESTINATIONS or not app_window_ready(xml):
+        raise ValueError("Compact navigation requires the active application")
+    point = clickable_named_point(ET.fromstring(xml), selected + " ▾", width, height)
+    if point[1] >= height * .2:
+        raise ValueError("Compact navigation button is outside the header")
+    return point
+
+
+def compact_menu_point(xml, name, width, height):
+    if name not in DESTINATIONS or not app_window_ready(xml):
+        raise ValueError("Only application workspace menu navigation is permitted")
+    root = ET.fromstring(xml)
+    parents = {child: parent for parent in root.iter("node") for child in parent.findall("node")}
+    searches = [n for n in root.iter("node")
+                if n.get("text") == "Navigation search" or n.get("content-desc") == "Navigation search"]
+    if len(searches) != 1 or searches[0].get("package") != PACKAGE:
+        raise ValueError("Workspace menu search field is not uniquely visible")
+    container = searches[0]
+    while container is not None and container.get("package") == PACKAGE:
+        names = {n.get("text") for n in container.iter("node") if n.get("package") == PACKAGE}
+        # At least two destination labels and the search label establish menu context.
+        if len(names.intersection(DESTINATIONS)) >= 2:
+            return clickable_named_point(container, name, width, height)
+        container = parents.get(container)
+    raise ValueError("Workspace menu is not visible")
+
+
 def content_heading(xml, name, width, height, wide=True):
     # Exclude the sidebar and header, including the top bar's Activity shortcut.
     return any(node.get("package") == PACKAGE and (p := node_center(node)) is not None
