@@ -9,7 +9,7 @@ from capture_visual_evidence import (
     Emulator, app_window_ready, content_heading, foreground_is_app, immersive_hint_point,
     node_center, png_dimensions, sidebar_point, compact_button_point, compact_menu_point,
     clickable_named_point, filter_chip_states, filter_transition_point, verify_filter_result,
-    FILTER_GROUPS
+    FILTER_GROUPS, visible_compact_destinations, DESTINATIONS
 )
 import xml.etree.ElementTree as ET
 
@@ -68,6 +68,17 @@ def compact_menu():
                      + enabled_label("Dashboard", "[30,160][420,232]")
                      + enabled_label("Devices", "[30,232][420,304]")
                      + '</node></node>').encode()
+
+def full_compact_menu():
+    rows = []
+    for index, label in enumerate(DESTINATIONS):
+        col, row = index % 2, index // 2
+        x, y = 30 + col * 290, 160 + row * 72
+        rows.append(enabled_label(label, f"[{x},{y}][{x+280},{y+72}]"))
+    return hierarchy('<node package="com.tabletdiag" bounds="[0,0][960,640]">'
+                     + '<node package="com.tabletdiag" bounds="[20,80][620,500]">'
+                     + node("Navigation search", "[30,90][250,130]")
+                     + ''.join(rows) + '</node></node>').encode()
 
 
 def filter_window(page, selected, titles=None):
@@ -194,6 +205,24 @@ class VisualEvidenceTests(unittest.TestCase):
             with patch("capture_visual_evidence.time.sleep"):
                 with self.assertRaises(ValueError):
                     device.navigate_compact("Dashboard", "Devices")
+            device.run.assert_called_once_with("shell", "input", "tap", 124, 49)
+
+    def test_compact_visible_destinations_distinguish_full_menu_from_clipped_menu(self):
+        self.assertEqual(list(DESTINATIONS), visible_compact_destinations(full_compact_menu(), 960, 640))
+        self.assertEqual(["Dashboard", "Devices"], visible_compact_destinations(compact_menu(), 960, 640))
+        self.assertEqual((460, 412), compact_menu_point(full_compact_menu(), "Settings", 960, 640))
+
+    def test_compact_acceptance_requires_all_items_before_tapping_late_destination(self):
+        with TemporaryDirectory() as temp:
+            device = Emulator("adb", Path(temp))
+            device.ready_window = Mock(return_value=compact_window())
+            device.xml = Mock(return_value=compact_menu())
+            device.screenshot = Mock(return_value=(png(960, 640), (960, 640)))
+            device.foreground = Mock()
+            device.run = Mock()
+            with patch("capture_visual_evidence.time.sleep"):
+                with self.assertRaises(RuntimeError):
+                    device.navigate_compact("Dashboard", "Devices", require_all=True)
             device.run.assert_called_once_with("shell", "input", "tap", 124, 49)
 
     def test_display_verification_requires_exact_size_font_and_density(self):

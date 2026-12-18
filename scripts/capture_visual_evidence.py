@@ -140,6 +140,18 @@ def compact_menu_point(xml, name, width, height):
     raise ValueError("Workspace menu is not visible")
 
 
+def visible_compact_destinations(xml, width, height):
+    """Measure visible, interactable menu items, not enum entries or body headings."""
+    visible = []
+    for name in DESTINATIONS:
+        try:
+            compact_menu_point(xml, name, width, height)
+        except ValueError:
+            continue
+        visible.append(name)
+    return visible
+
+
 def content_heading(xml, name, width, height, wide=True):
     # Exclude the sidebar and header, including the top bar's Activity shortcut.
     return any(node.get("package") == PACKAGE and (p := node_center(node)) is not None
@@ -302,7 +314,7 @@ class Emulator:
         time.sleep(2)
         self.foreground()
 
-    def navigate_compact(self, selected, destination):
+    def navigate_compact(self, selected, destination, require_all=False):
         xml = self.ready_window()
         _, (width, height) = self.screenshot()
         x, y = compact_button_point(xml, selected, width, height)
@@ -317,6 +329,9 @@ class Emulator:
         (self.out / (name + ".png")).write_bytes(png)
         if size != (width, height):
             raise RuntimeError("Display size changed while opening workspace menu")
+        visible = visible_compact_destinations(menu, width, height)
+        if require_all and set(visible) != set(DESTINATIONS):
+            raise RuntimeError("Not all eight workspace destinations are visible in compact landscape")
         x, y = compact_menu_point(menu, destination, width, height)
         self.run("shell", "input", "tap", x, y)
         time.sleep(2)
@@ -326,6 +341,7 @@ class Emulator:
             raise RuntimeError("Compact workspace menu did not close after selection")
         return {"from": selected, "to": destination,
                 "menu_png": name + ".png",
+                "visible_destinations": visible,
                 "menu_png_sha256": hashlib.sha256(png).hexdigest()}
 
     def exercise_filter(self, page, selected, destination):
@@ -435,14 +451,22 @@ def main():
         verify_display(960, 640, 1.0)
         capture("09-dashboard-narrow-landscape", "Hardware and session overview", wide=False,
                 expected_size=(960, 640))
-        for selected, destination in (("Dashboard", "Devices"), ("Devices", "Dashboard")):
+        for selected, destination, file, heading in (
+                ("Dashboard", "Devices", "11-narrow-devices", "Devices"),
+                ("Devices", "Settings", "13-narrow-settings", "Settings"),
+                ("Settings", "Dashboard", "12-narrow-dashboard-return", "Hardware and session overview")):
             try:
-                result = device.navigate_compact(selected, destination)
+                result = device.navigate_compact(selected, destination, require_all=True)
                 evidence["compact_navigation"].append(result)
                 save()
-                capture("11-narrow-devices" if destination == "Devices" else "12-narrow-dashboard-return",
-                        "Devices" if destination == "Devices" else "Hardware and session overview",
-                        wide=False, expected_size=(960, 640))
+                capture(file, heading, wide=False, expected_size=(960, 640))
+                if destination == "Devices":
+                    xml = (args.out / (file + ".xml")).read_bytes()
+                    observed = content_heading(xml, "Observed inventory", 960, 640, wide=False)
+                    evidence["narrow_devices_inventory_visible"] = observed
+                    save()
+                    if not observed:
+                        raise RuntimeError("Observed inventory is not visible in compact Devices summary")
             except Exception as exc:
                 evidence["capture_errors"].append(f"Compact {selected} to {destination}: {exc}")
                 save()
