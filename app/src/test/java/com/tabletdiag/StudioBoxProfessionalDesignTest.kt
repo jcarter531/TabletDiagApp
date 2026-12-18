@@ -175,4 +175,47 @@ class StudioBoxProfessionalDesignTest {
             assertFalse(screen, source.contains("ProfessionalMetric("))
         }
     }
+
+    @Test fun compactNavigationUsesMenuBelowTabletBreakpoint() {
+        assertTrue(professionalUsesCompactNavigation(640f))
+        assertTrue(professionalUsesCompactNavigation(759f))
+        assertFalse(professionalUsesCompactNavigation(760f))
+        assertFalse(professionalUsesCompactNavigation(1280f))
+    }
+    @Test fun compactAndWideNavigationShareSearchResults() {
+        assertEquals(ProfessionalDestination.values().toList(), professionalMatchingDestinations(" "))
+        assertEquals(listOf(ProfessionalDestination.REPORTS), professionalMatchingDestinations(" REPORTS "))
+        assertEquals(listOf(ProfessionalDestination.HEALTH), professionalMatchingDestinations("health"))
+        assertTrue(professionalMatchingDestinations("no such workspace").isEmpty())
+    }
+    @Test fun toolGridRespondsToWidthAndFontScale() {
+        assertEquals(3, professionalToolColumns(840f, 1f))
+        assertEquals(2, professionalToolColumns(600f, 1f))
+        assertEquals(1, professionalToolColumns(479f, 1f))
+        assertEquals(2, professionalToolColumns(840f, 1.5f))
+        assertEquals(1, professionalToolColumns(600f, 2f))
+    }
+    @Test fun compactHeaderPreservesSearchNavigationAndBluetoothCallback() {
+        val bars = designSource("ProfessionalShellBars")
+        val shell = designSource("StudioBoxProfessionalShell")
+        assertTrue(bars.contains("DropdownMenu(expanded = expanded"))
+        assertTrue(bars.contains("professionalMatchingDestinations(query)"))
+        assertTrue(bars.contains("onSelect(destination); closeMenu()"))
+        assertTrue(bars.contains("TextButton(onClick = onBluetoothAction"))
+        assertTrue(shell.contains("ProfessionalCompactNavigationBar(selected, onSelect, query"))
+    }
+    @Test fun deviceAndWorkspaceLayoutsRespectFontScaleAndReadableState() {
+        val devices = designSource("ProfessionalDevices")
+        val workspace = designSource("ProfessionalWorkspace")
+        assertTrue(devices.contains("FilterChip(selected = option == filter"))
+        assertTrue(devices.contains("maxWidth.value / fontScale >= 720f"))
+        assertTrue(workspace.contains("maxWidth.value / fontScale >= 840f"))
+        assertTrue(workspace.contains("professionalAuthorizationLabel(snapshot.authorizationState)"))
+        assertTrue(workspace.contains("snapshot.sessionId.ifBlank"))
+    }
+    @Test fun selectedFilterThemeMatchesProfessionalBlue() {
+        val theme = designSource("StudioBoxProfessionalTheme")
+        assertTrue(theme.contains("secondaryContainer = t.Selected"))
+        assertTrue(theme.contains("onSecondaryContainer = t.TextPrimary"))
+    }
 }
