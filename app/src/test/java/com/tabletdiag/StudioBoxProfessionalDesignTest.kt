@@ -218,4 +218,42 @@ class StudioBoxProfessionalDesignTest {
         assertTrue(theme.contains("secondaryContainer = t.Selected"))
         assertTrue(theme.contains("onSecondaryContainer = t.TextPrimary"))
     }
+    @Test fun compactMenuFitsAvailableScreenWidth() {
+        assertEquals(400, professionalCompactMenuWidth(640))
+        assertEquals(336, professionalCompactMenuWidth(360))
+        assertEquals(1, professionalCompactMenuWidth(24))
+    }
+    @Test fun compactMenuUsesTwoColumnsAtObservedLandscapeAndLargeText() {
+        assertEquals(2, professionalCompactMenuColumns(400f, 1f))
+        assertEquals(2, professionalCompactMenuColumns(400f, 1.3f))
+        assertEquals(1, professionalCompactMenuColumns(400f, 1.5f))
+        assertEquals(1, professionalCompactMenuColumns(280f, 1f))
+    }
+    @Test fun compactMenuRetainsAllDestinationsAndSearchWithoutDroppingOddResults() {
+        val menu = designSource("ProfessionalShellBars")
+        assertTrue(menu.contains("destinations.chunked(columns)"))
+        assertTrue(menu.contains("repeat(columns - group.size)"))
+        assertTrue(menu.contains("professionalMatchingDestinations(query)"))
+        assertEquals(8, professionalMatchingDestinations("").size)
+        assertEquals(ProfessionalDestination.values().toList(),
+            professionalMatchingDestinations("").chunked(2).flatten())
+    }
+    @Test fun deviceSummaryFitsThreeCardsAtObservedCompactLandscapeWidth() {
+        assertEquals(3, professionalDeviceSummaryColumns(608f, 1f))
+        assertEquals(3, professionalDeviceSummaryColumns(540f, 1f))
+        assertEquals(2, professionalDeviceSummaryColumns(539f, 1f))
+    }
+    @Test fun deviceSummaryAdaptsToNarrowWidthAndLargerFont() {
+        assertEquals(2, professionalDeviceSummaryColumns(608f, 1.3f))
+        assertEquals(2, professionalDeviceSummaryColumns(340f, 1f))
+        assertEquals(1, professionalDeviceSummaryColumns(339f, 1f))
+        assertEquals(1, professionalDeviceSummaryColumns(608f, 2f))
+    }
+    @Test fun compactDeviceSummaryRetainsRealInventoryAndBothCallbacks() {
+        val devices = designSource("ProfessionalDevices")
+        assertTrue(devices.contains("professionalDeviceSummaryColumns(maxWidth.value, fontScale)"))
+        assertTrue(devices.contains("onScan?.invoke()"))
+        assertTrue(devices.contains("onBluetoothScan?.invoke()"))
+        assertTrue(devices.contains("ProfessionalMetric(\"Observed inventory\", devices?.size?.toString()"))
+    }
 }
